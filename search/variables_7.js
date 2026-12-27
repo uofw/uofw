@@ -10,5 +10,5 @@ var searchData=
   ['isdecrypted_7',['isDecrypted',['../structSceLoadCoreExecFileInfo.html#aa688d1e435b6ec2ab4e12ec0f78a0372',1,'SceLoadCoreExecFileInfo']]],
   ['iskernelmod_8',['isKernelMod',['../structSceLoadCoreExecFileInfo.html#ae1f24ecdcc946a4d385b0b3da519e226',1,'SceLoadCoreExecFileInfo']]],
   ['issignchecked_9',['isSignChecked',['../structSceLoadCoreExecFileInfo.html#a491cc6144ac7ea3dd1de8f2296c35e84',1,'SceLoadCoreExecFileInfo']]],
-  ['isuserlib_10',['isuserlib',['../structSceStubLibrary.html#a24004210c1a0ac885f279e409977d2f2',1,'SceStubLibrary::isUserLib'],['../structSceResidentLibrary.html#a090732606157fbac35b8b468744c7cbb',1,'SceResidentLibrary::isUserLib']]]
+  ['isuserlib_10',['isUserLib',['../structSceStubLibrary.html#a24004210c1a0ac885f279e409977d2f2',1,'SceStubLibrary::isUserLib'],['../structSceResidentLibrary.html#a090732606157fbac35b8b468744c7cbb',1,'SceResidentLibrary::isUserLib']]]
 ];

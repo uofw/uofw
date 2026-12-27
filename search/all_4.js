@@ -7,7 +7,7 @@ var searchData=
   ['clockgen_20module_4',['Clockgen Module',['../group__Clockgen.html',1,'']]],
   ['codes_5',['Error Codes',['../group__ErrorCodes.html',1,'']]],
   ['computetextsegmentchecksum_6',['computeTextSegmentChecksum',['../structSceModule.html#a217fd6a531c0a9fa631a6fe9ae723cf5',1,'SceModule']]],
-  ['configfile_7',['configfile',['../structSceKernelLoadExecVSHParam.html#a98ef52a6f7c4d189ecfce3d03a8b1824',1,'SceKernelLoadExecVSHParam::configFile'],['../structSceLoadCoreBootInfo.html#a120a5e3cf0a7f7b500c3639f57a9e330',1,'SceLoadCoreBootInfo::configFile']]],
+  ['configfile_7',['configFile',['../structSceLoadCoreBootInfo.html#a120a5e3cf0a7f7b500c3639f57a9e330',1,'SceLoadCoreBootInfo::configFile'],['../structSceKernelLoadExecVSHParam.html#a98ef52a6f7c4d189ecfce3d03a8b1824',1,'SceKernelLoadExecVSHParam::configFile']]],
   ['confp_8',['confp',['../structUsbDriver.html#a0cf716fae20d0f68ecdd6eebd3cea341',1,'UsbDriver']]],
   ['confp_5fhi_9',['confp_hi',['../structUsbDriver.html#a3aa8722de50e55f3edc9934aac702459',1,'UsbDriver']]],
   ['controller_20module_10',['Controller Module',['../group__Controller.html',1,'']]],

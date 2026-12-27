@@ -1,7 +1,7 @@
 var searchData=
 [
   ['unk_0',['unk',['../structSceLedConfiguration.html#a34b9391f59cee38123c37f01a8e7fa61',1,'SceLedConfiguration']]],
-  ['unk0_1',['unk0',['../structSceAudioInputParams.html#a76b9cf5bd0095b1e79e4bb5dd8db1c2a',1,'SceAudioInputParams::unk0'],['../structSceLoadCoreExecFileInfo.html#aaa2b1e08cdbbcc66f2f3ed88e4bbcec8',1,'SceLoadCoreExecFileInfo::unk0'],['../structSceStubLibrary.html#ad485b8be0ca63748a16454a633ab4500',1,'SceStubLibrary::unk0']]],
+  ['unk0_1',['unk0',['../structSceAudioInputParams.html#a76b9cf5bd0095b1e79e4bb5dd8db1c2a',1,'SceAudioInputParams::unk0'],['../structSceStubLibrary.html#ad485b8be0ca63748a16454a633ab4500',1,'SceStubLibrary::unk0'],['../structSceLoadCoreExecFileInfo.html#aaa2b1e08cdbbcc66f2f3ed88e4bbcec8',1,'SceLoadCoreExecFileInfo::unk0']]],
   ['unk1_2',['unk1',['../structSceCtrlInputDataTransferHandler.html#a4ac2b5681b0ebbcbc4cf5040f8ab69a9',1,'SceCtrlInputDataTransferHandler']]],
   ['unk100_3',['unk100',['../structSceLoadCoreBootInfo.html#ac30c428d050864fc23369f73834a3df9',1,'SceLoadCoreBootInfo']]],
   ['unk104_4',['unk104',['../structSceLoadCoreBootInfo.html#a9c8cff862168027e89226f18c07cb568',1,'SceLoadCoreBootInfo']]],

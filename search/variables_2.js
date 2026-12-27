@@ -4,7 +4,7 @@ var searchData=
   ['callback_1',['callback',['../structSceSysconPacket.html#a12d4aea21e0a9f0437cabd990d8accfb',1,'SceSysconPacket']]],
   ['cbid_2',['cbId',['../structSceGeDisplayList.html#ab585e75f900c18733ffef47ec44be9e7',1,'SceGeDisplayList']]],
   ['computetextsegmentchecksum_3',['computeTextSegmentChecksum',['../structSceModule.html#a217fd6a531c0a9fa631a6fe9ae723cf5',1,'SceModule']]],
-  ['configfile_4',['configfile',['../structSceLoadCoreBootInfo.html#a120a5e3cf0a7f7b500c3639f57a9e330',1,'SceLoadCoreBootInfo::configFile'],['../structSceKernelLoadExecVSHParam.html#a98ef52a6f7c4d189ecfce3d03a8b1824',1,'SceKernelLoadExecVSHParam::configFile']]],
+  ['configfile_4',['configFile',['../structSceLoadCoreBootInfo.html#a120a5e3cf0a7f7b500c3639f57a9e330',1,'SceLoadCoreBootInfo::configFile'],['../structSceKernelLoadExecVSHParam.html#a98ef52a6f7c4d189ecfce3d03a8b1824',1,'SceKernelLoadExecVSHParam::configFile']]],
   ['confp_5',['confp',['../structUsbDriver.html#a0cf716fae20d0f68ecdd6eebd3cea341',1,'UsbDriver']]],
   ['confp_5fhi_6',['confp_hi',['../structUsbDriver.html#a3aa8722de50e55f3edc9934aac702459',1,'UsbDriver']]],
   ['copyinputdata_7',['copyInputData',['../structSceCtrlInputDataTransferHandler.html#a2fb107e1c4c23c03ae56595e17719c1d',1,'SceCtrlInputDataTransferHandler']]],

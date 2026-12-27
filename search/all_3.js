@@ -9,7 +9,7 @@ var searchData=
   ['bootdata_6',['bootData',['../structSceLoadCoreBootModuleInfo.html#a9947be935f54ed0fa3bc5eeac14689ba',1,'SceLoadCoreBootModuleInfo']]],
   ['bpaddr_7',['bpAddr',['../structSceGeBreakpoint.html#a250123333b7ad7de9368099fe4863e19',1,'SceGeBreakpoint']]],
   ['bpcount_8',['bpCount',['../structSceGeBreakpoint.html#a290c4ce797aa0db0c2bb2d755798540a',1,'SceGeBreakpoint']]],
-  ['bsssize_9',['bsssize',['../structSceKernelModuleInfo.html#ac9b5703d609f3b456cb7fb3a3d190741',1,'SceKernelModuleInfo::bssSize'],['../structSceKernelModuleInfoV1.html#acae42ad04c51f481e1424847d8dbed9b',1,'SceKernelModuleInfoV1::bssSize'],['../structSceModule.html#ac667ca2dbb4466a36b84d3ea312967bd',1,'SceModule::bssSize'],['../structSceLoadCoreExecFileInfo.html#a20346fe995e7528eea2fceb5051df4b9',1,'SceLoadCoreExecFileInfo::bssSize']]],
+  ['bsssize_9',['bssSize',['../structSceLoadCoreExecFileInfo.html#a20346fe995e7528eea2fceb5051df4b9',1,'SceLoadCoreExecFileInfo::bssSize'],['../structSceModule.html#ac667ca2dbb4466a36b84d3ea312967bd',1,'SceModule::bssSize'],['../structSceKernelModuleInfo.html#ac9b5703d609f3b456cb7fb3a3d190741',1,'SceKernelModuleInfo::bssSize'],['../structSceKernelModuleInfoV1.html#acae42ad04c51f481e1424847d8dbed9b',1,'SceKernelModuleInfoV1::bssSize']]],
   ['buildversion_10',['buildVersion',['../structSceLoadCoreBootInfo.html#a90ebfbd2601be4d5ddd13e1d70443b4c',1,'SceLoadCoreBootInfo']]],
   ['bus_20driver_11',['USB Bus Driver',['../group__USBBD.html',1,'']]],
   ['busendpnumber_12',['busEndpNumber',['../structUsbEndpoint.html#a480789857ddf00ae57f3936d5712b634',1,'UsbEndpoint']]],

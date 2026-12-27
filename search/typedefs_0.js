@@ -10,7 +10,7 @@ var searchData=
   ['scekernelbuttoncallbackfunction_7',['SceKernelButtonCallbackFunction',['../group__Controller.html#ga1ad26bea0c0a50b6a26b8a64a8f541f1',1,'ctrl.h']]],
   ['scekernelrebootbeforeforkernel_8',['SceKernelRebootBeforeForKernel',['../group__Loadcore.html#ga2b68f13bd4ce0515ad12e9f4070e9eee',1,'loadcore.h']]],
   ['scemodule_9',['SceModule',['../group__Loadcore.html#ga806bc64aec4542b8124be1bdabeb3171',1,'loadcore.h']]],
-  ['scepowercallback_10',['scepowercallback',['../group__Kernel.html#ga17c68878dad95f176763366a69b6acd5',1,'ScePowerCallback:&#160;power_kernel.h'],['../group__User.html#ga17c68878dad95f176763366a69b6acd5',1,'ScePowerCallback:&#160;power_user.h']]],
+  ['scepowercallback_10',['ScePowerCallback',['../group__Kernel.html#ga17c68878dad95f176763366a69b6acd5',1,'ScePowerCallback:&#160;power_kernel.h'],['../group__User.html#ga17c68878dad95f176763366a69b6acd5',1,'ScePowerCallback:&#160;power_user.h']]],
   ['scepoweridletimercallback_11',['ScePowerIdleTimerCallback',['../group__Kernel.html#gadcf7e044f750eaed3d464d689e808a5c',1,'power_kernel.h']]],
   ['sceresidentlibrary_12',['SceResidentLibrary',['../group__Loadcore.html#ga7fb57d9ee94fb89a38d4414a2e0f5be3',1,'loadcore.h']]],
   ['scestimercb_13',['SceSTimerCb',['../group__SystemTimer.html#ga7916e458fc3867e5d1bd16386621bd54',1,'systimer.h']]],

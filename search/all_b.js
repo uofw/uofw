@@ -1,10 +1,10 @@
 var searchData=
 [
-  ['kernel_0',['kernel',['../group__InitForKernel.html',1,'Init For Kernel'],['../group__Kernel.html',1,'Kernel'],['../group__MediaManKernel.html',1,'Media_Manager Kernel']]],
+  ['kernel_0',['Kernel',['../group__InitForKernel.html',1,'Init For Kernel'],['../group__Kernel.html',1,'Kernel'],['../group__MediaManKernel.html',1,'Media_Manager Kernel']]],
   ['kernel_206_2060_1',['uOFW - The uOFW API for the PSP (Playstation Portable) Kernel 6.60.',['../index.html',1,'']]],
   ['kernel_20libraries_2',['StdioForUser/Kernel libraries',['../group__Stdio.html',1,'']]],
   ['kernel_5flibrary_5f3ad10d4d_3',['Kernel_Library_3AD10D4D',['../group__UsersystemLib.html#gac34f2ec2dd1b9079dd017aed7487a14a',1,'usersystemlib_kernel.h']]],
-  ['key_4',['key',['../structSceKernelLoadExecParam.html#a9c70f3c084997049dc4aefa789e4f6ac',1,'SceKernelLoadExecParam::key'],['../structSceKernelLoadExecVSHParam.html#af8121eaba7419ab0025e2417a39c17ef',1,'SceKernelLoadExecVSHParam::key']]],
+  ['key_4',['key',['../structSceKernelLoadExecVSHParam.html#af8121eaba7419ab0025e2417a39c17ef',1,'SceKernelLoadExecVSHParam::key'],['../structSceKernelLoadExecParam.html#a9c70f3c084997049dc4aefa789e4f6ac',1,'SceKernelLoadExecParam::key']]],
   ['kirk_5',['KIRK',['../group__KIRK.html',1,'']]],
   ['kirk_5faes_5fblock_5flen_6',['KIRK_AES_BLOCK_LEN',['../group__KIRK.html#ga3a0e82bdc58b2f25b4fc6e6d1b2f6548',1,'kirk.h']]],
   ['kirk_5fecdsa_5fpoint_5flen_7',['KIRK_ECDSA_POINT_LEN',['../group__KIRK.html#ga9961cba8e04fcd7d0a40f474bfc99d86',1,'kirk.h']]],
