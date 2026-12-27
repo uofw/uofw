@@ -3720,9 +3720,7 @@ int packVideoConfig(u8 *out, struct UsbCamVideoReq *req)
     out[9] = (u8)req->sharpness;
     out[10] = s_map8E0C[req->unk4];
     out[11] = (req->unk5 != 0);
-    v = (u32)req->unk6[0];
-    if (v > 0xFFFF)
-        v = 0xFFFF;
+    v = (u32)pspMin((s32)req->unk6[0], 0xFFFF);
     out[12] = (u8)v;
     out[13] = (u8)(v >> 8);
     out[14] = (u8)req->unk6[1];
@@ -4974,7 +4972,7 @@ int getUnk40000001(int *arg)
     res = sendAccCommand(67, 3, buf, 2);
     if (res < 0)
         goto unlock;
-    res = sceKernelWaitEventFlag(g_videoState.eventflag, 0x400, 1, &outBits, NULL);
+    res = sceKernelWaitEventFlag(g_videoState.eventflag, 0x10400, 1, &outBits, NULL);
     if (res < 0) {
         // The hardcoded line numbers in the error strings come from the
         // debug messages of the original binary and refer to its source.
@@ -5023,7 +5021,7 @@ int getUnk40000002(int *arg)
     res = sendAccCommand(64, 2, buf, 1);
     if (res < 0)
         goto unlock;
-    res = sceKernelWaitEventFlag(g_videoState.eventflag, 0x400, 1, &outBits, NULL);
+    res = sceKernelWaitEventFlag(g_videoState.eventflag, 0x10400, 1, &outBits, NULL);
     if (res < 0) {
         Kprintf("%serror - at waiting for event at line %d): 0x%08x\n", "", 866, outBits);
         goto unlock;
@@ -5059,7 +5057,7 @@ int getUnk40000003(int *arg)
     res = sendAccCommand(9, 3, NULL, 0);
     if (res < 0)
         goto unlock;
-    res = sceKernelWaitEventFlag(g_videoState.eventflag, 0x400, 1, &outBits, NULL);
+    res = sceKernelWaitEventFlag(g_videoState.eventflag, 0x10400, 1, &outBits, NULL);
     if (res < 0) {
         Kprintf("%serror - at waiting for event at line %d): 0x%08x\n", "", 917, outBits);
         goto unlock;
