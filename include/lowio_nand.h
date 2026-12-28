@@ -68,7 +68,7 @@ s32 sceNandReadPagesRawAll(u32 ppn, void *user, void *spare, u32 len);
 s32 sceNandGetPageSize(void);
 s32 sceNandDetectChip(void);
 s32 sceNandReadPagesRawExtra(u32 ppn, void *user, void *spare, u32 len);
-//s32 sceNandReadStatus();
+s32 sceNandReadStatus(void);
 s32 sceNandEraseBlock(u32);
 s32 sceNandCountChipMakersBBM(void);
 s32 sceNandCalcEcc(u8 *buf);

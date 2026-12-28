@@ -23,6 +23,9 @@
 #include <common_imp.h>
 #include <interruptman.h>
 #include <iofilemgr_kernel.h>
+#include <lowio_nand.h>
+#include <lowio_sysreg.h>
+#include <sysmem_kdebug.h>
 #include <sysmem_sysclib.h>
 #include <threadman_kernel.h>
 
@@ -79,6 +82,39 @@ static int   lfatfsDrvUmount(SceIoIob *iob, char *blockDev);
 static int   lfatfsDrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen);
 static int   lfatfsDrvCancel(SceIoIob *iob);
 
+/*
+ * State of the "lflash" raw block device (retail .data+0x448). Geometry and the
+ * access semaphore are filled in by lflashDrvInit; the +0x44..+0x263 region holds
+ * a 512-byte working buffer whose internal layout is decoded with the open/read
+ * path. Offsets in the comments are the retail struct offsets.
+ */
+typedef struct {
+    u32 unk00;              /* +0x00 */
+    u32 unk04;              /* +0x04 */
+    u32 unk08;              /* +0x08 */
+    u32 unk0c;              /* +0x0c */
+    u32 unk10;              /* +0x10 */
+    u32 unk14;              /* +0x14 */
+    u32 unk18;              /* +0x18 */
+    u32 pageSize;           /* +0x1c : NAND page size in bytes */
+    u32 pageShift;          /* +0x20 : log2(pageSize) = 31 - clz(pageSize) */
+    u32 pagesPerBlock;      /* +0x24 : NAND pages per block */
+    u32 blockSize;          /* +0x28 : pageSize * pagesPerBlock */
+    u32 unk2c;              /* +0x2c : geomRow[1] * pagesPerBlock */
+    u32 unk30;              /* +0x30 : geomRow[5] * pagesPerBlock */
+    u32 unk34;              /* +0x34 */
+    u32 geomIndex;          /* +0x38 : selected g_flashGeometry row */
+    const u32 *geomRow;     /* +0x3c : &g_flashGeometry[geomIndex][0] */
+    u32 dirty;              /* +0x40 */
+    u8  reserved44[0x10];   /* +0x44..0x53 */
+    u32 unk54;              /* +0x54 */
+    u32 unk58;              /* +0x58 */
+    u8  reserved5c[0x04];   /* +0x5c..0x5f */
+    u32 unk60;              /* +0x60 */
+    u8  sectorBuf[0x200];   /* +0x64..0x263 : 512-byte working buffer */
+    SceUID sema;            /* +0x264 : "SceLFlash" access semaphore */
+} LflashDev;
+
 /* lflash (logical block device) operations */
 static int   lflashDrvInit(SceIoDeviceEntry *dev);
 static int   lflashDrvExit(SceIoDeviceEntry *dev);
@@ -113,6 +149,10 @@ static int   lfatfsCloseAll(void);                        /* 0x0558 */
 static int   lfatfsStartAssignThread(int bootArg);       /* 0x2948 */
 static s32   lfatfsAssignThread(SceSize args, void *argp);/* 0x355c */
 static int   lfatfsPermCheck(void);                       /* 0x8f08 */
+static int   lflashProbeModel(u32 dipswHigh, u32 dipswLow);           /* 0xab48 */
+static int   lflashResolveModel(u32 bootType, int totalBlocks,
+                                u32 dipswHigh, u32 dipswLow);         /* 0xa6f4 */
+static int   lflashInitGeometry(LflashDev *dev);                      /* 0x9ca0 */
 int          lfatfsAuthorize(void);                       /* 0xacec / export BED8D616 */
 
 /*
@@ -204,7 +244,7 @@ static const u8 g_longNameMap[224] __attribute__((unused)) = {
  * Flash geometry presets, selected by NAND size. Each row describes one layout.
  * Retail .data+0x254. Field meanings decoded in cluster 2.
  */
-static const u32 g_flashGeometry[3][6] __attribute__((unused)) = {
+static const u32 g_flashGeometry[3][6] = {
     { 0x0800, 0x07c0, 0x04, 0x01f0, 0x01e0, 0x0780 },
     { 0x1000, 0x0fc0, 0x08, 0x01f8, 0x01e0, 0x0f00 },
     { 0x1000, 0x0f80, 0x08, 0x01f0, 0x01e0, 0x0f00 },
@@ -223,6 +263,12 @@ static const u8 g_lptKey[16] __attribute__((unused)) = {
 static SceUID g_vpl = -1;              /* data+0x00 : buffer VPL */
 static SceUID g_mutex = -1;            /* data+0x04 : driver mutex */
 static SceUID g_assignThreadId = -1;   /* data+0x250 : "SceLfatfsAssign" thread */
+
+/* Boot argument captured by lfatfsRegisterLflash (retail .data+0x440). */
+static int g_bootArg;
+
+/* State of the "lflash" raw block device (retail .data+0x448). */
+static LflashDev g_lflashDev;
 
 /*
  * ---------------------------------------------------------------------------
@@ -362,7 +408,7 @@ int sceLFatFs_driver_F28896C0(void)
 /* 0x8f98 : (re)register the "lflash" block device. */
 static int lfatfsRegisterLflash(int bootArg)
 {
-    (void)bootArg;
+    g_bootArg = bootArg;
     sceIoDelDrv("lflash");
     sceIoAddDrv(&g_lflashDrv);
     return 0;
@@ -458,7 +504,121 @@ static int lfatfsPermCheck(void)
  * The lflash block device exposes only init/exit/open/close/read/write/lseek/
  * ioctl/devctl; every directory and metadata operation is unsupported.
  */
-static int lflashDrvInit(SceIoDeviceEntry *dev) { (void)dev; return 0; }
+/*
+ * 0xab48 : pick a model code from the Tachyon revision and the hardware DIP
+ * switches. The returned code (0x01010000 / 0x01020000 / 0x02020000) selects a
+ * flash geometry row further down.
+ */
+static int lflashProbeModel(u32 dipswHigh, u32 dipswLow)
+{
+    if (sceSysregGetTachyonVersion() > 0x004FFFFF)
+        return 0x01020000;
+
+    if (((dipswLow >> 30) & 1) == 0 && ((dipswLow >> 28) & 1) == 0)
+        return 0x01010000;
+
+    if ((dipswHigh >> 31) & 1)
+        return 0x01010000;
+
+    return ((dipswHigh >> 30) & 1) ? 0x01020000 : 0x02020000;
+}
+
+/*
+ * 0xa6f4 : resolve the final model code. A non-zero boot argument overrides the
+ * hardware probe; a code of 0x02000000 is refined by the NAND block count.
+ */
+static int lflashResolveModel(u32 bootType, int totalBlocks,
+                              u32 dipswHigh, u32 dipswLow)
+{
+    int code = (int)bootType;
+
+    if (bootType == 0)
+        code = lflashProbeModel(dipswHigh, dipswLow);
+
+    if (code == 0x02000000)
+        return ((totalBlocks ^ 0x1000) != 0) ? 0x01010000 : 0x01020000;
+
+    return code;
+}
+
+/*
+ * 0x9ca0 : query the NAND geometry, choose a g_flashGeometry row from the model
+ * code and precompute the byte sizes the block device works with.
+ */
+static int lflashInitGeometry(LflashDev *dev)
+{
+    u32 pageSize;
+    int pagesPerBlock;
+    int totalBlocks;
+    u32 bootType;
+    u32 dipswHigh;
+    u32 dipswLow;
+    int code;
+    int geomIndex;
+
+    sceNandLock(0);
+    sceNandReadStatus();
+    sceNandUnlock();
+
+    sceNandLock(0);
+    pageSize = sceNandGetPageSize();
+    sceNandUnlock();
+    dev->pageSize = pageSize;
+    dev->pageShift = 31 - __builtin_clz(pageSize);
+
+    sceNandLock(0);
+    pagesPerBlock = sceNandGetPagesPerBlock();
+    totalBlocks = sceNandGetTotalBlocks();
+    dev->pagesPerBlock = pagesPerBlock;
+    sceNandUnlock();
+
+    bootType = g_bootArg & 0xFFFF0000;
+    dipswHigh = sceKernelDipswHigh32();
+    dipswLow = sceKernelDipswLow32();
+    code = lflashResolveModel(bootType, totalBlocks, dipswHigh, dipswLow);
+
+    if (code == 0x01020000)
+        geomIndex = 1;
+    else if (code == 0x02020000)
+        geomIndex = 2;
+    else
+        geomIndex = 0;
+
+    dev->geomIndex = geomIndex;
+    dev->geomRow = g_flashGeometry[geomIndex];
+
+    dev->blockSize = pageSize * pagesPerBlock;
+    dev->unk2c = dev->geomRow[1] * pagesPerBlock;
+    dev->unk30 = dev->geomRow[5] * pagesPerBlock;
+    dev->dirty = 0;
+    return 0;
+}
+
+/*
+ * 0x84a8 : initialize the lflash block device. VSH-level permission is required
+ * from user mode; the NAND geometry is read and an access semaphore created.
+ */
+static int lflashDrvInit(SceIoDeviceEntry *dev)
+{
+    LflashDev *d = &g_lflashDev;
+    int ret;
+
+    (void)dev;
+
+    if (pspK1IsUserMode() && sceKernelGetUserLevel() < SCE_USER_LEVEL_VSH)
+        return SCE_ERROR_ERRNO_NO_PERM;
+
+    ret = lflashInitGeometry(d);
+    if (ret < 0)
+        return ret;
+
+    /* Reject a geometry row that claims fewer than four reserved blocks. */
+    if (d->geomRow[2] < 4)
+        return 0x80270001;
+
+    d->sema = sceKernelCreateSema("SceLFlash", 1, 1, 1, NULL);
+    return 0;
+}
 /* 0x9170 */
 static int lflashDrvExit(SceIoDeviceEntry *dev)
 {
