@@ -44,6 +44,9 @@ SCE_SDK_VERSION(SDK_VERSION);
 /* Value of Umd9660File.state for an open file handle. */
 #define UMD9660_FILE_OPEN 128
 
+/* Sentinel written to Umd9660Mgr.discChangeFlag by the eject/insert callback. */
+#define UMD9660_DISC_CHANGED 0x5678
+
 /*
  * sceUmdMan_driver entry points imported by this module but not declared in
  * umdman.h; declared here with their observed ABI. The stub import library
@@ -52,6 +55,14 @@ SCE_SDK_VERSION(SDK_VERSION);
 extern s32 sceUmdMan_driver_4FB913A3(void);     /* cache/media status bits */
 extern s32 sceUmdMan_driver_8FF7C13A(void);     /* cache/media status */
 extern s32 sceUmdMan_driver_B0A43DA7(void);     /* read-error notify */
+extern s32 sceUmdMan_driver_0DC8D26D(void);     /* wait for the drive to become ready */
+
+/*
+ * sceUmdCache_driver entry points used by the read path (no public header). The
+ * stub import library exports them under these sceUmdCache_driver_<NID> names.
+ */
+extern s32 sceUmdCache_driver_BBB3F604(void);   /* flush the UMD cache on a disc change */
+extern s32 sceUmdCache_driver_CF91F80F(void);   /* refresh the UMD cache after a read */
 
 /**
  * Per-open-file descriptor (manager.files[]), pointed to by iob->i_private.
@@ -123,12 +134,15 @@ typedef struct {
  * byte-accurate against the 6.60 retail layout.
  */
 typedef struct {
-    u8 unk0000[0x10];                       /* 0x0000 */
+    s32 discChangeFlag;                     /* 0x0000: UMD9660_DISC_CHANGED while a disc swap is pending */
+    u8 unk0004[0x0c];                       /* 0x0004 */
     SceSysmemPartitionInfo partInfo;        /* 0x0010: user-memory bounds (queried in start) */
     u8 unk0020[0x08];                       /* 0x0020 */
     Umd9660Ctx ctx;                         /* 0x0028 */
     Umd9660File files[UMD9660_MAX_FILES];   /* 0x0040 .. 0x0380 */
-    u8 unk0380[0x1424 - 0x380];             /* 0x0380 */
+    u8 unk0380[0x13a4 - 0x380];             /* 0x0380 */
+    s32 cacheEnabled;                       /* 0x13a4: non-zero when the UMD cache is active */
+    u8 unk13a8[0x1424 - 0x13a8];            /* 0x13a8 */
     /* Disc-layout fields, populated while mounting the UMD (dual-layer aware). */
     s32 unk1424;                            /* 0x1424 (export 7EB57F56) */
     s32 unk1428;                            /* 0x1428 (export 40FF9B68) */
@@ -186,7 +200,9 @@ static s32 umd9660ReadStackHandler(void *args);                 /* @0x147c */
 static s32 umd9660ReadSectors(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd);    /* sub_1e34 */
 static s32 umd9660ReadSectorsInner(Umd9660Pool *unit, void *buf, s32 bytes,
                                    Umd9660ReadCmd *cmd, s32 mode);                               /* sub_1ea0 */
-static s32 umd9660_sub_1f4c(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd);       /* cache/raw read loop (C5b) */
+static s32 umd9660ReadWithCache(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd);   /* sub_1f4c */
+static s32 umd9660ReadExec(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode, s32 variant); /* sub_2124 */
+static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode);        /* ISO read engine, monster (C5b/C3) */
 static int umd9660IoctlInternal(SceIoIob *iob, int cmd, void *indata, SceSize inlen,
                                 void *outdata, SceSize outlen);
 static int umd9660DevctlInternal(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen,
@@ -310,15 +326,93 @@ static int umd9660OpenFile(SceIoIob *iob, char *path, int flags, Umd9660Pool *un
 }
 
 /*
- * sub_1f4c: cache-or-raw sector read with disc-change retry. Selects a transfer
- * mode from the command flags and the global cache-enabled flag, waits for the
- * drive if the UMD is still authenticating, and drives the ISO9660 read engine
- * (umdman / umdcache). Stubbed until cluster C5b.
+ * sub_2184 / sub_2244: the ISO9660 sector and directory read engine (~680
+ * instructions) that drives the UMD device through umdman/umdcache. Reversed in
+ * a later C5b/C3 pass; stubbed for now.
  */
-static s32 umd9660_sub_1f4c(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd)
+static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode)
 {
-    (void)unit; (void)buf; (void)bytes; (void)cmd;
+    (void)unit; (void)cmd; (void)buf; (void)mode;
     return 0;
+}
+
+/* sub_2124: validate the read parameters before entering the read engine. */
+static s32 umd9660ReadExec(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode, s32 variant)
+{
+    if (unit == NULL || cmd == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (buf == NULL || mode >= 8)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if ((u32)variant >= 3)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    return umd9660_sub_2184(unit, cmd, buf, mode);
+}
+
+/*
+ * sub_1f4c: read sectors through the cache (or raw) with disc-change retry.
+ * Builds a transfer mode from the command flags and the cache-enabled flag,
+ * waits for the drive if the UMD is still spinning up, flushes/refreshes the
+ * cache around a disc change, then runs the read engine.
+ */
+static s32 umd9660ReadWithCache(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd)
+{
+    s32 mode;
+    s32 variant;
+    s32 ret;
+    s32 retried = 0;
+
+    if (unit == NULL || cmd == NULL || buf == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (bytes < cmd->bytes)
+        return SCE_ERROR_ERRNO_NO_FREE_BUF_SPACE;
+
+    mode = (cmd->unk18 != 0) ? 1 : 0;
+    if (cmd->bytesDup != 0)
+        mode |= 2;
+    if (cmd->unk1c != 0)
+        mode |= 4;
+
+    if (g_umd9660.cacheEnabled == 0)
+        goto wait_ready;
+    if (sceUmdMan_driver_65E2B3E0() != 0)
+        goto not_present;
+
+loop_body:
+    if (g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED)
+        sceUmdCache_driver_BBB3F604();
+
+    if (mode == 3 || mode == 7) {
+        s32 v = cmd->unk18;
+        if (v == 0)
+            variant = 1;
+        else if (v < 4)
+            variant = 2;
+        else if ((v & 3) != 0)
+            variant = 2;
+        else
+            variant = 1;
+    } else {
+        variant = 0;
+    }
+
+    ret = umd9660ReadExec(unit, cmd, buf, mode, variant);
+
+    if (g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED)
+        sceUmdCache_driver_CF91F80F();
+    if (retried)
+        sceUmdMan_driver_B0A43DA7();
+    return ret;
+
+not_present:
+    if ((sceUmdMan_driver_4FB913A3() & 0x40) == 0)
+        goto loop_body;
+
+wait_ready:
+    ret = sceUmdMan_driver_0DC8D26D();
+    if (ret < 0)
+        return ret;
+    retried = 1;
+    goto loop_body;
 }
 
 /*
@@ -335,7 +429,7 @@ static s32 umd9660ReadSectorsInner(Umd9660Pool *unit, void *buf, s32 bytes,
     if (bytes == 0)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
     if (mode == 1)
-        return umd9660_sub_1f4c(unit, buf, bytes, cmd);
+        return umd9660ReadWithCache(unit, buf, bytes, cmd);
     return (mode == 2) ? SCE_ERROR_ERRNO_NOT_SUPPORTED : SCE_ERROR_ERRNO_INVALID_ARGUMENT;
 }
 
