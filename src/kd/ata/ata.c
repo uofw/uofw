@@ -68,6 +68,16 @@ SCE_SDK_VERSION(SDK_VERSION);
 /* clk/io enable selector bits (see ata.h). */
 
 /**
+ * Per-drive block returned by sceAta_driver_D225B43E. 0x40 bytes; only the
+ * status word at offset 0x04 is understood so far.
+ */
+typedef struct {
+    u32 unk00;              /* 0x00                                              */
+    u32 stat;              /* 0x04 - driver status flags (Set/ClearDriveStat)   */
+    u8  reserved08[0x38];   /* 0x08                                              */
+} SceAtaDrive;
+
+/**
  * The global driver context. It lives in a single ~0xF8 byte data object; the
  * field offsets below match the retail layout. Many members are still being
  * reverse engineered and are kept as reserved padding so the offsets line up.
@@ -75,12 +85,12 @@ SCE_SDK_VERSION(SDK_VERSION);
 typedef struct {
     s32 unk00;              /* 0x00 - initialised to -1                          */
     u8  reserved04[0x3C];   /* 0x04                                              */
-    u8  drive[0x40];        /* 0x40 - per-drive block (sceAta_driver_D225B43E)   */
+    SceAtaDrive drive;      /* 0x40 - per-drive block (sceAta_driver_D225B43E)   */
     s32 clkIoRefCount;      /* 0x80 - clk/io acquisition count                   */
     s32 unk84;              /* 0x84                                              */
     u8  reserved88[0x3C];   /* 0x88                                              */
     s32 unkC4;              /* 0xC4                                              */
-    s32 unkC8;              /* 0xC8                                              */
+    u32 intrStateFlag;      /* 0xC8 - interrupt-state flag word (Set/Clear/Get)  */
     u32 ahbCmd;             /* 0xCC - AHB bus-setup descriptor                   */
     u32 ahbD0;              /* 0xD0                                              */
     u32 ahbD4;              /* 0xD4                                              */
@@ -267,6 +277,34 @@ s32 sceAtaSelectDevice(s32 device)
         sceAtaWaitBusBusy2();
     }
     return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Per-drive status flags                                                    */
+/* ------------------------------------------------------------------------- */
+
+/** OR the given flags into the drive's status word (interrupts disabled). */
+void sceAtaSetDriveStat(s32 device, u32 stat)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    SceAtaDrive *drive = sceAta_driver_D225B43E(device);
+
+    if (drive != NULL)
+        drive->stat |= stat;
+
+    sceKernelCpuResumeIntr(intr);
+}
+
+/** Clear the given flags from the drive's status word (interrupts disabled). */
+void sceAtaClearDriveStat(s32 device, u32 stat)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    SceAtaDrive *drive = sceAta_driver_D225B43E(device);
+
+    if (drive != NULL)
+        drive->stat &= ~stat;
+
+    sceKernelCpuResumeIntr(intr);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -528,28 +566,69 @@ s32 sceAta_driver_A52D77C0(s32 enable)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Interrupt-state flag word and context accessors                           */
+/* ------------------------------------------------------------------------- */
+
+/** OR bits into the interrupt-state flag word (interrupts disabled). */
+void sceAta_driver_96B01017(u32 flags)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    g_ata.intrStateFlag |= flags;
+    sceKernelCpuResumeIntr(intr);
+}
+
+/** Clear bits from the interrupt-state flag word (interrupts disabled). */
+void sceAtaClearIntrStateFlag(u32 flags)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    g_ata.intrStateFlag &= ~flags;
+    sceKernelCpuResumeIntr(intr);
+}
+
+/** Read the interrupt-state flag word. */
+u32 sceAta_driver_3F4388F8(void)
+{
+    return g_ata.intrStateFlag;
+}
+
+/** Return a pointer to the context field at 0x84. */
+void *sceAta_driver_0DE2AB0F(void)
+{
+    return &g_ata.unk84;
+}
+
+/** Store the context field at 0xC4. */
+void sceAta_driver_1C81BDE8(s32 value)
+{
+    g_ata.unkC4 = value;
+}
+
+/** Read the context field at 0xC4. */
+s32 sceAta_driver_24AD2A7A(void)
+{
+    return g_ata.unkC4;
+}
+
+/** No-op in the retail driver. */
+void sceAta_driver_250C0EAE(void)
+{
+}
+
+/* ------------------------------------------------------------------------- */
 /* TODO: reverse engineer the remaining exports.                             */
 /* ------------------------------------------------------------------------- */
 
-s32 sceAtaSetDriveStat(s32 arg0) { (void)arg0; return 0; }
-s32 sceAtaClearDriveStat(void) { return 0; }
-s32 sceAtaClearIntrStateFlag(void) { return 0; }
 s32 sceAtaScanDevice(void) { return 0; }
 s32 sceAtaExecPacketCmd(void) { return 0; }
 
 s32 sceAta_driver_01B3A40B(void) { return 0; }
 s32 sceAta_driver_0DBF2E8B(void) { return 0; }
-s32 sceAta_driver_0DE2AB0F(void) { return 0; }
 s32 sceAta_driver_137694B8(void) { return 0; }
-s32 sceAta_driver_1C81BDE8(void) { return 0; }
-s32 sceAta_driver_24AD2A7A(void) { return 0; }
-s32 sceAta_driver_250C0EAE(void) { return 0; }
 s32 sceAta_driver_2F774AE3(void) { return 0; }
 s32 sceAta_driver_2F7BE141(void) { return 0; }
 s32 sceAta_driver_30BFEDC3(void) { return 0; }
 s32 sceAta_driver_3265D064(void) { return 0; }
 s32 sceAta_driver_33E53775(void) { return 0; }
-s32 sceAta_driver_3F4388F8(void) { return 0; }
 s32 sceAta_driver_47B8CD42(void) { return 0; }
 s32 sceAta_driver_51844CB6(void) { return 0; }
 s32 sceAta_driver_52F330AB(void) { return 0; }
@@ -559,7 +638,6 @@ s32 sceAta_driver_5E3C6F4E(void) { return 0; }
 s32 sceAta_driver_61368F99(void) { return 0; }
 s32 sceAta_driver_649D9DC2(void) { return 0; }
 s32 sceAta_driver_8B32C14C(void) { return 0; }
-s32 sceAta_driver_96B01017(void) { return 0; }
 s32 sceAta_driver_A6EF2040(void) { return 0; }
 s32 sceAta_driver_AAAE466C(void) { return 0; }
 s32 sceAta_driver_AC5755D8(void) { return 0; }
