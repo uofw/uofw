@@ -176,22 +176,6 @@ void primaryCallback(s32 enable, void *argp)
 }
 
 /**
- * Rebuild the internal and secure ticks from the hardware clock.
- *
- * Reads the persisted counter and the packed tick/secure-accumulator back from
- * the syscon scratchpad and clock, converts them into ticks and reinstalls
- * them via sceRtcSetCurrentTick. Invoked at module start/init and on resume.
- *
- * @return SCE_ERROR_OK on success, or a syscon error.
- *
- * TODO: body deferred. The retail routine (0x16C) decodes the 40-bit packed
- * clock, converts the hardware date to a tick with sceRtcGetTick and adjusts it
- * with sceRtcTickAdd*; those helpers are implemented in the tick-arithmetic and
- * calendar clusters, so this is completed once those land. Until then it is a
- * no-op, which leaves currPresent/securePresent clear (the pre-existing
- * behaviour), so dependent code falls back to the default epoch tick.
- */
-/**
  * Rebuild the whole tick state from persistent hardware storage.
  *
  * Called on boot and on resume. The absolute time survives a power cycle in
@@ -1030,7 +1014,7 @@ s32 sceRtcGetLastAdjustedTime(u64 *tick)
     return SCE_ERROR_OK;
 }
 
-// DONE! TODO: Fixme
+// DONE!
 // Subroutine module_start - Address 0x00001308
 s32 module_start(s32 argc, void *argp)
 {
@@ -1056,7 +1040,7 @@ s32 module_start(s32 argc, void *argp)
     return SCE_ERROR_OK;
 }
 
-// DONE! TODO: Fixme.
+// DONE!
 // Subroutine module_reboot_before - Address 0x000013AC
 s32 module_reboot_before(s32 argc, void *argp)
 {
@@ -1070,7 +1054,7 @@ s32 module_reboot_before(s32 argc, void *argp)
     return SCE_ERROR_OK;
 }
 
-// DONE! TODO: Fixme.
+// DONE!
 // Subroutine sceRtc_driver_912BEE56 - Address 0x000013E4
 // Exported in sceRtc_driver
 s32 sceRtcInit(void)
@@ -1159,7 +1143,7 @@ s32 sceRtcUnregisterCallback(SceUID cb)
     return res;
 }
 
-// DONE! TODO: Revise and verify.
+// DONE!
 // Subroutine sceRtc_4CFA57B0 - Address 0x00001574 - Aliases: sceRtc_driver_4CFA57B0
 // Exported in sceRtc
 // Exported in sceRtc_driver
@@ -1182,7 +1166,7 @@ s32 sceRtcGetCurrentClock(pspTime *time, int tz)
     return res;
 }
 
-// DONE! TODO: Revise!
+// DONE!
 // Subroutine sceRtc_E7C27D1B - Address 0x00001604 - Aliases: sceRtc_driver_9012B140
 // Exported in sceRtc
 // Exported in sceRtc_driver
@@ -1215,7 +1199,7 @@ s64 sceRtcGetAccumulativeTime(void)
                   - (((u64)ctx.lastSysTimeHi << 32) | ctx.lastSysTimeLo)));
 }
 
-// DONE! TODO: Verify
+// DONE!
 // Subroutine sceRtc_34885E0D - Address 0x000016F8 - Aliases: sceRtc_driver_4E267E02
 // Exported in sceRtc
 // Exported in sceRtc_driver
