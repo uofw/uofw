@@ -78,6 +78,16 @@ typedef struct {
 } SceAtaDrive;
 
 /**
+ * A registered driver callback: handler function, a user argument and the gp
+ * value to restore before invoking it. 0x0C bytes.
+ */
+typedef struct {
+    void *func;             /* 0x00 - handler function                           */
+    s32   arg;              /* 0x04 - user argument                              */
+    s32   gp;               /* 0x08 - gp to restore for the handler              */
+} SceAtaCallback;
+
+/**
  * The global driver context. It lives in a single ~0xF8 byte data object; the
  * field offsets below match the retail layout. Many members are still being
  * reverse engineered and are kept as reserved padding so the offsets line up.
@@ -87,8 +97,10 @@ typedef struct {
     u8  reserved04[0x3C];   /* 0x04                                              */
     SceAtaDrive drive;      /* 0x40 - per-drive block (sceAta_driver_D225B43E)   */
     s32 clkIoRefCount;      /* 0x80 - clk/io acquisition count                   */
-    s32 unk84;              /* 0x84                                              */
-    u8  reserved88[0x3C];   /* 0x88                                              */
+    void *handlerFunc;      /* 0x84 - handler (B13F6489 set / A6EF2040 clear)    */
+    s32   handlerGp;        /* 0x88 - gp for the handler                         */
+    SceAtaCallback cb[4];   /* 0x8C - event callbacks (0x8C/0x98/0xA4/0xB0)      */
+    u8  reservedBC[0x08];   /* 0xBC                                              */
     s32 unkC4;              /* 0xC4                                              */
     u32 intrStateFlag;      /* 0xC8 - interrupt-state flag word (Set/Clear/Get)  */
     u32 ahbCmd;             /* 0xCC - AHB bus-setup descriptor                   */
@@ -591,10 +603,10 @@ u32 sceAta_driver_3F4388F8(void)
     return g_ata.intrStateFlag;
 }
 
-/** Return a pointer to the context field at 0x84. */
+/** Return a pointer to the handler/callback registration table (0x84). */
 void *sceAta_driver_0DE2AB0F(void)
 {
-    return &g_ata.unk84;
+    return &g_ata.handlerFunc;
 }
 
 /** Store the context field at 0xC4. */
@@ -615,14 +627,76 @@ void sceAta_driver_250C0EAE(void)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Handler / event-callback registration                                     */
+/* ------------------------------------------------------------------------- */
+
+/** Register the primary handler (func + its gp), interrupts disabled. */
+void sceAta_driver_B13F6489(void *func)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    g_ata.handlerFunc = func;
+    g_ata.handlerGp = pspGetGp();
+    sceKernelCpuResumeIntr(intr);
+}
+
+/** Clear the primary handler registration. */
+void sceAta_driver_A6EF2040(void)
+{
+    g_ata.handlerFunc = NULL;
+    g_ata.handlerGp = 0;
+}
+
+/** Register event callback 0 (func + arg + gp), interrupts disabled. */
+s32 sceAta_driver_01B3A40B(void *func, s32 arg)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    g_ata.cb[0].func = func;
+    g_ata.cb[0].arg = arg;
+    g_ata.cb[0].gp = pspGetGp();
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/** Register event callback 1 (func + arg + gp), interrupts disabled. */
+s32 sceAta_driver_5E3C6F4E(void *func, s32 arg)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    g_ata.cb[1].func = func;
+    g_ata.cb[1].arg = arg;
+    g_ata.cb[1].gp = pspGetGp();
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/** Register event callback 2 (func + arg + gp), interrupts disabled. */
+s32 sceAta_driver_649D9DC2(void *func, s32 arg)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    g_ata.cb[2].func = func;
+    g_ata.cb[2].arg = arg;
+    g_ata.cb[2].gp = pspGetGp();
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/** Register event callback 3 (func + arg + gp), interrupts disabled. */
+s32 sceAta_driver_0DBF2E8B(void *func, s32 arg)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    g_ata.cb[3].func = func;
+    g_ata.cb[3].arg = arg;
+    g_ata.cb[3].gp = pspGetGp();
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
 /* TODO: reverse engineer the remaining exports.                             */
 /* ------------------------------------------------------------------------- */
 
 s32 sceAtaScanDevice(void) { return 0; }
 s32 sceAtaExecPacketCmd(void) { return 0; }
 
-s32 sceAta_driver_01B3A40B(void) { return 0; }
-s32 sceAta_driver_0DBF2E8B(void) { return 0; }
 s32 sceAta_driver_137694B8(void) { return 0; }
 s32 sceAta_driver_2F774AE3(void) { return 0; }
 s32 sceAta_driver_2F7BE141(void) { return 0; }
@@ -634,14 +708,10 @@ s32 sceAta_driver_51844CB6(void) { return 0; }
 s32 sceAta_driver_52F330AB(void) { return 0; }
 s32 sceAta_driver_591F4A01(void) { return 0; }
 s32 sceAta_driver_5DBACD0F(void) { return 0; }
-s32 sceAta_driver_5E3C6F4E(void) { return 0; }
 s32 sceAta_driver_61368F99(void) { return 0; }
-s32 sceAta_driver_649D9DC2(void) { return 0; }
 s32 sceAta_driver_8B32C14C(void) { return 0; }
-s32 sceAta_driver_A6EF2040(void) { return 0; }
 s32 sceAta_driver_AAAE466C(void) { return 0; }
 s32 sceAta_driver_AC5755D8(void) { return 0; }
-s32 sceAta_driver_B13F6489(void) { return 0; }
 s32 sceAta_driver_B4D5F4FE(void) { return 0; }
 s32 sceAta_driver_B624B950(void) { return 0; }
 s32 sceAta_driver_C144826E(void) { return 0; }
