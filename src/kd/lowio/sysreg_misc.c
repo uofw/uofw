@@ -79,8 +79,8 @@ static s32 sysregSysEventHandler(s32 eventId __attribute__((unused)), char *even
     return 0;
 }
 
-/* Subroutine sceSysreg_driver_4841B2D2 - Address 0x00001788 */
-s32 sceSysreg_driver_4841B2D2(s32 set)
+/* Subroutine sceSysregVblankIRQPolar - Address 0x00001788 */
+s32 sceSysregVblankIRQPolar(s32 set)
 {
     s32 oldIntr = sceKernelCpuSuspendIntr();
     u32 val = HW(0xBC10003C);
@@ -195,8 +195,8 @@ s32 sceSysreg_driver_80944C8A(void)
     return SCE_ERROR_NOT_SUPPORTED;
 }
 
-/* Subroutine sceSysreg_driver_4E5C86AA - Address 0x00001A80 */
-s32 sceSysreg_driver_4E5C86AA(void)
+/* Subroutine sceSysregGenerateVblankIRQ - Address 0x00001A80 */
+s32 sceSysregGenerateVblankIRQ(void)
 {
     s32 oldIntr = sceKernelCpuSuspendIntr();
     u32 val = HW(0xBC10003C);
@@ -369,8 +369,8 @@ s32 sceSysregMsifDelaySelect(u32 no, u32 sel)
     return oldSel;
 }
 
-/* Subroutine sceSysreg_driver_C2F3061F - Address 0x00001EF8 */
-s32 sceSysreg_driver_C2F3061F(u32 no, u32 sel)
+/* Subroutine sceSysregLcdcClkSelect - Address 0x00001EF8 */
+s32 sceSysregLcdcClkSelect(u32 no, u32 sel)
 {
     s32 oldIntr;
     u32 val;
@@ -619,7 +619,7 @@ s32 sceSysregRequestIntr(u32 cpu, u32 intr)
     if (intr >= 32 || cpu >= 2)
         return SCE_ERROR_INVALID_INDEX;
 
-    sceSysreg_driver_554E97F7((u32 *)(0xBFC00400 + cpu * 4), 0, 1 << intr);
+    sceSysregSramAtomicRMW((u32 *)(0xBFC00400 + cpu * 4), 0, 1 << intr);
     if (cpu != (u32)pspCop0StateGet(COP0_STATE_CPUID))
         sceSysregInterruptToOther();
     return 0;
@@ -640,8 +640,8 @@ s32 sceSysregIntrEnd(void)
     return 0;
 }
 
-/* Subroutine sceSysreg_driver_BE1FF8BD - Address 0x000027A4 */
-s32 sceSysreg_driver_BE1FF8BD(u32 intr)
+/* Subroutine sceSysregEnableIntr - Address 0x000027A4 */
+s32 sceSysregEnableIntr(u32 intr)
 {
     s32 oldIntr;
     s32 wasSet;
@@ -658,8 +658,8 @@ s32 sceSysreg_driver_BE1FF8BD(u32 intr)
     return wasSet;
 }
 
-/* Subroutine sceSysreg_driver_BD7B035B - Address 0x0000280C */
-s32 sceSysreg_driver_BD7B035B(u32 intr)
+/* Subroutine sceSysregDisableIntr - Address 0x0000280C */
+s32 sceSysregDisableIntr(u32 intr)
 {
     s32 oldIntr;
     s32 wasSet;
@@ -676,15 +676,15 @@ s32 sceSysreg_driver_BD7B035B(u32 intr)
     return wasSet;
 }
 
-/* Subroutine sceSysreg_driver_20B1D0A9 - Address 0x00002878 */
-s32 sceSysreg_driver_20B1D0A9(u32 cpu, u32 intr)
+/* Subroutine sceSysregAcquireIntr - Address 0x00002878 */
+s32 sceSysregAcquireIntr(u32 cpu, u32 intr)
 {
     u32 val;
 
     if (intr >= 32 || cpu >= 2)
         return SCE_ERROR_INVALID_INDEX;
 
-    val = sceSysreg_driver_554E97F7((u32 *)(0xBFC00400 + cpu * 4), ~(1 << intr), 0);
+    val = sceSysregSramAtomicRMW((u32 *)(0xBFC00400 + cpu * 4), ~(1 << intr), 0);
     return (val >> intr) & 0x1;
 }
 
@@ -692,7 +692,7 @@ s32 sceSysreg_driver_20B1D0A9(u32 cpu, u32 intr)
 static s32 sysregIntrHandler(s32 intrNum, void *arg __attribute__((unused)), s32 arg2)
 {
     u32 *reg = (u32 *)(0xBFC00400 + pspCop0StateGet(COP0_STATE_CPUID) * 4);
-    u32 pending = sceSysreg_driver_1E62714E(reg) & g_sysregSubIntr.mask;
+    u32 pending = sceSysregSramAtomicRead(reg) & g_sysregSubIntr.mask;
 
     if (pending != 0) {
         /* Start the search at the sub interrupt following the last one handled. */
@@ -700,7 +700,7 @@ static s32 sysregIntrHandler(s32 intrNum, void *arg __attribute__((unused)), s32
         u32 rotated = (pending >> next) | (pending << (32 - next));
         s32 subIntrNum = (next - pspClz(rotated) + 31) & 0x1F;
 
-        sceSysreg_driver_554E97F7(reg, ~(1 << subIntrNum), 0);
+        sceSysregSramAtomicRMW(reg, ~(1 << subIntrNum), 0);
         g_sysregSubIntr.next = (g_sysregSubIntr.next + 1) & 0x1F;
         sceKernelCallSubIntrHandler(intrNum, subIntrNum, subIntrNum, arg2);
     }
@@ -742,7 +742,7 @@ static s32 sysregSubIntrResume(s32 intrNum __attribute__((unused)), s32 subIntrN
 /* Subroutine sysregSubIntrIsOccurred - Address 0x00002A5C */
 static s32 sysregSubIntrIsOccurred(s32 intrNum __attribute__((unused)), s32 subIntrNum)
 {
-    u32 val = sceSysreg_driver_1E62714E((u32 *)(0xBFC00400 + pspCop0StateGet(COP0_STATE_CPUID) * 4));
+    u32 val = sceSysregSramAtomicRead((u32 *)(0xBFC00400 + pspCop0StateGet(COP0_STATE_CPUID) * 4));
 
     return (val >> subIntrNum) & 0x1;
 }

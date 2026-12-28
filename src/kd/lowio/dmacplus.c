@@ -139,9 +139,9 @@ static s32 dmacplusSc128End(void);
 static s32 dmacplusSc128QuerySuspend(void);
 static s32 dmacplusSc128Resume(void);
 
-s32 sceDmacplus_driver_A3AA8D00(u32 addr);
-s32 sceDmacplus_driver_ED849260(void);
-s32 sceDmacplus_driver_BF0DB45E(s32 mode, u32 *errRegs);
+s32 sceDmacplusLcdcSetBaseAddr(u32 addr);
+s32 sceDmacplusLcdcEnable(void);
+s32 sceDmacplusAvcSync(s32 mode, u32 *errRegs);
 
 /* Exported under both names. */
 s32 sceDmacMemcpy(void *dst, const void *src, SceSize size);
@@ -349,12 +349,12 @@ static s32 dmacplusLcdcInit(void)
             addr = HW(0xBC800100);
     }
 
-    sceDmacplus_driver_A3AA8D00(addr);
+    sceDmacplusLcdcSetBaseAddr(addr);
     sceKernelRegisterSubIntrHandler(SCE_DMACPLUS_INT, 1, dmacplusLcdcIntrHandler, NULL);
     sceKernelEnableSubIntr(SCE_DMACPLUS_INT, 1);
     HW(0xBC800110) |= 0x2;
     sceKernelCpuResumeIntrWithSync(oldIntr);
-    sceDmacplus_driver_ED849260();
+    sceDmacplusLcdcEnable();
     return 0;
 }
 
@@ -377,14 +377,14 @@ static s32 dmacplusLcdcResume(s32 flag)
             HW(0xBC800110) |= 0x1;
     } else {
         g_dmacplusLcdc.unk4 = 0;
-        sceDmacplus_driver_A3AA8D00(0);
+        sceDmacplusLcdcSetBaseAddr(0);
     }
 
     return 0;
 }
 
-/* Subroutine sceDmacplus_driver_A3AA8D00 - Address 0x0000559C */
-s32 sceDmacplus_driver_A3AA8D00(u32 addr)
+/* Subroutine sceDmacplusLcdcSetBaseAddr - Address 0x0000559C */
+s32 sceDmacplusLcdcSetBaseAddr(u32 addr)
 {
     s32 oldIntr;
     u32 ctrl;
@@ -436,8 +436,8 @@ s32 sceDmacplus_driver_A3AA8D00(u32 addr)
     return 0;
 }
 
-/* Subroutine sceDmacplus_driver_88ACB6F1 - Address 0x000057C0 */
-s32 sceDmacplus_driver_88ACB6F1(u32 arg0, u32 arg1, u32 arg2)
+/* Subroutine sceDmacplusLcdcSetFormat - Address 0x000057C0 */
+s32 sceDmacplusLcdcSetFormat(u32 arg0, u32 arg1, u32 arg2)
 {
     if ((arg0 & 0x7) || (arg1 & 0x3F))
         return SCE_ERROR_INVALID_SIZE;
@@ -455,8 +455,8 @@ s32 sceDmacplus_driver_88ACB6F1(u32 arg0, u32 arg1, u32 arg2)
     return 0;
 }
 
-/* Subroutine sceDmacplus_driver_33CD36DD - Address 0x00005844 */
-s32 sceDmacplus_driver_33CD36DD(u32 *arg0, u32 *arg1, u32 *arg2)
+/* Subroutine sceDmacplusLcdcGetFormat - Address 0x00005844 */
+s32 sceDmacplusLcdcGetFormat(u32 *arg0, u32 *arg1, u32 *arg2)
 {
     if (arg0 != NULL)
         *arg0 = g_dmacplusLcdc.unkC;
@@ -467,8 +467,8 @@ s32 sceDmacplus_driver_33CD36DD(u32 *arg0, u32 *arg1, u32 *arg2)
     return 0;
 }
 
-/* Subroutine sceDmacplus_driver_ED849260 - Address 0x0000587C */
-s32 sceDmacplus_driver_ED849260(void)
+/* Subroutine sceDmacplusLcdcEnable - Address 0x0000587C */
+s32 sceDmacplusLcdcEnable(void)
 {
     s32 oldIntr;
     s32 ret;
@@ -521,14 +521,14 @@ static s32 dmacplusLcdcSuspend(void)
     return 0;
 }
 
-/* Subroutine sceDmacplus_driver_CCCF6069 - Address 0x000059D0 */
-u32 sceDmacplus_driver_CCCF6069(void)
+/* Subroutine sceDmacplusLcdcGetBaseAddr - Address 0x000059D0 */
+u32 sceDmacplusLcdcGetBaseAddr(void)
 {
     return g_dmacplusLcdc.addr;
 }
 
-/* Subroutine sceDmacplus_driver_E9B746F9 - Address 0x000059DC */
-s32 sceDmacplus_driver_E9B746F9(void)
+/* Subroutine sceDmacplusLcdcDisable - Address 0x000059DC */
+s32 sceDmacplusLcdcDisable(void)
 {
     s32 oldIntr;
     s32 ret;
@@ -634,8 +634,8 @@ s32 sceDmacplus_driver_9C492B9B(u32 dstAddr, u32 dstAddr2, SceDmacplusAvcParam *
     return SCE_ERROR_BUSY;
 }
 
-/* Subroutine sceDmacplus_driver_BF0DB45E - Address 0x00005E8C */
-s32 sceDmacplus_driver_BF0DB45E(s32 mode, u32 *errRegs)
+/* Subroutine sceDmacplusAvcSync - Address 0x00005E8C */
+s32 sceDmacplusAvcSync(s32 mode, u32 *errRegs)
 {
     s32 ret;
     u32 bits;
@@ -733,8 +733,8 @@ static s32 dmacplusAvcResume(void)
     return 0;
 }
 
-/* Subroutine sceDmacplus_driver_B269EAC9 - Address 0x0000619C */
-s32 sceDmacplus_driver_B269EAC9(u32 arg0, u32 arg1, SceDmacplusAvcMatrix *matrix)
+/* Subroutine sceDmacplusAvcSetDestConf - Address 0x0000619C */
+s32 sceDmacplusAvcSetDestConf(u32 arg0, u32 arg1, SceDmacplusAvcMatrix *matrix)
 {
     s32 oldIntr;
     u32 reg0;
@@ -793,8 +793,8 @@ static s32 dmacplusAvcEndIntrHandler(void)
     return -1;
 }
 
-/* Subroutine sceDmacplus_driver_9EBF7D3E - Address 0x00006418 */
-s32 sceDmacplus_driver_9EBF7D3E(u32 dst, u32 src, u32 size)
+/* Subroutine sceDmacplusSc2MeNormal16 - Address 0x00006418 */
+s32 sceDmacplusSc2MeNormal16(u32 dst, u32 src, u32 size)
 {
     s32 oldIntr;
 
@@ -817,8 +817,8 @@ s32 sceDmacplus_driver_9EBF7D3E(u32 dst, u32 src, u32 size)
     return SCE_ERROR_BUSY;
 }
 
-/* Subroutine sceDmacplus_driver_282CA0D7 - Address 0x00006508 */
-s32 sceDmacplus_driver_282CA0D7(SceDmacplusLli *lli)
+/* Subroutine sceDmacplusSc2MeLLI - Address 0x00006508 */
+s32 sceDmacplusSc2MeLLI(SceDmacplusLli *lli)
 {
     s32 oldIntr;
 
@@ -841,8 +841,8 @@ s32 sceDmacplus_driver_282CA0D7(SceDmacplusLli *lli)
     return SCE_ERROR_BUSY;
 }
 
-/* Subroutine sceDmacplus_driver_47D400CB - Address 0x000065F8 */
-s32 sceDmacplus_driver_47D400CB(s32 mode, u32 *errRegs)
+/* Subroutine sceDmacplusSc2MeSync - Address 0x000065F8 */
+s32 sceDmacplusSc2MeSync(s32 mode, u32 *errRegs)
 {
     s32 ret;
     u32 bits;
@@ -942,8 +942,8 @@ static s32 dmacplusSc2MeEndIntrHandler(void)
     return -1;
 }
 
-/* Subroutine sceDmacplus_driver_DBD8526F - Address 0x000068D4 */
-s32 sceDmacplus_driver_DBD8526F(u32 dst, u32 src, u32 size)
+/* Subroutine sceDmacplusMe2ScNormal16 - Address 0x000068D4 */
+s32 sceDmacplusMe2ScNormal16(u32 dst, u32 src, u32 size)
 {
     s32 oldIntr;
 
@@ -966,8 +966,8 @@ s32 sceDmacplus_driver_DBD8526F(u32 dst, u32 src, u32 size)
     return SCE_ERROR_BUSY;
 }
 
-/* Subroutine sceDmacplus_driver_5FCF43BD - Address 0x000069C4 */
-s32 sceDmacplus_driver_5FCF43BD(s32 mode, u32 *errRegs)
+/* Subroutine sceDmacplusMe2ScSync - Address 0x000069C4 */
+s32 sceDmacplusMe2ScSync(s32 mode, u32 *errRegs)
 {
     s32 ret;
     u32 bits;
@@ -1047,8 +1047,8 @@ static s32 dmacplusMe2ScResume(void)
     return 0;
 }
 
-/* Subroutine sceDmacplus_driver_6945F1D3 - Address 0x00006BE4 */
-s32 sceDmacplus_driver_6945F1D3(SceDmacplusLli *lli)
+/* Subroutine sceDmacplusMe2ScLLI - Address 0x00006BE4 */
+s32 sceDmacplusMe2ScLLI(SceDmacplusLli *lli)
 {
     s32 oldIntr;
 
@@ -1289,7 +1289,7 @@ static s32 dmacMemcpy(void *dst, const void *src, SceSize size, s32 nonBlock)
         oldIntr = sceKernelCpuSuspendIntr();
         while (g_dmacplusStatus.flags & 0x8000) {
             sceKernelCpuResumeIntr(oldIntr);
-            sceDmacplus_driver_BF0DB45E(0, NULL);
+            sceDmacplusAvcSync(0, NULL);
             oldIntr = sceKernelCpuSuspendIntr();
         }
         g_dmacplusStatus.flags |= 0x10;
@@ -1312,8 +1312,8 @@ static s32 dmacMemcpy(void *dst, const void *src, SceSize size, s32 nonBlock)
     return ret;
 }
 
-/* Subroutine sceDmacplus_driver_B0EC610D - Address 0x000073B8 */
-s32 sceDmacplus_driver_B0EC610D(SceDmacplusLli *lli)
+/* Subroutine sceDmacplusSc128LLI - Address 0x000073B8 */
+s32 sceDmacplusSc128LLI(SceDmacplusLli *lli)
 {
     s32 ret;
     u32 bits;

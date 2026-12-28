@@ -50,7 +50,7 @@ typedef struct {
 } SceLcdc;
 
 s32 sceLcdc_driver_5DF2F52A(void);
-s32 sceLcdc_driver_BAF165CE(s32 dispId, s32 xres, s32 yres, u32 format);
+s32 sceLcdcCheckMode(s32 dispId, s32 xres, s32 yres, u32 format);
 
 static s32 lcdcSysEventHandler(s32 eventId, char *eventName, void *param, s32 *result);
 static s32 lcdcResetApbTimer(void);
@@ -102,7 +102,7 @@ static inline SceLcdcDispMode *lcdcFindDispMode(s32 dispId)
     return NULL;
 }
 
-/* The part of the register setup shared by lcdcHwResume and sceLcdc_driver_E9DBD35F. */
+/* The part of the register setup shared by lcdcHwResume and sceLcdcSetMode. */
 static inline void lcdcSetRegs(vu32 *hw)
 {
     hw[1] = g_lcdc.mode.syncDiff;
@@ -376,8 +376,8 @@ static s32 lcdcResetApbTimer(void)
     HW(0xBE700024) = 1;
     return 0;
 }
-/* Subroutine sceLcdc_driver_BAF165CE - Address 0x00007EF8 */
-s32 sceLcdc_driver_BAF165CE(s32 dispId, s32 xres, s32 yres, u32 format)
+/* Subroutine sceLcdcCheckMode - Address 0x00007EF8 */
+s32 sceLcdcCheckMode(s32 dispId, s32 xres, s32 yres, u32 format)
 {
     SceLcdcDispMode *mode;
 
@@ -402,8 +402,8 @@ s32 sceLcdc_driver_BAF165CE(s32 dispId, s32 xres, s32 yres, u32 format)
     }
     return 0;
 }
-/* Subroutine sceLcdc_driver_E9DBD35F - Address 0x00007FD8 */
-s32 sceLcdc_driver_E9DBD35F(s32 dispId, s32 xres, s32 yres, u32 format)
+/* Subroutine sceLcdcSetMode - Address 0x00007FD8 */
+s32 sceLcdcSetMode(s32 dispId, s32 xres, s32 yres, u32 format)
 {
     SceLcdcDispMode *mode;
     vu32 *hw;
@@ -411,7 +411,7 @@ s32 sceLcdc_driver_E9DBD35F(s32 dispId, s32 xres, s32 yres, u32 format)
     s32 intr;
     s32 ret;
 
-    ret = sceLcdc_driver_BAF165CE(dispId, xres, yres, format);
+    ret = sceLcdcCheckMode(dispId, xres, yres, format);
     if (ret < 0)
         return ret;
     scaledXres = xres * g_lcdc.scale;
@@ -533,8 +533,8 @@ s32 sceLcdc_driver_E9DBD35F(s32 dispId, s32 xres, s32 yres, u32 format)
     sceKernelCpuResumeIntr(intr);
     return 0;
 }
-/* Subroutine sceLcdc_driver_88C3D167 - Address 0x00008618 */
-s32 sceLcdc_driver_88C3D167(s32 *dispId, s32 *xres, s32 *yres, s32 *format)
+/* Subroutine sceLcdcGetMode - Address 0x00008618 */
+s32 sceLcdcGetMode(s32 *dispId, s32 *xres, s32 *yres, s32 *format)
 {
     if (dispId != NULL)
         *dispId = g_lcdc.dispId;
@@ -547,8 +547,8 @@ s32 sceLcdc_driver_88C3D167(s32 *dispId, s32 *xres, s32 *yres, s32 *format)
     return 0;
 }
 
-/* Subroutine sceLcdc_driver_C004BBE0 - Address 0x0000867C */
-s32 sceLcdc_driver_C004BBE0(void)
+/* Subroutine sceLcdcReset - Address 0x0000867C */
+s32 sceLcdcReset(void)
 {
     vu32 *hw;
     u32 ctrl;
@@ -569,8 +569,8 @@ s32 sceLcdc_driver_C004BBE0(void)
     return 0;
 }
 
-/* Subroutine sceLcdc_driver_2D80BB2E - Address 0x00008728 */
-s32 sceLcdc_driver_2D80BB2E(s32 *y0, s32 *y1, s32 *y2, s32 *sum3, s32 *sum4)
+/* Subroutine sceLcdcGetVsyncTimings - Address 0x00008728 */
+s32 sceLcdcGetVsyncTimings(s32 *y0, s32 *y1, s32 *y2, s32 *sum3, s32 *sum4)
 {
     if (y0 != NULL)
         *y0 = g_lcdc.mode.y[0];
@@ -585,8 +585,8 @@ s32 sceLcdc_driver_2D80BB2E(s32 *y0, s32 *y1, s32 *y2, s32 *sum3, s32 *sum4)
     return 0;
 }
 
-/* Subroutine sceLcdc_driver_525E7EB1 - Address 0x000087B4 */
-s32 sceLcdc_driver_525E7EB1(void)
+/* Subroutine sceLcdcReadHPC - Address 0x000087B4 */
+s32 sceLcdcReadHPC(void)
 {
     vu32 *hw = g_lcdc.hw;
     s32 intr;
@@ -607,8 +607,8 @@ s32 sceLcdc_driver_525E7EB1(void)
     return ret;
 }
 
-/* Subroutine sceLcdc_driver_35F45B50 - Address 0x00008818 */
-s32 sceLcdc_driver_35F45B50(void)
+/* Subroutine sceLcdcReadVPC - Address 0x00008818 */
+s32 sceLcdcReadVPC(void)
 {
     vu32 *hw = g_lcdc.hw;
     s32 intr;
@@ -641,16 +641,16 @@ s32 lcdcEnd(void)
     sceKernelUnregisterSysEventHandler(&g_lcdcSysEvent);
     return 0;
 }
-/* Subroutine sceLcdc_driver_0BFF31C5 - Address 0x000088C0 */
-s32 sceLcdc_driver_0BFF31C5(void)
+/* Subroutine sceLcdcEnable - Address 0x000088C0 */
+s32 sceLcdcEnable(void)
 {
     sysregLcdcIoEnable();
     g_lcdc.ioEnabled = 1;
     return 0;
 }
 
-/* Subroutine sceLcdc_driver_3EDBFCB9 - Address 0x000088EC */
-s32 sceLcdc_driver_3EDBFCB9(void)
+/* Subroutine sceLcdcDisable - Address 0x000088EC */
+s32 sceLcdcDisable(void)
 {
     sysregLcdcIoDisable();
     g_lcdc.ioEnabled = 0;
@@ -675,8 +675,8 @@ s32 sceLcdc_driver_A3DCEF64(u32 mode)
     return 0;
 }
 
-/* Subroutine sceLcdc_driver_94F83F74 - Address 0x0000895C */
-s32 sceLcdc_driver_94F83F74(s32 arg0 __attribute__((unused)), s32 offset)
+/* Subroutine sceLcdcSetHOffset - Address 0x0000895C */
+s32 sceLcdcSetHOffset(s32 arg0 __attribute__((unused)), s32 offset)
 {
     s32 intr;
     s32 diff;
@@ -696,33 +696,33 @@ s32 sceLcdc_driver_94F83F74(s32 arg0 __attribute__((unused)), s32 offset)
     return 0;
 }
 
-/* Subroutine sceLcdc_driver_1F01BD08 - Address 0x000089F0 */
-f32 sceLcdc_driver_1F01BD08(void)
+/* Subroutine sceLcdcGetLcdcClockFreq - Address 0x000089F0 */
+f32 sceLcdcGetLcdcClockFreq(void)
 {
     return g_lcdc.mode.pixelClock * g_lcdc.scale;
 }
 
-/* Subroutine sceLcdc_driver_BB839185 - Address 0x00008A0C */
-s32 sceLcdc_driver_BB839185(void)
+/* Subroutine sceLcdcGetCyclesPerPixel - Address 0x00008A0C */
+s32 sceLcdcGetCyclesPerPixel(void)
 {
     return g_lcdc.scale;
 }
 
-/* Subroutine sceLcdc_driver_56307DBC - Address 0x00008A18 */
-f32 sceLcdc_driver_56307DBC(void)
+/* Subroutine sceLcdcGetPixelClockFreq - Address 0x00008A18 */
+f32 sceLcdcGetPixelClockFreq(void)
 {
     return g_lcdc.mode.pixelClock;
 }
 
-/* Subroutine sceLcdc_driver_C943B9A2 - Address 0x00008A24 */
-f32 sceLcdc_driver_C943B9A2(void)
+/* Subroutine sceLcdcGetHsyncFreq - Address 0x00008A24 */
+f32 sceLcdcGetHsyncFreq(void)
 {
     return g_lcdc.mode.pixelClock * g_lcdc.scale
         / (g_lcdc.mode.x[0] + g_lcdc.mode.x[1] + g_lcdc.mode.x[2] + g_lcdc.mode.x[3]);
 }
 
-/* Subroutine sceLcdc_driver_9D4FB8B1 - Address 0x00008A68 */
-f32 sceLcdc_driver_9D4FB8B1(void)
+/* Subroutine sceLcdcGetVsyncFreq - Address 0x00008A68 */
+f32 sceLcdcGetVsyncFreq(void)
 {
     u32 width = g_lcdc.mode.x[0] + g_lcdc.mode.x[1] + g_lcdc.mode.x[2] + g_lcdc.mode.x[3];
 
@@ -732,8 +732,8 @@ f32 sceLcdc_driver_9D4FB8B1(void)
         / (s32)(width * (g_lcdc.mode.y[0] + g_lcdc.mode.y[1] + g_lcdc.mode.y[2] + g_lcdc.mode.y[3]));
 }
 
-/* Subroutine sceLcdc_driver_75C4DA9A - Address 0x00008AE4 */
-s32 sceLcdc_driver_75C4DA9A(void)
+/* Subroutine sceLcdcReadUnderflow - Address 0x00008AE4 */
+s32 sceLcdcReadUnderflow(void)
 {
     s32 val = g_lcdc.hw[20];
 

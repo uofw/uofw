@@ -101,8 +101,8 @@ s32 sceSysregPllUpdateFrequency(void);
 s32 sceSysregIntrInit(void);
 s32 sceSysregSemaTryLock(void);
 s32 sceSysregSemaUnlock(void);
-s32 sceSysreg_driver_1E62714E(u32 *addr);
-s32 sceSysreg_driver_554E97F7(u32 *addr, u32 andMask, u32 orMask);
+s32 sceSysregSramAtomicRead(u32 *addr);
+s32 sceSysregSramAtomicRMW(u32 *addr, u32 andMask, u32 orMask);
 s32 sceSysreg_driver_9746F3B2(s32, s32);
 
 s32 sceSysregKirkBusClockEnable(void);

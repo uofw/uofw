@@ -92,8 +92,8 @@ static s32 pwmSysEventHandler(s32 eventId, char *eventName __attribute__((unused
     return 0;
 }
 
-/* Subroutine scePwm_driver_94552DD4 - Address 0x000039C0 */
-s32 scePwm_driver_94552DD4(u32 channel, u32 clock, u32 period, u32 duty)
+/* Subroutine scePwmStart - Address 0x000039C0 */
+s32 scePwmStart(u32 channel, u32 clock, u32 period, u32 duty)
 {
     s32 state;
 
@@ -120,8 +120,8 @@ s32 scePwm_driver_94552DD4(u32 channel, u32 clock, u32 period, u32 duty)
     return state;
 }
 
-/* Subroutine scePwm_driver_B99A9B50 - Address 0x00003A60 */
-s32 scePwm_driver_B99A9B50(u32 channel)
+/* Subroutine scePwmStop - Address 0x00003A60 */
+s32 scePwmStop(u32 channel)
 {
     s32 state;
 
@@ -146,8 +146,8 @@ s32 scePwm_driver_B99A9B50(u32 channel)
     return state;
 }
 
-/* Subroutine scePwm_driver_14FB5CD9 - Address 0x00003AE8 */
-s32 scePwm_driver_14FB5CD9(u32 channel, u32 period, u32 duty)
+/* Subroutine scePwmChangeDuty - Address 0x00003AE8 */
+s32 scePwmChangeDuty(u32 channel, u32 period, u32 duty)
 {
     if (channel >= PWM_CHANNEL_COUNT)
         return SCE_ERROR_INVALID_INDEX;
@@ -162,8 +162,8 @@ s32 scePwm_driver_14FB5CD9(u32 channel, u32 period, u32 duty)
     return 0;
 }
 
-/* Subroutine scePwm_driver_36F98EBA - Address 0x00003B48 */
-s32 scePwm_driver_36F98EBA(u32 channel, u16 *period, u16 *duty, u32 *unkC)
+/* Subroutine scePwmReferDuty - Address 0x00003B48 */
+s32 scePwmReferDuty(u32 channel, u16 *period, u16 *duty, u32 *unkC)
 {
     s32 state;
 
@@ -187,8 +187,8 @@ s32 scePwm_driver_36F98EBA(u32 channel, u16 *period, u16 *duty, u32 *unkC)
     return state;
 }
 
-/* Subroutine scePwm_driver_D67982F3 - Address 0x00003BD0 */
-s32 scePwm_driver_D67982F3(u32 channel)
+/* Subroutine scePwmIsLoading - Address 0x00003BD0 */
+s32 scePwmIsLoading(u32 channel)
 {
     if (channel >= PWM_CHANNEL_COUNT)
         return SCE_ERROR_INVALID_INDEX;
@@ -213,5 +213,5 @@ s32 pwmEnd(void)
 /* Subroutine scePwm_driver_12CCFDDD - Address 0x00003C40 */
 s32 scePwm_driver_12CCFDDD(u32 channel, u16 *period, u16 *duty)
 {
-    return scePwm_driver_36F98EBA(channel, period, duty, NULL);
+    return scePwmReferDuty(channel, period, duty, NULL);
 }

@@ -1286,8 +1286,8 @@ s32 sceSysregSemaUnlock(void)
     return 0;
 }
 
-/* Subroutine sceSysreg_driver_1E62714E - Address 0x000010E0 */
-s32 sceSysreg_driver_1E62714E(u32 *addr)
+/* Subroutine sceSysregSramAtomicRead - Address 0x000010E0 */
+s32 sceSysregSramAtomicRead(u32 *addr)
 {
     s32 oldIntr = sceKernelCpuSuspendIntr();
     u32 val;
@@ -1300,8 +1300,8 @@ s32 sceSysreg_driver_1E62714E(u32 *addr)
     return val;
 }
 
-/* Subroutine sceSysreg_driver_554E97F7 - Address 0x0000112C */
-s32 sceSysreg_driver_554E97F7(u32 *addr, u32 andMask, u32 orMask)
+/* Subroutine sceSysregSramAtomicRMW - Address 0x0000112C */
+s32 sceSysregSramAtomicRMW(u32 *addr, u32 andMask, u32 orMask)
 {
     s32 oldIntr = sceKernelCpuSuspendIntr();
     u32 val;
