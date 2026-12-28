@@ -116,7 +116,7 @@ typedef struct {
     u32 ahbE0;              /* 0xE0                                              */
     u32 ahbE4;              /* 0xE4                                              */
     u8  reservedE8[0x0C];   /* 0xE8                                              */
-    s32 unkF4;              /* 0xF4                                              */
+    s32 timeoutFired;       /* 0xF4 - set by the timeout alarm handler           */
 } SceAtaContext;
 
 static SceAtaContext g_ata = { .driveType = -1 };
@@ -130,6 +130,43 @@ static const s32 g_ataBusyDelay[14] = {
     10, 10, 50, 10000, 30000, 10000, 20000, 50000, 80000, 100000, 100000,
     200000, 500000, 800000,
 };
+
+/* ------------------------------------------------------------------------- */
+/* Command timeout (one-shot alarm)                                          */
+/* ------------------------------------------------------------------------- */
+
+/** Alarm callback: flag the pending command as timed out. Never reschedules. */
+static SceUInt ataTimeoutHandler(void *common)
+{
+    *(s32 *)common = 1;
+    return 0;
+}
+
+/** Arm the command-timeout alarm (microseconds) and return its id. */
+static SceUID ataStartTimeout(u32 usec)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    g_ata.timeoutFired = 0;
+    sceKernelCpuResumeIntr(intr);
+
+    return sceKernelSetAlarm(usec, ataTimeoutHandler, &g_ata.timeoutFired);
+}
+
+/** Cancel the command-timeout alarm. */
+static void ataStopTimeout(SceUID alarmId)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    g_ata.timeoutFired = 0;
+    sceKernelCpuResumeIntr(intr);
+
+    sceKernelCancelAlarm(alarmId);
+}
+
+/** Non-zero once the command-timeout alarm has fired. */
+static s32 ataTimedOut(void)
+{
+    return g_ata.timeoutFired;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Clock / I/O bring-up                                                      */
@@ -771,7 +808,34 @@ s32 sceAtaGetByteLimitCount(u32 count)
     return 16384;
 }
 s32 sceAtaCheckPacketCmdCompleteIE(void) { return 0; }
-s32 sceAtaWaitBusBusyIE(void) { return 0; }
+/**
+ * Wait, under an interrupt-enabled 50 ms timeout, for the drive's BSY bit to
+ * clear. Unlike sceAtaWaitBusBusy1 this polls cooperatively (sleeping 100 us
+ * between reads) and does not inspect the error bit.
+ */
+s32 sceAtaWaitBusBusyIE(void)
+{
+    SceUID alarmId = ataStartTimeout(50000);
+
+    if (alarmId < 0)
+        return alarmId;
+
+    for (;;) {
+        s8 status = (s8)ATA_HW8(ATA_REG_ALT_STATUS);
+
+        if (status >= 0) {                          /* BSY clear */
+            ataStopTimeout(alarmId);
+            return 0;
+        }
+        if (ataTimedOut()) {
+            Kprintf("%s: %s: TIMEOUT: ASTAT_DCTL=0x%08x, ERR=0x%08x\n", "ata: ",
+                "sceAtaWaitBusBusyIE", ATA_HW8(ATA_REG_ALT_STATUS) & 0xFF,
+                ATA_HW8(ATA_REG_ERROR) & 0xFF);
+            return SCE_ERROR_ERRNO_ETIMEDOUT;
+        }
+        sceKernelDelayThread(100);
+    }
+}
 s32 sceAtaCheckXferReady(void) { return 0; }
 s32 sceAtaCheckPacketCmdComplete(void) { return 0; }
 s32 sceAtaExecPacketCmdIE(void) { return 0; }
