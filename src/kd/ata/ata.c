@@ -845,7 +845,14 @@ s32 sceAtaIsDvdDrive(void)
 /* ------------------------------------------------------------------------- */
 
 s32 sceAtaScanDevice(void) { return 0; }
-s32 sceAtaExecPacketCmd(void) { return 0; }
+
+s32 sceAtaExecPacketCmd(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
+    s32 secCount, s32 arg6, s32 arg7)
+{
+    (void)ctx; (void)devCtl; (void)lenBytes; (void)feature;
+    (void)secCount; (void)arg6; (void)arg7;
+    return 0;
+}
 
 /**
  * Clamp a requested transfer size to a supported ATAPI byte-limit value:
@@ -1000,11 +1007,33 @@ s32 sceAtaCheckXferReady(s32 device, s32 waitMode, s32 xferKind)
     ataStopTimeout(0);
     return 0;
 }
-s32 sceAtaCheckPacketCmdComplete(void) { return 0; }
-s32 sceAtaExecPacketCmdIE(void) { return 0; }
+s32 sceAtaCheckPacketCmdComplete(SceAtaCtx *ctx) { (void)ctx; return 0; }
+
+s32 sceAtaExecPacketCmdIE(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
+    s32 secCount, s32 arg6, s32 arg7)
+{
+    (void)ctx; (void)devCtl; (void)lenBytes; (void)feature;
+    (void)secCount; (void)arg6; (void)arg7;
+    return 0;
+}
+
 s32 sceAtaCheckDeviceReady(void) { return 0; }
-s32 sceAtaExecSetFeaturesCmd(void) { return 0; }
-s32 sceAtaExecPacketCmdTS(void) { return 0; }
+
+s32 sceAtaExecSetFeaturesCmd(SceAtaCtx *ctx, s32 feature, s32 arg3, s32 arg4,
+    s32 arg5)
+{
+    (void)ctx; (void)feature; (void)arg3; (void)arg4; (void)arg5;
+    return 0;
+}
+
+s32 sceAtaExecPacketCmdTS(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
+    s32 secCount, s32 arg6, s32 arg7)
+{
+    (void)ctx; (void)devCtl; (void)lenBytes; (void)feature;
+    (void)secCount; (void)arg6; (void)arg7;
+    return 0;
+}
+
 s32 sceAtaGetErrorCodeFromReqSense(void) { return 0; }
 /**
  * Interrupt-enabled transfer-ready poll. Like sceAtaCheckXferReady but without
@@ -1070,9 +1099,23 @@ s32 sceAtaCheckXferReadyIE(s32 device, s32 waitMode, s32 xferKind)
     ataStopTimeout(0);
     return 0;
 }
-s32 sceAtaAccessDataPortIE(void) { return 0; }
-s32 sceAtaAccessDataPortTS(void) { return 0; }
-s32 sceAtaAccessDataPort(void) { return 0; }
+s32 sceAtaAccessDataPortIE(SceAtaCtx *ctx, s32 mode, s32 subMode, s32 lenBytes)
+{
+    (void)ctx; (void)mode; (void)subMode; (void)lenBytes;
+    return 0;
+}
+
+s32 sceAtaAccessDataPortTS(SceAtaCtx *ctx, s32 mode, s32 subMode, s32 lenBytes)
+{
+    (void)ctx; (void)mode; (void)subMode; (void)lenBytes;
+    return 0;
+}
+
+s32 sceAtaAccessDataPort(SceAtaCtx *ctx, s32 mode, s32 subMode, s32 lenBytes)
+{
+    (void)ctx; (void)mode; (void)subMode; (void)lenBytes;
+    return 0;
+}
 /**
  * Probe the controller's data/status mirror for an ATAPI device signature and,
  * when present, program the AHB bus timing for it.
