@@ -10,8 +10,7 @@
  * Version: 6.60
  */
 
-#include <common_header.h>
-#include <common/hardware.h>
+#include <common_imp.h>
 #include <interruptman.h>
 #include <threadman_kernel.h>
 #include <lowio_sysreg.h>
@@ -38,6 +37,23 @@ SCE_SDK_VERSION(SDK_VERSION);
 
 #define ATA_HW8(off)            (*(volatile u8 *)(ATA_HW_BASE + (off)))
 
+/*
+ * AHB-side host-controller registers (32-bit) based at 0xBD600000. These drive
+ * the bus timing and the controller's reset / interrupt lines. The individual
+ * meanings below are inferred from how the retail driver programs them.
+ */
+#define ATA_AHB(off)            HW(ATA_AHB_BASE + (off))
+
+#define ATA_AHB_REG00           0x00    /* controller data / status mirror       */
+#define ATA_AHB_IOTIM           0x04    /* I/O access timing                     */
+#define ATA_AHB_RESET           0x10    /* controller reset / enable strobe      */
+#define ATA_AHB_UDMATIM         0x14    /* transfer-mode (UDMA) timing           */
+#define ATA_AHB_PIOTIM          0x1C    /* PIO / register access timing          */
+#define ATA_AHB_DMACFG          0x34    /* DMA transfer configuration            */
+#define ATA_AHB_REG38           0x38    /* controller configuration              */
+#define ATA_AHB_CTRL            0x40    /* controller control / status           */
+#define ATA_AHB_INTMASK         0x44    /* interrupt mask                        */
+
 /* ATA status register bits. */
 #define ATA_STATUS_ERR          0x01    /* error                                 */
 #define ATA_STATUS_BSY          0x80    /* busy                                  */
@@ -47,6 +63,7 @@ SCE_SDK_VERSION(SDK_VERSION);
  * public UMD error set in umd_error.h; names are inferred from usage.
  */
 #define SCE_ATA_ERROR_NOT_ACTIVE        0x8021101C  /* clk/io not acquired       */
+#define SCE_ATA_ERROR_UNSUPPORTED       0x80211004  /* unsupported bus setup     */
 
 /* clk/io enable selector bits (see ata.h). */
 
@@ -253,13 +270,270 @@ s32 sceAtaSelectDevice(s32 device)
 }
 
 /* ------------------------------------------------------------------------- */
+/* AHB bus / transfer-mode timing set-up                                     */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * The transfer-mode timing selector. The bus-setup descriptor's "command" word
+ * picks one of three timing families; within each the mode index (0..4) selects
+ * a timing word that is written to the UDMA timing register. Out-of-range mode
+ * indices fall back to the family's default entry.
+ */
+static void ataSetTimingFamily0(s32 mode)       /* retail @0x24a8 */
+{
+    u32 v;
+
+    switch (mode) {
+    case 0:  v = 0x01080F0E; break;
+    case 2:  v = 0x01011301; break;
+    case 3:  v = 0x01010503; break;
+    case 4:  v = 0x01010401; break;
+    case 1:
+    default: v = 0x01080E01; break;
+    }
+    ATA_AHB(ATA_AHB_UDMATIM) = v;
+    pspSync();
+}
+
+static void ataSetTimingFamily1(s32 mode)       /* retail @0x2434 */
+{
+    u32 v;
+
+    switch (mode) {
+    case 0:  v = 0x01050B0A; break;
+    case 2:  v = 0x00010D01; break;
+    case 3:  v = 0x00010302; break;
+    case 4:  v = 0x00010301; break;
+    case 1:
+    default: v = 0x01050A01; break;
+    }
+    ATA_AHB(ATA_AHB_UDMATIM) = v;
+    pspSync();
+}
+
+static void ataSetTimingFamily2(s32 mode)       /* retail @0x23c4 */
+{
+    u32 v;
+
+    switch (mode) {
+    case 1:  v = 0x00020900; break;
+    case 2:  v = 0x00010900; break;
+    case 3:  v = 0x00010201; break;
+    case 4:  v = 0x00010200; break;
+    case 0:
+    default: v = 0x01030906; break;
+    }
+    ATA_AHB(ATA_AHB_UDMATIM) = v;
+    pspSync();
+}
+
+static void ataSetXferTiming(s32 family, s32 mode)      /* retail @0x206c */
+{
+    switch (family) {
+    case 0:  ataSetTimingFamily0(mode); break;
+    case 2:  ataSetTimingFamily2(mode); break;
+    case 1:
+    default: ataSetTimingFamily1(mode); break;
+    }
+}
+
+/* PIO / register-access timing: a 2-D table keyed by (command, mode). */
+static void ataSetPioTiming(s32 cmd, s32 mode)          /* retail @0x20cc */
+{
+    u32 v;
+
+    switch (cmd) {
+    case 0:
+        switch (mode) {
+        case 1:  v = 0x01010503; break;
+        case 2:  v = 0x01010402; break;
+        default: v = 0x01080E10; break;
+        }
+        break;
+    case 2:
+        switch (mode) {
+        case 1:  v = 0x00000201; break;
+        case 2:  v = 0x00000200; break;
+        default: v = 0x00010707; break;
+        }
+        break;
+    case 1:
+    default:
+        switch (mode) {
+        case 1:  v = 0x01010303; break;
+        case 2:  v = 0x01010301; break;
+        default: v = 0x00020A0C; break;
+        }
+        break;
+    }
+    ATA_AHB(ATA_AHB_PIOTIM) = v;
+    pspSync();
+}
+
+/* I/O access timing register. */
+static void ataSetIoTiming(s32 cmd, s32 mode, s32 width)        /* retail @0x21a8 */
+{
+    u32 v = (mode != 0) ? 0x04020002 : 0x03020002;
+
+    switch (width) {
+    case 1:  v |= 0x4000; break;
+    case 2:  v |= 0x8000; break;
+    case 3:  v |= 0xC000; break;
+    default: v &= ~0xC000u; break;      /* width 0 or >= 4: clear the field */
+    }
+    if (cmd != 0)
+        v &= ~0x01000000u;
+    else
+        v |= 0x01000000u;
+    ATA_AHB(ATA_AHB_IOTIM) = v;
+    pspSync();
+}
+
+/* DMA transfer configuration register. */
+static void ataSetDmaTiming(s32 cmd, s32 enable, s32 active)    /* retail @0x1fd8 */
+{
+    u32 reg = ATA_AHB(ATA_AHB_DMACFG);
+
+    if (enable != 0 && active != 0) {
+        s32 n;
+
+        if (cmd <= 0)
+            n = 1;
+        else if (cmd < 80)
+            n = cmd + 1;
+        else
+            n = 80;
+        ATA_AHB(ATA_AHB_DMACFG) = (reg | 0x300) | ((u32)n << 24);
+        pspSync();
+    } else {
+        ATA_AHB(ATA_AHB_DMACFG) = reg & ~0x300u;
+    }
+}
+
+static s32 ataAhbBusUnsupported(u32 cmd)                /* retail @0x22b8 */
+{
+    (void)cmd;
+    return SCE_ATA_ERROR_UNSUPPORTED;
+}
+
+/**
+ * Program the host controller's bus timing from the descriptor previously
+ * stored by sceAta_driver_682ADF9A. Selects transfer-mode, DMA, PIO and I/O
+ * timings according to the descriptor's command / flag words.
+ */
+s32 sceAtaAhbSetupBus(void)
+{
+    u32 flags;
+
+    ataSetXferTiming((s32)g_ata.ahbCmd, (s32)g_ata.ahbD0);
+
+    if (g_ata.ahbD8 != 0)
+        ataSetDmaTiming((s32)g_ata.ahbD8, 1, 2);
+    else
+        ataSetDmaTiming(0, 0, 0);
+
+    flags = g_ata.ahbD4;
+    if (flags & 0x20) {
+        ataSetPioTiming((s32)g_ata.ahbCmd, (s32)(flags & 0x7));
+        ataSetIoTiming((s32)g_ata.ahbDC, (s32)g_ata.ahbE0, (s32)g_ata.ahbE4);
+        return 0;
+    }
+    if (flags & 0x40)
+        return ataAhbBusUnsupported(g_ata.ahbCmd);
+
+    ataSetIoTiming((s32)g_ata.ahbDC, (s32)g_ata.ahbE0, (s32)g_ata.ahbE4);
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Bus-setup descriptor accessors and controller register pokes             */
+/* ------------------------------------------------------------------------- */
+
+/** Store the bus-setup descriptor used by sceAtaAhbSetupBus. */
+void sceAta_driver_682ADF9A(u32 arg0, u32 arg1, u32 arg2, u32 arg3,
+    u32 arg4, u32 arg5)
+{
+    g_ata.ahbD0 = arg0;
+    g_ata.ahbD4 = arg1;
+    g_ata.ahbD8 = arg2;
+    g_ata.ahbDC = arg3;
+    g_ata.ahbE0 = arg4;
+    g_ata.ahbE4 = arg5;
+}
+
+/** Return a pointer to the bus-setup descriptor block. */
+void *sceAta_driver_489DDBE8(void)
+{
+    return &g_ata.ahbCmd;
+}
+
+/** Assert the controller reset / disable strobe. */
+void sceAta_driver_4222D6F3(void)
+{
+    pspSync();
+    ATA_AHB(ATA_AHB_RESET) = 0;
+    pspSync();
+}
+
+/** Release the controller reset / enable strobe. */
+void sceAta_driver_4D225674(void)
+{
+    pspSync();
+    ATA_AHB(ATA_AHB_RESET) = 1;
+    pspSync();
+}
+
+/** Set the controller interrupt mask (high 16 bits = inverted argument). */
+void sceAta_driver_BE6261DA(u32 mask)
+{
+    pspSync();
+    ATA_AHB(ATA_AHB_INTMASK) = ~mask & 0xFFFF0000;
+    pspSync();
+}
+
+/** Read the controller control / status register. */
+s32 sceAta_driver_80FFF6B3(u32 *out)
+{
+    if (out == NULL)
+        return 0x800001FF;
+    *out = ATA_AHB(ATA_AHB_CTRL);
+    return 0;
+}
+
+/** Program the fixed controller configuration word. */
+void sceAta_driver_A06499E5(void)
+{
+    ATA_AHB(ATA_AHB_REG38) = 0x00010100;
+    pspSync();
+}
+
+/**
+ * Set or clear the control register's enable bit, gated on its ready bit. When
+ * clearing, the acknowledge is re-issued while the ready bit remains set.
+ */
+s32 sceAta_driver_A52D77C0(s32 enable)
+{
+    u32 reg = ATA_AHB(ATA_AHB_CTRL);
+
+    if (enable != 0) {
+        if ((reg & 0x2) == 0)
+            ATA_AHB(ATA_AHB_CTRL) = ATA_AHB(ATA_AHB_CTRL) | 0x1;
+    } else if (reg & 0x2) {
+        ATA_AHB(ATA_AHB_CTRL) = ATA_AHB(ATA_AHB_CTRL) & ~0x1u;
+        if (ATA_AHB(ATA_AHB_CTRL) & 0x2)
+            ATA_AHB(ATA_AHB_CTRL) = ATA_AHB(ATA_AHB_CTRL) & ~0x1u;
+    }
+    pspSync();
+    return 0;
+}
+
+/* ------------------------------------------------------------------------- */
 /* TODO: reverse engineer the remaining exports.                             */
 /* ------------------------------------------------------------------------- */
 
 s32 sceAtaSetDriveStat(s32 arg0) { (void)arg0; return 0; }
 s32 sceAtaClearDriveStat(void) { return 0; }
 s32 sceAtaClearIntrStateFlag(void) { return 0; }
-s32 sceAtaAhbSetupBus(void) { return 0; }
 s32 sceAtaScanDevice(void) { return 0; }
 s32 sceAtaExecPacketCmd(void) { return 0; }
 
@@ -276,10 +550,7 @@ s32 sceAta_driver_30BFEDC3(void) { return 0; }
 s32 sceAta_driver_3265D064(void) { return 0; }
 s32 sceAta_driver_33E53775(void) { return 0; }
 s32 sceAta_driver_3F4388F8(void) { return 0; }
-s32 sceAta_driver_4222D6F3(void) { return 0; }
 s32 sceAta_driver_47B8CD42(void) { return 0; }
-s32 sceAta_driver_489DDBE8(void) { return 0; }
-s32 sceAta_driver_4D225674(void) { return 0; }
 s32 sceAta_driver_51844CB6(void) { return 0; }
 s32 sceAta_driver_52F330AB(void) { return 0; }
 s32 sceAta_driver_591F4A01(void) { return 0; }
@@ -287,19 +558,14 @@ s32 sceAta_driver_5DBACD0F(void) { return 0; }
 s32 sceAta_driver_5E3C6F4E(void) { return 0; }
 s32 sceAta_driver_61368F99(void) { return 0; }
 s32 sceAta_driver_649D9DC2(void) { return 0; }
-s32 sceAta_driver_682ADF9A(void) { return 0; }
-s32 sceAta_driver_80FFF6B3(void) { return 0; }
 s32 sceAta_driver_8B32C14C(void) { return 0; }
 s32 sceAta_driver_96B01017(void) { return 0; }
-s32 sceAta_driver_A06499E5(void) { return 0; }
-s32 sceAta_driver_A52D77C0(void) { return 0; }
 s32 sceAta_driver_A6EF2040(void) { return 0; }
 s32 sceAta_driver_AAAE466C(void) { return 0; }
 s32 sceAta_driver_AC5755D8(void) { return 0; }
 s32 sceAta_driver_B13F6489(void) { return 0; }
 s32 sceAta_driver_B4D5F4FE(void) { return 0; }
 s32 sceAta_driver_B624B950(void) { return 0; }
-s32 sceAta_driver_BE6261DA(void) { return 0; }
 s32 sceAta_driver_C144826E(void) { return 0; }
 s32 sceAta_driver_C344D497(void) { return 0; }
 s32 sceAta_driver_D530C7D2(void) { return 0; }
