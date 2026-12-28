@@ -60,16 +60,51 @@ extern s32 sceUmdMan_driver_B0A43DA7(void);     /* read-error notify */
  * Only the fields used so far are named; see NOTES-umd9660.md.
  */
 typedef struct {
-    u8 unk00[0x48];
+    SceOff pos;             /* 0x00: current sector position (LBA), 64-bit */
+    u8 unk08[0x40];         /* 0x08 */
     SceUID sema;            /* 0x48: access semaphore, deleted in module_reboot_before */
-    s32 state;             /* 0x4c: UMD9660_FILE_OPEN when the handle is in use */
-    u8 unk50[0x18];        /* 0x50: sector position/size/flags (RE in progress, C5) */
+    s32 state;              /* 0x4c: UMD9660_FILE_OPEN when the handle is in use */
+    u8 unk50[0x04];         /* 0x50 */
+    u32 maxLba;             /* 0x54: last valid sector, used to clamp the read length */
+    u8 unk58[0x0c];         /* 0x58 */
+    u32 flags;              /* 0x64: read flags (bits 4..7 forwarded to the read dispatch) */
 } Umd9660File;              /* 0x68 */
 
 /** Element of the secondary 2-entry pool at manager+0x1c40 (0x68 each). */
 typedef struct {
-    u8 unk00[0x68];
+    u8 unk00[0x64];         /* 0x00 */
+    s32 devHandle;          /* 0x64: underlying UMD device handle (0 when no disc is mounted) */
 } Umd9660Pool;              /* 0x68 */
+
+/**
+ * Sector-read command block, built on the caller stack by umd9660ReadFile and
+ * consumed by the read dispatcher. Offsets match the retail stack layout.
+ */
+typedef struct {
+    s32 unk00;              /* 0x00 */
+    u32 flags;              /* 0x04: handle flags & 0xf0 */
+    u32 lbn;                /* 0x08: start sector */
+    s32 sectors;            /* 0x0c: sector count */
+    s32 bytes;              /* 0x10: sectors << 11 */
+    s32 bytesDup;           /* 0x14: sectors << 11 */
+    s32 unk18;              /* 0x18 */
+    s32 unk1c;              /* 0x1c */
+    s32 unk20;              /* 0x20 */
+} Umd9660ReadCmd;
+
+/**
+ * Read descriptor passed to umd9660ReadStackHandler through
+ * sceKernelExtendKernelStack, so the transfer runs on a fresh kernel stack.
+ */
+typedef struct {
+    SceIoIob *iob;          /* 0x00 */
+    s32 unk04;              /* 0x04 */
+    s32 constant36;         /* 0x08: always 36 */
+    s32 bytes;              /* 0x0c: sectors << 11 */
+    s32 unk10;              /* 0x10 */
+    Umd9660ReadCmd *cmd;    /* 0x14 */
+    void *buf;              /* 0x18: output buffer */
+} Umd9660ReadReq;
 
 /** Sub-context returned by the +0x28 accessor (field +0x10 initialised to 8). */
 typedef struct {
@@ -147,6 +182,11 @@ static s32 umd9660_sub_59ec(void);
 static s32 umd9660_sub_6c2c(void);
 static int umd9660OpenFile(SceIoIob *iob, char *path, int flags, Umd9660Pool *unit);
 static SceSSize umd9660ReadFile(SceIoIob *iob, Umd9660File *handle, void *buf, SceSize size);
+static s32 umd9660ReadStackHandler(void *args);                 /* @0x147c */
+static s32 umd9660ReadSectors(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd);    /* sub_1e34 */
+static s32 umd9660ReadSectorsInner(Umd9660Pool *unit, void *buf, s32 bytes,
+                                   Umd9660ReadCmd *cmd, s32 mode);                               /* sub_1ea0 */
+static s32 umd9660_sub_1f4c(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd);       /* cache/raw read loop (C5b) */
 static int umd9660IoctlInternal(SceIoIob *iob, int cmd, void *indata, SceSize inlen,
                                 void *outdata, SceSize outlen);
 static int umd9660DevctlInternal(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen,
@@ -269,11 +309,127 @@ static int umd9660OpenFile(SceIoIob *iob, char *path, int flags, Umd9660Pool *un
     return 0;
 }
 
-/* read-inner @0x24c: clamp to the file size and read the sectors (via umdman). */
+/*
+ * sub_1f4c: cache-or-raw sector read with disc-change retry. Selects a transfer
+ * mode from the command flags and the global cache-enabled flag, waits for the
+ * drive if the UMD is still authenticating, and drives the ISO9660 read engine
+ * (umdman / umdcache). Stubbed until cluster C5b.
+ */
+static s32 umd9660_sub_1f4c(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd)
+{
+    (void)unit; (void)buf; (void)bytes; (void)cmd;
+    return 0;
+}
+
+/*
+ * sub_1ea0: validate the mount unit and transfer mode, then dispatch the read.
+ * Only mode 1 (ordinary read) reaches the dispatcher; other modes are rejected.
+ */
+static s32 umd9660ReadSectorsInner(Umd9660Pool *unit, void *buf, s32 bytes,
+                                   Umd9660ReadCmd *cmd, s32 mode)
+{
+    if (unit == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (buf == NULL || unit->devHandle == 0)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (bytes == 0)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (mode == 1)
+        return umd9660_sub_1f4c(unit, buf, bytes, cmd);
+    return (mode == 2) ? SCE_ERROR_ERRNO_NOT_SUPPORTED : SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+}
+
+/*
+ * sub_1e34: validate that the output buffer lies in a readable main-memory
+ * region (0x220202 selects the allowed 0x0800_0000-aligned windows) and is
+ * word aligned, then perform an ordinary read.
+ */
+static s32 umd9660ReadSectors(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd)
+{
+    u32 region = ((u32)buf >> 27) & 0x1f;
+
+    if (buf == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (((0x00220202u >> region) & 1) != 1)
+        return SCE_ERROR_ERRNO_ADDR_OUT_OF_MAIN_MEM;
+    if (((u32)buf & 3) != 0)
+        return SCE_ERROR_ERRNO_FILE_INVALID_ADDR;
+    return umd9660ReadSectorsInner(unit, buf, bytes, cmd, 1);
+}
+
+/*
+ * @0x147c: unpack the read descriptor (passed through sceKernelExtendKernelStack)
+ * and dispatch the transfer against the file's mount unit.
+ */
+static s32 umd9660ReadStackHandler(void *args)
+{
+    Umd9660ReadReq *req = args;
+    Umd9660Pool *unit;
+
+    if (req == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    unit = umd9660GetPool(req->iob->i_unit);
+    return umd9660ReadSectors(unit, req->buf, req->bytes, req->cmd);
+}
+
+/*
+ * read-inner @0x24c: lock the handle, clamp the request to the end of the file,
+ * build the sector-read descriptor and run the transfer on a fresh kernel stack,
+ * then advance both the handle and iob positions. "size" is a sector count.
+ */
 static SceSSize umd9660ReadFile(SceIoIob *iob, Umd9660File *handle, void *buf, SceSize size)
 {
-    (void)iob; (void)handle; (void)buf; (void)size;
-    return 0;
+    Umd9660ReadReq req;
+    Umd9660ReadCmd cmd;
+    s32 sectors = (s32)size;
+    u32 posLo;
+    s32 bytes;
+    s32 ret;
+
+    ret = sceKernelWaitSema(handle->sema, 1, NULL);
+    if (ret < 0) {
+        sceUmdMan_driver_B0A43DA7();
+        return ret;
+    }
+
+    posLo = (u32)handle->pos;
+    ret = SCE_UMD_ERROR_LBA_OUT_OF_RANGE;
+    if (handle->maxLba < posLo)
+        goto signal;
+    if (handle->maxLba < posLo + (u32)sectors - 1)
+        sectors = (s32)(handle->maxLba - posLo + 1);
+
+    bytes = sectors << 11;      /* 2048 bytes per sector */
+
+    cmd.unk00 = 0;
+    cmd.flags = handle->flags & 0xf0;
+    cmd.lbn = posLo;
+    cmd.sectors = sectors;
+    cmd.bytes = bytes;
+    cmd.bytesDup = bytes;
+    cmd.unk18 = 0;
+    cmd.unk1c = 0;
+    cmd.unk20 = 0;
+
+    req.iob = iob;
+    req.unk04 = 0;
+    req.constant36 = 36;
+    req.bytes = bytes;
+    req.unk10 = 0;
+    req.cmd = &cmd;
+    req.buf = buf;
+
+    ret = sceKernelExtendKernelStack(4096, umd9660ReadStackHandler, &req);
+    if (ret != 0)
+        goto signal;
+
+    ret = sectors;
+    handle->pos += (u32)sectors;
+    iob->i_fpos += (u32)sectors;
+
+signal:
+    sceKernelSignalSema(handle->sema, 1);
+    return sceUmd_040A7090(ret);
 }
 
 /* df_ioctl dispatch @0x6a8. */
@@ -371,7 +527,6 @@ static int umd9660DrvClose(SceIoIob *iob)
 static SceSSize umd9660DrvRead(SceIoIob *iob, void *outdata, SceSize size)
 {
     Umd9660File *handle;
-    SceSSize ret;
 
     if (iob == NULL)
         return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
@@ -379,6 +534,8 @@ static SceSSize umd9660DrvRead(SceIoIob *iob, void *outdata, SceSize size)
         return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
     if (outdata == NULL || size == 0)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (umd9660GetPool(0) == NULL)
+        return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
 
     handle = iob->i_private;
     if (handle->state != UMD9660_FILE_OPEN)
@@ -386,14 +543,8 @@ static SceSSize umd9660DrvRead(SceIoIob *iob, void *outdata, SceSize size)
     if (umd9660CheckUserPtr(outdata) != 0)
         return SCE_UMD_ERROR_NOT_DEVICE_READY;
 
-    ret = sceKernelWaitSema(handle->sema, 1, NULL);
-    if (ret < 0) {
-        sceUmdMan_driver_B0A43DA7();
-        return ret;
-    }
-    ret = umd9660ReadFile(iob, handle, outdata, size);
-    sceKernelSignalSema(handle->sema, 1);
-    return ret;
+    /* The semaphore lock, length clamp and completion mapping live in the body. */
+    return umd9660ReadFile(iob, handle, outdata, size);
 }
 
 /* df_ioctl @0x0608. */
