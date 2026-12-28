@@ -22,7 +22,11 @@
 SCE_MODULE_INFO("sceRTC_Service", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP | SCE_MODULE_ATTR_EXCLUSIVE_LOAD | SCE_MODULE_ATTR_EXCLUSIVE_START, 1, 11);
 SCE_SDK_VERSION(SDK_VERSION);
 
-#define TICKS_PER_SECOND  1000000
+#define TICKS_PER_SECOND  1000000ULL
+#define TICKS_PER_MINUTE  (TICKS_PER_SECOND * 60)        /* 0x0000000003938700 */
+#define TICKS_PER_HOUR    (TICKS_PER_SECOND * 3600)      /* 0x00000000D693A400 */
+#define TICKS_PER_DAY     (TICKS_PER_SECOND * 86400)     /* 0x000000141DD76000 */
+#define TICKS_PER_WEEK    (TICKS_PER_SECOND * 604800)    /* 0x0000008CD0E3A000 */
 
 /* The default tick returned by sceRtcGetCurrentTick when no tick is set. */
 #define RTC_DEFAULT_TICK_LO  0xB3A14000
@@ -1243,23 +1247,31 @@ void sceRtcSetTime_t(pspTime *date, const time_t time) {
 }
 */
 
-// DONE!
-// Doesn't use the stack.
+/**
+ * Add a raw tick count to a tick.
+ *
+ * @param destTick Receives @p srcTick + @p numTicks.
+ * @param srcTick  The base tick.
+ * @param numTicks The number of ticks (microseconds) to add.
+ *
+ * @return SCE_ERROR_OK on success, SCE_ERROR_PRIV_REQUIRED if a user-mode
+ *         caller passed a kernel pointer.
+ */
 // Subroutine sceRtc_44F45E05 - Address 0x00002798 - Aliases: sceRtc_driver_44F45E05
 // Exported in sceRtc
 // Exported in sceRtc_driver
-s32 sceRtcTickAddTicks(u64 *destTick, const u64 *srcTick, u64 numMS)
+s32 sceRtcTickAddTicks(u64 *destTick, const u64 *srcTick, u64 numTicks)
 {
-    int oldK1 = pspShiftK1();
-    //u64 *oldTick = destTick;
-    (void)numMS;
-    s32 res = -1;
+    s32 oldK1 = pspShiftK1();
+    s32 res = SCE_ERROR_PRIV_REQUIRED;
 
-    if ((oldK1 & (int)destTick) < 0) {
-        res = SCE_ERROR_PRIV_REQUIRED;
-    } else if (pspK1PtrOk(srcTick)) {
-        //(u32)oldTick[0] = (u32)srcTick[0] + (u32)numMS[0];
-        //(u32)oldTick[1] = ((u32)srcTick[1] + (u32)numMS[1]) + ((u32)oldTick[0] < (u32)numMS[1]);
+    if (pspK1PtrOk(destTick) && pspK1PtrOk(srcTick)) {
+        u32 addLo = (u32)numTicks;
+        u32 lo = ((const u32 *)srcTick)[0] + addLo;
+
+        ((u32 *)destTick)[0] = lo;
+        ((u32 *)destTick)[1] = ((const u32 *)srcTick)[1] + (u32)(numTicks >> 32)
+                               + (lo < addLo);
         res = SCE_ERROR_OK;
     }
 
@@ -1267,86 +1279,100 @@ s32 sceRtcTickAddTicks(u64 *destTick, const u64 *srcTick, u64 numMS)
     return res;
 }
 
-// DONE!
-// Doesn't use the stack.
+/**
+ * Add a number of microseconds to a tick. A tick is one microsecond, so this
+ * is equivalent to ::sceRtcTickAddTicks.
+ */
 // Subroutine sceRtc_26D25A5D - Address 0x000027F4 - Aliases: sceRtc_driver_B84AC7D7
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddMicroseconds(u64 *destTick, const u64 *srcTick, u64 numMS)
 {
-    sceRtcTickAddTicks(destTick, srcTick, numMS);
-    return SCE_ERROR_OK;
+    return sceRtcTickAddTicks(destTick, srcTick, numMS);
 }
 
-// TODO: Fix
+/**
+ * Add a number of seconds to a tick.
+ */
 // Subroutine sceRtc_F2A4AFE5 - Address 0x00002810 - Aliases: sceRtc_driver_89FA4262, sceRtc_driver_F2A4AFE5
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddSeconds(u64 *destTick, const u64 *srcTick, u64 numSecs)
 {
-    (void)destTick;
-    (void)srcTick;
-    (void)numSecs;
-    //u64 *oldSecs = (u64 *)numSecs;
-    //oldSecs[0] = numSecs[0] * TICKS_PER_SECOND;
-    //oldSecs[1] = (numSecs[1] * TICKS_PER_SECOND) + oldSecs[0];
-    //sceRtcTickAddTicks(destTick, srcTick, oldSecs);
-    return SCE_ERROR_OK;
+    return sceRtcTickAddTicks(destTick, srcTick, numSecs * TICKS_PER_SECOND);
 }
 
-// This has a 4th argument, current SDK call incomplete.
+/**
+ * Add a number of minutes to a tick.
+ */
 // Subroutine sceRtc_E6605BCA - Address 0x00002848 - Aliases: sceRtc_driver_77138347
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddMinutes(u64 *destTick, const u64 *srcTick, u64 numMins)
 {
-    (void)destTick;
-    (void)srcTick;
-    (void)numMins;
-    return SCE_ERROR_OK;
+    return sceRtcTickAddTicks(destTick, srcTick, numMins * TICKS_PER_MINUTE);
 }
 
+/**
+ * Add a (signed) number of hours to a tick.
+ */
 // Subroutine sceRtc_26D7A24A - Address 0x00002880 - Aliases: sceRtc_driver_8413CADC
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddHours(u64 *destTick, const u64 *srcTick, int numHours)
 {
-    (void)destTick;
-    (void)srcTick;
-    (void)numHours;
-    return SCE_ERROR_OK;
+    return sceRtcTickAddTicks(destTick, srcTick, (u64)(numHours * (s64)TICKS_PER_HOUR));
 }
 
+/**
+ * Add a (signed) number of days to a tick.
+ */
 // Subroutine sceRtc_E51B4B7A - Address 0x000028C0 - Aliases: sceRtc_driver_CB0538FD
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddDays(u64 *destTick, const u64 *srcTick, int numDays)
 {
-    (void)destTick;
-    (void)srcTick;
-    (void)numDays;
-    return SCE_ERROR_OK;
+    return sceRtcTickAddTicks(destTick, srcTick, (u64)(numDays * (s64)TICKS_PER_DAY));
 }
 
+/**
+ * Add a (signed) number of weeks to a tick.
+ */
 // Subroutine sceRtc_CF3A2CA8 - Address 0x00002914 - Aliases: sceRtc_driver_80F21937
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddWeeks(u64 *destTick, const u64 *srcTick, int numWeeks)
 {
-    (void)destTick;
-    (void)srcTick;
-    (void)numWeeks;
-    return SCE_ERROR_OK;
+    return sceRtcTickAddTicks(destTick, srcTick, (u64)(numWeeks * (s64)TICKS_PER_WEEK));
 }
 
+/**
+ * Compare two ticks.
+ *
+ * @return -1 if @p tick1 is earlier than @p tick2, 1 if later, 0 if equal.
+ */
 // Subroutine sceRtc_9ED0AE87 - Address 0x00002968 - Aliases: sceRtc_driver_281144FE
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcCompareTick(const u64 *tick1, const u64 *tick2)
 {
-    (void)tick1;
-    (void)tick2;
-    return SCE_ERROR_OK;
+    u32 hi1 = ((const u32 *)tick1)[1];
+    u32 hi2 = ((const u32 *)tick2)[1];
+
+    if (hi1 < hi2)
+        return -1;
+    if (hi1 > hi2)
+        return 1;
+
+    u32 lo1 = ((const u32 *)tick1)[0];
+    u32 lo2 = ((const u32 *)tick2)[0];
+
+    if (lo1 < lo2)
+        return -1;
+    if (lo1 > lo2)
+        return 1;
+
+    return 0;
 }
 
 // Subroutine sceRtc_DFBC5F16 - Address 0x000029D4 - Aliases: sceRtc_driver_C3A806EE
