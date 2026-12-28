@@ -13,6 +13,7 @@
 #include <sysmem_sysevent.h>
 #include <sysmem_suspend_kernel.h>
 #include <sysmem_sysclib.h>
+#include <sysmem_kdebug.h>
 #include <modulemgr_init.h>
 #include <syscon.h>
 #include <threadman_kernel.h>
@@ -36,6 +37,7 @@ static s32 secondaryCallback(s32 eventId, char *eventName, void *param, s32 *res
 s32 sceRtc_driver_852255B8(void);
 s32 sceRtcSetCurrentTick(const u64 *tick);
 s32 sceRtcSetCurrentSecureTick(const u64 *tick);
+s32 sceRtcSetTime_t(pspTime *date, u32 time);
 
 // .data - 0x000046B0 - flags 0x0003
 SceSysEventHandler rtc_handler = {
@@ -183,10 +185,161 @@ void primaryCallback(s32 enable, void *argp)
  * no-op, which leaves currPresent/securePresent clear (the pre-existing
  * behaviour), so dependent code falls back to the default epoch tick.
  */
+/**
+ * Rebuild the whole tick state from persistent hardware storage.
+ *
+ * Called on boot and on resume. The absolute time survives a power cycle in
+ * three places: the syscon scratchpad holds the packed current tick (40 bits,
+ * tick >> 19) at offset 16 and the packed secure accumulator at offset 24,
+ * while the syscon hardware clock counts real time (in half-second units)
+ * elapsed since that tick was written. This routine reads all of them back,
+ * reconstructs the current, secure and network tick bases relative to the live
+ * system clock, restores the pending alarm, and refills ::ctx.
+ *
+ * On the very first boot the stored tick reads back as zero; the clock is then
+ * seeded from ::sceKernelDipswCpTime and installed with ::sceRtcSetCurrentTick
+ * before the state is rebuilt around it.
+ *
+ * @return SCE_ERROR_OK, or a negative syscon error if a scratchpad/clock/alarm
+ *         access fails.
+ */
 // Subroutine sceRtc_driver_852255B8 - Address 0x0000016C
 // Exported in sceRtc_driver
 s32 sceRtc_driver_852255B8(void)
 {
+    s32 res;
+    s32 intr;
+    s32 clockVal;
+    s32 alarmRaw;
+    s64 sysWide;
+    u32 sysLo, sysHi;
+    u64 clkUs;        /* hardware clock elapsed, in ticks */
+    u64 storedTick;   /* current tick as persisted (packed value << 19) */
+    u64 base;         /* current tick base: storedTick + clkUs - systemTime */
+    u64 secAccum;     /* secure accumulator as persisted */
+    u64 secBase;      /* secure tick base */
+    u64 netLo64;      /* network tick base (reassembled lo/hi) */
+    u32 netBaseLo, netBaseHi;
+    u64 alarmTick;
+    u8  sc[8];
+    u32 packLo, packHi;
+    pspTime def;
+
+    /* elapsed hardware-clock counter kept across resets (result unchecked) */
+    sceSysconReadScratchPad(8, &ctx.tickUnk, 4);
+
+    // 0x1B4 - the packed current tick
+    res = sceSysconReadScratchPad(16, sc, 8);
+    if (res < 0)
+        return res;
+    packLo = ((u32 *)sc)[0];
+    packHi = ((u32 *)sc)[1] & 0xFF;
+
+    if ((packLo | packHi) == 0) {
+        // 0x504 - no stored clock: seed a default and rebuild around it
+        s32 cpTime = sceKernelDipswCpTime();
+        ctx.tickCleared = 0;
+        ctx.currPresent = 0;
+        if (cpTime == 0)
+            return SCE_ERROR_OK;
+        ctx.securePresent = 0;
+        sceRtcSetTime_t(&def, cpTime);
+        sceRtcGetTick(&def, &storedTick);
+        sceRtcSetCurrentTick(&storedTick);
+    } else {
+        // 0x1F8 - unpack: the stored value is (tick >> 19)
+        storedTick = (((u64)packHi << 32) | packLo) << 19;
+    }
+
+    // 0x210 - reset point: read the live hardware clock and system time
+    res = sceSysconReadClock(&clockVal);
+    if (res < 0)
+        return res;
+    clkUs = (u64)(u32)clockVal * 500000;
+
+    sysWide = sceKernelGetSystemTimeWide();
+    sysLo = ((u32 *)&sysWide)[0];
+    sysHi = ((u32 *)&sysWide)[1];
+
+    // 0x244 - current base so that GetCurrentTick == base + systemTime
+    sceRtcTickAddMicroseconds(&base, &storedTick, clkUs);
+    sceRtcTickAddMicroseconds(&base, &base, (u64)0 - (((u64)sysHi << 32) | sysLo));
+
+    // 0x27C - the packed secure accumulator
+    res = sceSysconReadScratchPad(24, sc, 8);
+    if (res < 0)
+        return res;
+    packLo = ((u32 *)sc)[0];
+    packHi = ((u32 *)sc)[1] & 0xFF;
+
+    secAccum = 0;
+    secBase = 0;
+    if ((packLo | packHi) != 0) {
+        // 0x464 - reconstruct the secure accumulator and base
+        secAccum = (((u64)packHi << 32) | packLo) << 19;
+        sceRtcTickAddMicroseconds(&secBase, &secAccum, clkUs);
+        sceRtcTickAddMicroseconds(&secBase, &secBase,
+                                  (u64)0 - (((u64)sysHi << 32) | sysLo));
+        // 0x4B0 - the secure clock may never fall below its fixed minimum
+        if (!((u32)(secBase >> 32) > 0x00E140B0
+              || ((u32)(secBase >> 32) == 0x00E140B0
+                  && (u32)secBase > 0xED539FFF))) {
+            packLo = 0;
+            packHi = 0;
+        }
+    }
+    // 0x2C8 - keep the reconstruction only if a valid secure tick was present
+    if ((packLo | packHi) != 0) {
+        ctx.securePresent = 1;
+    } else {
+        ctx.securePresent = 0;
+        secAccum = 0;
+        secBase = 0;
+    }
+
+    // 0x2F8 - preserve the network tick's offset across the shifted base
+    netBaseLo = ctx.upperUTick;
+    netBaseHi = ctx.lowerUTick;
+    if (ctx.tickCleared != 0) {
+        u64 oldC = ((u64)ctx.lowerCTick << 32) | ctx.upperCTick;
+        netLo64 = (((u64)netBaseHi << 32) | netBaseLo) + (base - oldC);
+        netBaseLo = (u32)netLo64;
+        netBaseHi = (u32)(netLo64 >> 32);
+    }
+
+    // 0x340 - restore the pending alarm (half-second units, relative to storedTick)
+    res = sceSysconReadAlarm(&alarmRaw);
+    if (res < 0)
+        return res;
+    if (alarmRaw == -1) {
+        alarmTick = 0;
+    } else {
+        sceRtcTickAddSeconds(&alarmTick, &storedTick, (u64)((u32)alarmRaw >> 1));
+        if (alarmRaw & 1)
+            sceRtcTickAddMicroseconds(&alarmTick, &alarmTick, 500000);
+    }
+
+    // 0x380 - commit the rebuilt state
+    intr = sceKernelCpuSuspendIntr();
+    ctx.accumLo = (u32)clkUs;
+    ctx.accumHi = (u32)(clkUs >> 32);
+    ctx.upperUnk = (u32)alarmTick;
+    ctx.lowerUnk = (u32)(alarmTick >> 32);
+    ctx.lastSysTimeLo = sysLo;
+    ctx.lastSysTimeHi = sysHi;
+    ctx.currPresent = 1;
+    ctx.setTickLo = (u32)storedTick;
+    ctx.setTickHi = (u32)(storedTick >> 32);
+    ctx.secureAccumLo = (u32)secAccum;
+    ctx.secureAccumHi = (u32)(secAccum >> 32);
+    ctx.upperCTick = (u32)base;
+    ctx.lowerCTick = (u32)(base >> 32);
+    ctx.upperUTick = netBaseLo;
+    ctx.lowerUTick = netBaseHi;
+    ctx.upperSTick = (u32)secBase;
+    ctx.lowerSTick = (u32)(secBase >> 32);
+    sceKernelCpuResumeIntr(intr);
+
     return SCE_ERROR_OK;
 }
 
@@ -1445,24 +1598,54 @@ s32 sceRtcSetWin32FileTime(pspTime *date, u64 *win32Time) {
 }
 */
 
+/* Ticks between the RTC epoch (0001-01-01) and the Unix epoch (1970-01-01):
+   62135596800 seconds, i.e. 62135596800 * 1000000 microseconds. */
+#define RTC_UNIX_EPOCH_TICKS  0x00DCBFFEFF2BC000ULL
+
+/**
+ * Fill a broken-down date from a 64-bit Unix time (seconds since 1970).
+ *
+ * @param date Receives the converted date.
+ * @param time Seconds since the Unix epoch.
+ *
+ * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED if a user-mode caller
+ *         passed a kernel pointer in @p date.
+ */
 // Subroutine sceRtc_1909C99B - Address 0x000026DC - Aliases: sceRtc_driver_CF4E0EE0
 // Exported in sceRtc
 // Exported in sceRtc_driver
-/*
-s32 sceRtcSetTime64_t(void) {
+s32 sceRtcSetTime64_t(pspTime *date, u64 time)
+{
+    s32 oldK1 = pspShiftK1();
+    u64 tick;
+
+    if (!pspK1PtrOk(date)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    tick = time * TICKS_PER_SECOND + RTC_UNIX_EPOCH_TICKS;
+    sceRtcSetTick(date, &tick);
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
-*/
 
-// DONE!
+/**
+ * Fill a broken-down date from a 32-bit Unix time (seconds since 1970).
+ *
+ * @param date Receives the converted date.
+ * @param time Seconds since the Unix epoch.
+ *
+ * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED on a bad @p date pointer.
+ */
 // Subroutine sceRtc_3A807CC8 - Address 0x00002778 - Aliases: sceRtc_driver_40B07E72
 // Exported in sceRtc
 // Exported in sceRtc_driver
-/*
-void sceRtcSetTime_t(pspTime *date, const time_t time) {
-    sceRtcSetTime64_t(date, time, time, 0);
+s32 sceRtcSetTime_t(pspTime *date, u32 time)
+{
+    return sceRtcSetTime64_t(date, (u64)time);
 }
-*/
 
 /**
  * Add a raw tick count to a tick.
