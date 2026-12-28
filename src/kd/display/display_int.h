@@ -136,6 +136,7 @@ s32 scePwm_driver_B99A9B50(s32 timer);
  * ABI, an accepted calling-convention divergence. arg2 is always passed 0. */
 s32 sceLcdc_driver_2D80BB2E(s32 *pHSyncStart, s32 *pVSyncHeight, s32 arg2, s32 *pFrameClock, s32 *pHcountPerFrame);
 s32 sceLcdc_driver_9D4FB8B1(void);
+s32 sceLcdc_driver_BAF165CE(s32 modeIndex, s32 width, s32 height, s32 arg3);
 s32 sceLcdc_driver_E9DBD35F(s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
 
 /* sceDmacplus_driver */

@@ -436,13 +436,142 @@ s32 sceDisplayGetResumeMode(s32 *pMode)
 /* Display mode                                                              */
 /* ------------------------------------------------------------------------- */
 
-/* 0x00001418 - TODO: reverse (queue mode change, program LCD timings). */
+/*
+ * 0x00001418
+ *
+ * Validate (mode, width, height), map it to an LCD controller index and queue
+ * the switch. mode 0 re-applies the current panel mode (and, in user context,
+ * is only accepted for a recognised stored mode id); a non-zero mode names a
+ * specific panel config and, in user context, requires the SM1 operations table
+ * to be present. Width must be a multiple of 8. The change is handed to the
+ * VBLANK worker through newModeIndex/pendingMode and this call spins on
+ * WaitVblankStart until the worker reports it live.
+ */
 s32 sceDisplaySetMode(s32 mode, s32 width, s32 height)
 {
-    (void)mode;
-    (void)width;
-    (void)height;
+    s32 oldK1 = pspShiftK1();
+    s32 modeIndex;
+    s32 effMode = mode;
+    s32 ret;
+    s32 oldIntr;
+    s32 curIdx;
 
+    if (mode == 0) {
+        if (pspK1IsUserMode()) {
+            s32 cur = g_display.mode;
+            if (cur == 0x6D1 || cur == 0x7D1 || cur == 722 || cur == 978) {
+                effMode = cur;
+                modeIndex = 1;
+            } else if (cur == 738) {
+                effMode = 738;
+                modeIndex = 12;
+            } else {
+                modeIndex = 0;
+                effMode = 0;
+                goto apply;
+            }
+            /* Recognised stored mode: pre-validate against the base index. */
+            ret = sceLcdc_driver_BAF165CE(0, width, height, 0);
+            if (ret < 0) {
+                pspSetK1(oldK1);
+                return ret;
+            }
+            if ((width & 7) != 0) {
+                pspSetK1(oldK1);
+                return SCE_ERROR_INVALID_SIZE;
+            }
+        } else {
+            modeIndex = 0;
+            effMode = 0;
+        }
+    } else {
+        if (pspK1IsUserMode() && g_display.sm1Operations == NULL) {
+            pspSetK1(oldK1);
+            return SCE_ERROR_INVALID_MODE;
+        }
+        switch (mode) {
+        case 210:
+        case 722:
+            modeIndex = 1;
+            break;
+        case 26:
+            modeIndex = 2;
+            break;
+        case 96:
+            modeIndex = 3;
+            break;
+        case 224:
+            modeIndex = 11;
+            break;
+        default:
+            pspSetK1(oldK1);
+            return SCE_ERROR_INVALID_MODE;
+        }
+    }
+
+apply:
+    ret = sceLcdc_driver_BAF165CE(modeIndex, width, height, 0);
+    if (ret < 0) {
+        pspSetK1(oldK1);
+        return ret;
+    }
+    if ((width & 7) != 0) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_SIZE;
+    }
+
+    oldIntr = sceKernelCpuSuspendIntr();
+    if (!pspK1IsUserMode()) {
+        g_display.modeChangeFlags |= 2;
+    } else {
+        if ((g_display.modeChangeFlags & 2) != 0) {
+            sceKernelCpuResumeIntr(oldIntr);
+            pspSetK1(oldK1);
+            return SCE_ERROR_OK;
+        }
+        g_display.modeChangeFlags |= 1;
+    }
+    sceKernelCpuResumeIntr(oldIntr);
+
+    if (g_display.curModeIndex != modeIndex && g_display.sm1Operations != NULL) {
+        s32 (*op)(s32) = *(s32 (**)(s32))((u8 *)g_display.sm1Operations + 0x24);
+        op(1);
+    }
+
+    oldIntr = sceKernelCpuSuspendIntr();
+    curIdx = g_display.curModeIndex;
+    g_display.width = width;
+    g_display.height = height;
+    g_display.modePayload = effMode;
+    if (curIdx == modeIndex) {
+        readLcdcTimings();
+    } else {
+        g_display.newModeIndex = modeIndex;
+        if (curIdx == 0 && modeIndex == 11) {
+            g_display.pendingMode = 1;
+        } else {
+            g_display.fbCmd[2].flags = 1;
+            if (curIdx == 11 && modeIndex == 0)
+                g_display.pendingMode = 1;
+            else
+                g_display.pendingMode = 10;
+        }
+    }
+
+    do {
+        sceKernelCpuResumeIntr(oldIntr);
+        sceDisplayWaitVblankStart();
+        oldIntr = sceKernelCpuSuspendIntr();
+    } while (g_display.curModeIndex != modeIndex);
+
+    if (!pspK1IsUserMode()) {
+        g_display.modeChangeFlags &= ~2;
+    } else {
+        g_display.mode = effMode;
+        g_display.modeChangeFlags &= ~1;
+    }
+    sceKernelCpuResumeIntr(oldIntr);
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
