@@ -64,6 +64,7 @@ SCE_SDK_VERSION(SDK_VERSION);
  */
 #define SCE_ATA_ERROR_NOT_ACTIVE        0x8021101C  /* clk/io not acquired       */
 #define SCE_ATA_ERROR_UNSUPPORTED       0x80211004  /* unsupported bus setup     */
+#define SCE_ATA_ERROR_NO_DEVICE         0x80211009  /* no drive for this device  */
 
 /* clk/io enable selector bits (see ata.h). */
 
@@ -93,14 +94,15 @@ typedef struct {
  * reverse engineered and are kept as reserved padding so the offsets line up.
  */
 typedef struct {
-    s32 unk00;              /* 0x00 - initialised to -1                          */
+    s32 driveType;          /* 0x00 - -1 unknown, 0 UMD, else DVD (Is*Drive)     */
     u8  reserved04[0x3C];   /* 0x04                                              */
-    SceAtaDrive drive;      /* 0x40 - per-drive block (sceAtaGetAtaDrive)   */
+    SceAtaDrive drive;      /* 0x40 - per-drive block (sceAtaGetAtaDrive)        */
     s32 clkIoRefCount;      /* 0x80 - clk/io acquisition count                   */
     void *handlerFunc;      /* 0x84 - handler (B13F6489 set / A6EF2040 clear)    */
     s32   handlerGp;        /* 0x88 - gp for the handler                         */
     SceAtaCallback cb[4];   /* 0x8C - event callbacks (0x8C/0x98/0xA4/0xB0)      */
-    u8  reservedBC[0x08];   /* 0xBC                                              */
+    void *cb5Func;          /* 0xBC - extra callback func (C144826E)             */
+    s32   cb5Gp;            /* 0xC0 - gp for the extra callback                  */
     s32 unkC4;              /* 0xC4                                              */
     u32 intrStateFlag;      /* 0xC8 - interrupt-state flag word (Set/Clear/Get)  */
     u32 ahbCmd;             /* 0xCC - AHB bus-setup descriptor                   */
@@ -114,7 +116,7 @@ typedef struct {
     s32 unkF4;              /* 0xF4                                              */
 } SceAtaContext;
 
-static SceAtaContext g_ata = { .unk00 = -1 };
+static SceAtaContext g_ata = { .driveType = -1 };
 
 /*
  * Progressive back-off delays (in microseconds) used while polling the busy
@@ -691,6 +693,62 @@ s32 sceAtaSetBusErrorIntr(void *func, s32 arg)
 }
 
 /* ------------------------------------------------------------------------- */
+/* Drive-state queries                                                       */
+/* ------------------------------------------------------------------------- */
+
+/** Register the extra driver callback (func + gp), interrupts disabled. */
+s32 sceAta_driver_C144826E(void *func)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    g_ata.cb5Func = func;
+    g_ata.cb5Gp = pspGetGp();
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/** Return the drive's status word, or an error if the device is absent. */
+s32 sceAtaGetDriveStat(s32 device)
+{
+    SceAtaDrive *drive = sceAtaGetAtaDrive(device);
+
+    if (drive == NULL)
+        return SCE_ATA_ERROR_NO_DEVICE;
+    return drive->stat;
+}
+
+/** Return the "normal" status bit (bit 4) of the drive, or an error. */
+s32 sceAtaIsNormalDriveStat(s32 device)
+{
+    SceAtaDrive *drive = sceAtaGetAtaDrive(device);
+
+    if (drive == NULL)
+        return SCE_ATA_ERROR_NO_DEVICE;
+    return (drive->stat >> 4) & 1;
+}
+
+/** Return the "readable" status bit (bit 5) of the drive, or an error. */
+s32 sceAtaIsReadableDriveStat(s32 device)
+{
+    SceAtaDrive *drive = sceAtaGetAtaDrive(device);
+
+    if (drive == NULL)
+        return SCE_ATA_ERROR_NO_DEVICE;
+    return (drive->stat >> 5) & 1;
+}
+
+/** Non-zero if the current medium is a UMD (drive type 0). */
+s32 sceAtaIsUmdDrive(void)
+{
+    return g_ata.driveType == 0;
+}
+
+/** Return the drive-type flag (non-zero for a DVD drive). */
+s32 sceAtaIsDvdDrive(void)
+{
+    return g_ata.driveType;
+}
+
+/* ------------------------------------------------------------------------- */
 /* TODO: reverse engineer the remaining exports.                             */
 /* ------------------------------------------------------------------------- */
 
@@ -703,21 +761,15 @@ s32 sceAtaWaitBusBusyIE(void) { return 0; }
 s32 sceAtaCheckXferReady(void) { return 0; }
 s32 sceAtaCheckPacketCmdComplete(void) { return 0; }
 s32 sceAtaExecPacketCmdIE(void) { return 0; }
-s32 sceAtaGetDriveStat(void) { return 0; }
 s32 sceAtaCheckDeviceReady(void) { return 0; }
 s32 sceAtaExecSetFeaturesCmd(void) { return 0; }
-s32 sceAtaIsNormalDriveStat(void) { return 0; }
 s32 sceAtaExecPacketCmdTS(void) { return 0; }
 s32 sceAtaGetErrorCodeFromReqSense(void) { return 0; }
-s32 sceAtaIsDvdDrive(void) { return 0; }
 s32 sceAtaCheckXferReadyIE(void) { return 0; }
-s32 sceAtaIsReadableDriveStat(void) { return 0; }
 s32 sceAtaAccessDataPortIE(void) { return 0; }
 s32 sceAtaAccessDataPortTS(void) { return 0; }
-s32 sceAta_driver_C144826E(void) { return 0; }
 s32 sceAtaAccessDataPort(void) { return 0; }
 s32 sceAtaSetupAtaBlock(void) { return 0; }
-s32 sceAtaIsUmdDrive(void) { return 0; }
 s32 sceAtaDoSoftResetBit(void) { return 0; }
 s32 sceAtaDisplayIPD(void) { return 0; }
 
