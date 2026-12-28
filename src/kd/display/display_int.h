@@ -122,8 +122,9 @@ typedef struct {
 
 /* scePwm_driver */
 s32 scePwm_driver_12CCFDDD(s32 timer, s32 *pFreq, s32 *pDuty);
-s32 scePwm_driver_14FB5CD9(s32 timer, s32 freq, s32 duty);
-s32 scePwm_driver_94552DD4(s32 timer, s32 freq);
+/* The scePwm_driver argument layout is inferred from the retail register usage. */
+s32 scePwm_driver_14FB5CD9(s32 timer, s32 arg1, s32 arg2, s32 duty);
+s32 scePwm_driver_94552DD4(s32 timer, s32 freq, s32 arg2, s32 duty);
 s32 scePwm_driver_B99A9B50(s32 timer);
 
 /* sceLcdc_driver */

@@ -446,14 +446,14 @@ static void setBrightnessInternal(s32 level)
     g_display.lastBrightness = level;
 
     if (prevLevel == 0 && level != 0) {
-        scePwm_driver_94552DD4(0, g_display.pwmFreq);
+        scePwm_driver_94552DD4(0, g_display.pwmFreq, 25, duty);
         g_display.pwmState = 2;
     } else if (prevLevel != 0 && level == 0) {
         g_display.pwmState = 0;
         scePwm_driver_B99A9B50(1);
         scePwm_driver_B99A9B50(0);
     } else {
-        scePwm_driver_14FB5CD9(0, 1, duty);
+        scePwm_driver_14FB5CD9(0, 1, duty, duty);
     }
 }
 
