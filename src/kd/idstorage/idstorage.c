@@ -101,7 +101,7 @@ s32 sceIdStorageInit(void)
 
     if (sceSysregGetTachyonVersion() > 0x004FFFFF) {
         /* PSP Slim and greater */
-        g_idst.scramble = (digest[0] ^ digest[3]) + digest[1];
+        g_idst.scramble = (digest[0] ^ digest[3]) + digest[2];
     }
     else {
         /* PSP Fat */
@@ -148,6 +148,7 @@ s32 sceIdStorageInit(void)
 
     /* Lock nand, disable write access */
 
+    /* FW BUG (6.60): the mutex is not deleted on this error path. Kept as in retail. */
     res = sceNandLock(0);
 
     if (res < 0) {
@@ -205,6 +206,10 @@ s32 sceIdStorageInit(void)
         state = -1;
     }
 
+    /*
+     * FW BUG (6.60): if no index block is found, state can still be 0 (left by the ECC check),
+     * so an area without an index may be reported as formatted. Kept as in retail.
+     */
     if (g_idst.unk0 == 0) {
         state = -1;
     }
@@ -566,6 +571,10 @@ s32 sceIdStorageReadLeaf(u16 id, void *buf)
         }
 
         for (i=0; i<4; i++) {
+            /*
+             * FW BUG (6.60): if the lock fails, store[idx] stays in state 1, so the next read of this
+             * leaf may return the unfilled pool buffer as a success. Kept as in retail.
+             */
             res = sceNandLock(0);
             if (res < 0) {
                 _sceIdStorageUnlockMutex();
@@ -574,7 +583,7 @@ s32 sceIdStorageReadLeaf(u16 id, void *buf)
 
             sceNandSetScramble(g_idst.scramble);
 
-            res = sceNandReadPagesRawExtra(pos, g_idst.pool + 512*idx, &extra, 1);
+            res = sceNandReadPagesRawExtra(1536 + pos, g_idst.pool + 512*idx, &extra, 1);
             sceNandUnlock();
             if (res >= 0) {
                 break;
@@ -696,6 +705,10 @@ static s32 _sceIdStorageFlushCB(void *arg)
          */
         ppn = g_idst.store[i].keyId & -g_idst.pagesPerBlock;
 
+        /*
+         * FW BUG (6.60): the read result is not checked; after a failed read the other leaves
+         * of the block may be overwritten with garbage. Kept as in retail.
+         */
         /* Read 32 pages of (512 + 16) bytes */
         sceNandReadBlockWithRetry(1536 + ppn, &block, &extra);
 
@@ -858,6 +871,7 @@ s32 sceIdStorageFlush(void)
     if (sceIdStorageIsDirty()) {
         res = sceKernelExtendKernelStack(0x8000, _sceIdStorageFlushCB, NULL);
         if (res < 0) {
+            /* FW BUG (6.60): the mutex stays locked if the flush fails. Kept as in retail. */
             return res;
         }
     }
@@ -932,6 +946,11 @@ s32 sceIdStorageCreateLeaf(u16 id)
         return SCE_ERROR_INVALID_ID;
     }
 
+    /*
+     * FW BUG (6.60): CreateLeaf, CreateAtomicLeaves and DeleteLeaf do not take the module mutex,
+     * so a change made during a flush is lost when the flush writes back its copy of
+     * the index. Kept as in retail.
+     */
     intr = sceKernelCpuSuspendIntr();
 
     /* Check if the key is already in the index */
@@ -1013,6 +1032,8 @@ s32 sceIdStorageCreateAtomicLeaves(u16 *ids, s32 size)
 
     intr = sceKernelCpuSuspendIntr();
 
+    /* FW BUG (6.60): duplicate IDs inside ids[] are not rejected. Kept as in retail. */
+
     /* Verify set of keys */
     for (i=0; i<size; i++) {
         if (ids[i] > 0xFFEF) {
@@ -1052,12 +1073,17 @@ s32 sceIdStorageCreateAtomicLeaves(u16 *ids, s32 size)
                 }
             }
         }
+
+        g_idst.dirty = 1;
+        sceKernelCpuResumeIntr(intr);
+
+        return SCE_ERROR_OK;
     }
 
-    g_idst.dirty = 1;
+    /* No suitable block found */
     sceKernelCpuResumeIntr(intr);
 
-    return SCE_ERROR_OK;
+    return SCE_ERROR_OUT_OF_MEMORY;
 }
 
 s32 sceIdStorageDeleteLeaf(u16 id)
@@ -1077,6 +1103,10 @@ s32 sceIdStorageDeleteLeaf(u16 id)
         return SCE_ERROR_INVALID_ID;
     }
 
+    /*
+     * FW BUG (6.60): the cached store[] entry of the freed slot is not dropped, so a key later
+     * created in that slot may read the old data. Kept as in retail.
+     */
     intr = sceKernelCpuSuspendIntr();
 
     for (i=0; i<512; i++) {
@@ -1105,6 +1135,10 @@ s32 sceIdStorageLookup(u16 id, u32 offset, void *buf, u32 len)
         return SCE_ERROR_INVALID_ID;
     }
 
+    /*
+     * FW BUG (6.60): offset + len can wrap around, so a huge len passes (also in Update).
+     * Kept as in retail.
+     */
     if (offset >= 512 || offset + len > 512) {
         return SCE_ERROR_INVALID_VALUE;
     }
@@ -1124,10 +1158,10 @@ s32 sceIdStorageLookup(u16 id, u32 offset, void *buf, u32 len)
     }
     else {
         /* Partial lookup */
-        res = sceIdStorageReadLeaf(id, &sbuf);
+        res = sceIdStorageReadLeaf(id, sbuf);
 
         if (res == SCE_ERROR_OK) {
-            memcpy(buf, &sbuf + offset, len);
+            memcpy(buf, sbuf + offset, len);
         }
     }
 
@@ -1172,12 +1206,12 @@ s32 sceIdStorageUpdate(u16 id, u32 offset, void *buf, u32 len)
     }
     else {
         /* Partial update */
-        res = sceIdStorageReadLeaf(id, &sbuf);
+        res = sceIdStorageReadLeaf(id, sbuf);
 
         if (res == SCE_ERROR_OK) {
-            memcpy(&sbuf + offset, buf, len);
+            memcpy(sbuf + offset, buf, len);
 
-            res = sceIdStorageWriteLeaf(id, &sbuf);
+            res = sceIdStorageWriteLeaf(id, sbuf);
         }
     }
 
