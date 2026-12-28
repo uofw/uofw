@@ -36,6 +36,21 @@ typedef enum {
 	NO_AUTO_SPARE_ECC	= 0x20
 } SceNandEccMode_t;
 
+/* Error codes of sceNand_driver (names derived from the module's behaviour). */
+#define SCE_ERROR_NAND_RESET_FAILED     0x80230001
+#define SCE_ERROR_NAND_USER_ECC         0x80230003
+#define SCE_ERROR_NAND_ERASE_FAILED     0x80230004
+#define SCE_ERROR_NAND_WRITE_FAILED     0x80230005
+#define SCE_ERROR_NAND_VERIFY_FAILED    0x80230006
+#define SCE_ERROR_NAND_WRITE_PROTECTED  0x80230007
+#define SCE_ERROR_NAND_INVALID_PAGE     0x80230008
+#define SCE_ERROR_NAND_SPARE_ECC        0x80230009
+
+s32 sceNandSetWriteProtect(s32 protect);
+s32 sceNandReset(u8 *status);
+s32 sceNandReadId(u8 *id, s32 len);
+s32 sceNandReadStatus(void);
+s32 sceNandReadAccess(u32 ppn, void *user, void *spare, u32 len, SceNandEccMode_t mode);
 s32 sceNandIsBadBlock(u32 ppn);
 s32 sceNandWriteAccess(u32 ppn, void *user, void *spare, u32 len, SceNandEccMode_t mode);
 s32 sceNandSetScramble(u32 scramble);
