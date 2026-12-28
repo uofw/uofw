@@ -112,6 +112,7 @@ static int   lfatfsGetUnk(void);                          /* 0x8f8c */
 static int   lfatfsCloseAll(void);                        /* 0x0558 */
 static int   lfatfsStartAssignThread(int bootArg);       /* 0x2948 */
 static s32   lfatfsAssignThread(SceSize args, void *argp);/* 0x355c */
+static int   lfatfsPermCheck(void);                       /* 0x8f08 */
 int          lfatfsAuthorize(void);                       /* 0xacec / export BED8D616 */
 
 /*
@@ -439,26 +440,65 @@ static int lfatfsDrvUmount(SceIoIob *iob, char *blockDev) { (void)iob; (void)blo
 static int lfatfsDrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)dev; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
 static int lfatfsDrvCancel(SceIoIob *iob) { (void)iob; return 0; }
 
-/* --- lflash ops (0x84a8..0x9238) --- */
+/*
+ * Permission gate (retail 0x8f08): user-mode callers below VSH level are denied.
+ * Kernel-mode callers (k1 >= 0) always pass.
+ */
+static int lfatfsPermCheck(void)
+{
+    if (pspK1IsUserMode()) {
+        if (sceKernelGetUserLevel() < SCE_USER_LEVEL_VSH)
+            return SCE_ERROR_ERRNO_NO_PERM;
+    }
+    return 0;
+}
+
+/*
+ * --- lflash ops (0x84a8..0x9238) ---
+ * The lflash block device exposes only init/exit/open/close/read/write/lseek/
+ * ioctl/devctl; every directory and metadata operation is unsupported.
+ */
 static int lflashDrvInit(SceIoDeviceEntry *dev) { (void)dev; return 0; }
-static int lflashDrvExit(SceIoDeviceEntry *dev) { (void)dev; return 0; }
+/* 0x9170 */
+static int lflashDrvExit(SceIoDeviceEntry *dev)
+{
+    (void)dev;
+    return (lfatfsPermCheck() != 0) ? SCE_ERROR_ERRNO_NO_PERM : 0;
+}
 static int lflashDrvOpen(SceIoIob *iob, char *path, int flags, SceMode mode) { (void)iob; (void)path; (void)flags; (void)mode; return 0; }
 static int lflashDrvClose(SceIoIob *iob) { (void)iob; return 0; }
 static SceSSize lflashDrvRead(SceIoIob *iob, void *data, SceSize size) { (void)iob; (void)data; (void)size; return 0; }
 static SceSSize lflashDrvWrite(SceIoIob *iob, const void *data, SceSize size) { (void)iob; (void)data; (void)size; return 0; }
 static SceOff lflashDrvLseek(SceIoIob *iob, SceOff offset, int whence) { (void)iob; (void)offset; (void)whence; return 0; }
 static int lflashDrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
-static int lflashDrvRemove(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
-static int lflashDrvMkdir(SceIoIob *iob, char *path, SceMode mode) { (void)iob; (void)path; (void)mode; return 0; }
-static int lflashDrvRmdir(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
-static int lflashDrvDopen(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
-static int lflashDrvDclose(SceIoIob *iob) { (void)iob; return 0; }
-static int lflashDrvDread(SceIoIob *iob, SceIoDirent *dir) { (void)iob; (void)dir; return 0; }
-static int lflashDrvGetstat(SceIoIob *iob, char *path, SceIoStat *stat) { (void)iob; (void)path; (void)stat; return 0; }
-static int lflashDrvChstat(SceIoIob *iob, char *path, SceIoStat *stat, u32 bits) { (void)iob; (void)path; (void)stat; (void)bits; return 0; }
-static int lflashDrvRename(SceIoIob *iob, const char *oldName, const char *newName) { (void)iob; (void)oldName; (void)newName; return 0; }
-static int lflashDrvChdir(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
-static int lflashDrvMount(SceIoIob *iob, const char *blockDev, const char *fs, int mode, void *unk1, int unk2) { (void)iob; (void)blockDev; (void)fs; (void)mode; (void)unk1; (void)unk2; return 0; }
-static int lflashDrvUmount(SceIoIob *iob, char *blockDev) { (void)iob; (void)blockDev; return 0; }
+/* 0x919c */
+static int lflashDrvRemove(SceIoIob *iob, char *path) { (void)iob; (void)path; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
+/* 0x91a8 */
+static int lflashDrvMkdir(SceIoIob *iob, char *path, SceMode mode) { (void)iob; (void)path; (void)mode; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
+/* 0x91b4 */
+static int lflashDrvRmdir(SceIoIob *iob, char *path) { (void)iob; (void)path; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
+/* 0x91c0 */
+static int lflashDrvDopen(SceIoIob *iob, char *path) { (void)iob; (void)path; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
+/* 0x91cc */
+static int lflashDrvDclose(SceIoIob *iob) { (void)iob; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
+/* 0x91d8 */
+static int lflashDrvDread(SceIoIob *iob, SceIoDirent *dir) { (void)iob; (void)dir; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
+/* 0x91e4 : valid only as an error leaf; a non-NULL stat buffer maps to "not supported". */
+static int lflashDrvGetstat(SceIoIob *iob, char *path, SceIoStat *stat)
+{
+    (void)iob; (void)path;
+    return (stat != NULL) ? SCE_ERROR_ERRNO_NOT_SUPPORTED : SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+}
+/* 0x91fc */
+static int lflashDrvChstat(SceIoIob *iob, char *path, SceIoStat *stat, u32 bits) { (void)iob; (void)path; (void)stat; (void)bits; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
+/* 0x9208 */
+static int lflashDrvRename(SceIoIob *iob, const char *oldName, const char *newName) { (void)iob; (void)oldName; (void)newName; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
+/* 0x9214 */
+static int lflashDrvChdir(SceIoIob *iob, char *path) { (void)iob; (void)path; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
+/* 0x9220 */
+static int lflashDrvMount(SceIoIob *iob, const char *blockDev, const char *fs, int mode, void *unk1, int unk2) { (void)iob; (void)blockDev; (void)fs; (void)mode; (void)unk1; (void)unk2; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
+/* 0x922c */
+static int lflashDrvUmount(SceIoIob *iob, char *blockDev) { (void)iob; (void)blockDev; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
 static int lflashDrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)dev; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
-static int lflashDrvCancel(SceIoIob *iob) { (void)iob; return 0; }
+/* 0x9238 */
+static int lflashDrvCancel(SceIoIob *iob) { (void)iob; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
