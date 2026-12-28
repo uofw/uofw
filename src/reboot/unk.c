@@ -1483,6 +1483,18 @@ int sub_8534(int arg0, int arg1)
     return (t7 & 0xFFFF) & *(int*)(arg0 + 40);
 }
 
+/*
+ * Character map used when generating a FAT 8.3 short name (see sub_861C).
+ * Indexed by the input byte; the entry is either a replacement character or a
+ * small class code that drives the conversion:
+ *   0x00 - illegal in any FAT name (" * / : < > ? \ |, controls, 0x7F) -> reject
+ *   0x01 - valid in a long name but not in an 8.3 name (+ , ; = [ ]) -> forces a
+ *          '_' substitution and marks the name as lossy (needs a ~N tail)
+ *   0x02 - separator: space (0x20) and '.' (0x2E)
+ *   else - a valid 8.3 character, upper-cased ('a'-'z' -> 'A'-'Z'); bytes
+ *          0x80-0xFF are kept unchanged
+ * This matches the FAT/VFAT short-name character policy.
+ */
 char charMap[] = // 0x88612904
 {
     '\0', '\0', '\0', '\0', '\0', '\0', '\0', '\0', '\0', '\0', '\0', '\0', '\0', '\0', '\0', '\0',
@@ -1503,9 +1515,26 @@ char charMap[] = // 0x88612904
     0xF0, 0xF1, 0xF2, 0xF3, 0xF4, 0xF5, 0xF6, 0xF7, 0xF8, 0xF9, 0xFA, 0xFB, 0xFC, 0xFD, 0xFE, 0xFF
 }
 
+/*
+ * Generate the FAT 8.3 short name for a single path component.
+ *
+ * arg0: pointer to the input name (one path component, read up to '/' or NUL)
+ * arg1: 11-byte output buffer, filled as 8 name bytes + 3 extension bytes,
+ *       space-padded (not NUL-terminated unless arg3 is set)
+ * arg2: when < 2, the lossy/alias status is returned; when >= 2 a ~N numeric
+ *       tail is appended on collision/lossy conversion
+ * arg3: when non-zero, also write a terminating NUL at out[11]
+ *
+ * The buffer is first space-filled, "." and ".." are handled specially, the
+ * name is split on the last '.' into base (<=8) and extension (<=3), each byte
+ * is mapped through charMap[] (upper-casing, '_' substitution for class-1
+ * characters, space/'.' handling for class-2), a leading 0xE5 is stored as 0x05
+ * (0xE5 marks a deleted directory entry), and a "~N" tail is appended when the
+ * conversion was lossy. Returns a status describing whether the short name is an
+ * exact copy or a lossy/aliased form.
+ */
 int sub_861C(int arg0, int arg1, int arg2, int arg3)
 {
-    /* Some parser? */
     s4 = arg2;
     s3 = arg1;
     s1 = arg0;
@@ -1810,6 +1839,11 @@ int sub_861C(int arg0, int arg1, int arg2, int arg3)
     return 3;
 }
 
+/*
+ * Compare two FAT 8.3 short names (8 name bytes + 3 extension bytes).
+ * Returns 1 if all 11 bytes match, 0 otherwise. Used to detect short-name
+ * collisions while scanning a directory (see sub_861C).
+ */
 int sub_8B08(int arg0, int arg1)
 {
     int i;
