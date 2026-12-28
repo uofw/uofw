@@ -37,11 +37,6 @@ SceSysmemUidLookupFunc g_TlsplFuncs[] = {
     { 0, NULL }
 };
 
-/*
- * PARITY-Q037 (cf293fa): UID attr | (k1 >> 31) passed to sceKernelCreateUID, as the original computes it.
- * PARITY-Q046 (1598082): Object pointer derived before waitQ (the original loads the object's type word first).
- * PARITY-Q049 (aca415d): If/else statements instead of ternaries (the original branches, no movz/movn).
- */
 /**
  * Create a TLS pool. Each thread gets its own block of the pool with _sceKernelAllocateTlspl().
  *
@@ -211,10 +206,6 @@ SceUID sceKernelCreateTlspl(const char *name, int part, int attr, unsigned int s
     return status;
 }
 
-/*
- * PARITY-Q040 (7bf37b3): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q049 (2c1c0aa): If/else statements instead of ternaries (the original branches, no movz/movn).
- */
 /**
  * Delete a TLS pool. The threads waiting on it are released with SCE_ERROR_KERNEL_WAIT_DELETE.
  * The pool cannot be deleted while a block is allocated, except the block of the current thread.
@@ -295,14 +286,6 @@ int sceKernelDeleteTlspl(SceUID uid)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q065 (7d16e3b): Guard and arm shape taken from the original's layout (wait arm first, positive guards, addr
- *     != NULL block).
- * PARITY-Q168 (supersedes Q065's arm order): The lastFree != NULL (allocate) arm comes first and jumps to the end
- *     with goto, so the wait arm falls through into the exit. The two arms end in the same tls/data/memset tail;
- *     flow2 crossjumping keeps that tail in the fallthrough predecessor and makes the other arm jump into it. In
- *     the original, the allocate arm jumps into the wait arm's tail, so the wait arm was the fallthrough.
- */
 /**
  * Get the block of the current thread in a TLS pool, allocating it (and waiting until one is available)
  * if needed. A newly allocated block is zeroed.
@@ -410,9 +393,6 @@ end:
     return status;
 }
 
-/*
- * PARITY-Q040 (2f11646): Separate ifs for the early error checks: the original gives each check its own branch.
- */
 /**
  * Free the block of the current thread in a TLS pool. The block is given to the first waiting thread, if
  * any.
@@ -420,10 +400,6 @@ end:
  * @param uid The UID of the pool.
  *
  * @return 0 on success (also if the thread has no block), < 0 on error.
- */
-/*
- * PARITY-Q088: The first waiter is written through the list head directly instead of reusing `thread` (the current
- *     thread then lives only up to the TLS slot clear, which gives the original's global allocation).
  */
 // Subroutine sceKernelFreeTlspl - Address 0x0000DEC8
 int sceKernelFreeTlspl(SceUID uid)
@@ -489,13 +465,6 @@ int sceKernelFreeTlspl(SceUID uid)
 
     if (waitQ->numWaitThreads > 0) {
         /* Give the block to the first waiting thread. */
-        /*
-         * PARITY-Q200 (trick, type pun): the waitData[0] store goes through a may_alias s32 (alias set 0, not an
-         * in-struct MEM). Plain member stores are MEM_IN_STRUCT, so alias.c fixed_scalar_and_varying_struct_p lets
-         * sched1 hoist the frame load of `cb` above them; local-alloc then sinks it back to the a0 move, and sched2
-         * breaks the a0/a3 tie by LUID (a0 first). With this store, the cb load stays after it in sched1, the spilled
-         * `intr` move (a3) comes first, and `lw $a0,0($sp)` lands in the jal slot as in the original.
-         */
         {
         typedef s32 __attribute__((__may_alias__)) s32_alias;
         *(s32_alias *)&((SceThreadmanThread *)waitQ->waitList.next)->waitData[0] = (s32)block;
@@ -516,21 +485,6 @@ int sceKernelFreeTlspl(SceUID uid)
  * its pool, if any.
  *
  * @return 0.
- */
-/*
- * PARITY-Q041 (77a8368): Checks combined in one condition / merged identical error checks: the original shares one
- *     branch.
- * PARITY-Q058 (dbcc276): The 'thread' variable reused for the woken waiter (the original reuses its register).
- * PARITY-Q065 (77a8368): Guard and arm shape taken from the original's layout (wait arm first, positive guards, addr
- *     != NULL block).
- * PARITY-Q092: MATCHING FORM, not believed to be the original's literal source. The block is stored into the waiter's
- *     waitData[0] through a `SceSysmemUidCB **` cast. The pointer-typed store gets its own alias set, so under
- *     -fstrict-aliasing the scheduler may move the load of `cb` (the frame slot passed to sub_00000B08) ahead of it,
- *     as the original does. The plain `(s32)block` store, a `void **` cast and every union member form keep the
- *     load after the store. The whole module with -fno-strict-aliasing also matches here but is 6 up / 102 down.
- *     USER-APPROVED TYPE-PUN EXCEPTION (01:04 PT 2026-10-27, confirmed 19:03 PT): kept as a matching form. Why: only
- *     the pointer-typed store's own alias set lets sched2 place the `cb` load before the waitData[0] store as the original
- *     does (sched without it, exact with it). See threadman-deviations.md "Approved exceptions".
  */
 // Subroutine sub_0000E0D4 - Address 0x0000E0D4
 s32 _sceKernelReleaseThreadTls(SceThreadmanThread *thread)
@@ -574,10 +528,6 @@ s32 _sceKernelReleaseThreadTls(SceThreadmanThread *thread)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q040 (2f11646): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q043 (b409123): Struct fields filled in struct order (the original's store order).
- */
 /**
  * Get the status of a TLS pool.
  *
@@ -627,7 +577,6 @@ int sceKernelReferTlsplStatus(SceUID uid, SceKernelTlsplInfo *info)
     tlspl = UID_CB_TO_DATA(cb, g_threadman.tlsplType, SceThreadmanTlspl);
     waitQ = UID_CB_TO_DATA(cb, g_threadman.waitQType, SceThreadmanWaitQ);
     buf = &g_threadman.statusBuf.tlsplInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (cb->name != NULL)
@@ -669,9 +618,6 @@ static s32 _sceKernelTlsplCheckBlock(SceThreadmanTlspl *tlspl, void *data)
  * Find the TLS pool using a given partition memory block.
  *
  * @return The UID of the pool, or -1 if not found.
- */
-/*
- * PARITY-Q048 (905162f, e0f7084): Value read once into a local (the original keeps it in one register).
  */
 // Subroutine sub_0000E4A4 - Address 0x0000E4A4
 SceUID _sceKernelGetTlsplByBlockId(SceUID blockId)

@@ -35,11 +35,6 @@ SceSysmemUidLookupFunc g_VplFuncs[] = {
     { 0, NULL }
 };
 
-/*
- * PARITY-Q037 (cf293fa): UID attr | (k1 >> 31) passed to sceKernelCreateUID, as the original computes it.
- * PARITY-Q045 (58379bc): The new UID kept in a local id read before the data pointer (the original's register use).
- * PARITY-Q083: sceKernelCreateUID failure as `goto error` (goto prediction: the original's block order).
- */
 /**
  * Create a variable-length memory pool.
  *
@@ -207,11 +202,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelAllocateVplCB, _sceKernelAllocateVpl, 1)
  * Common part of sceKernelAllocateVpl() and sceKernelAllocateVplCB().
  * Note: the original passes withCallbacks in $t3.
  */
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q041 (e093285): Checks combined in one condition / merged identical error checks: the original shares one
- *     branch.
- */
 // Subroutine sub_0000B7E4 - Address 0x0000B7E4
 static s32 __attribute__((used)) _sceKernelAllocateVpl(SceUID uid, SceSize size, void **data, unsigned int *timeout)
 {
@@ -365,13 +355,6 @@ int sceKernelTryAllocateVpl(SceUID uid, unsigned int size, void **data)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q046 (3b08adb): Object pointer derived before waitQ (the original loads the object's type word first).
- * PARITY-Q050 (3b08adb): Loop shape (guarded block instead of continue / separate next cursor / head pointer walk) as
- *     the original's layout.
- * PARITY-Q065 (3b08adb): Guard and arm shape taken from the original's layout (wait arm first, positive guards, addr
- *     != NULL block).
- */
 /**
  * Free a block of a variable-length memory pool, and give the memory to the waiting threads.
  *
@@ -434,11 +417,6 @@ int sceKernelFreeVpl(SceUID uid, void *data)
         thread = next;
         next = (SceThreadmanThread *)thread->link.next;
         addr = sceKernelAllocHeapMemory(vpl->heapId, thread->waitData[1]);
-        /*
-         * PARITY-Q203 (source form): the failed allocation is handled first
-         * (break, or continue with SCE_KERNEL_VPA_PASS); the changed block
-         * frequencies give the original's register allocation.
-         */
         if (addr == NULL) {
             if (!(waitQ->attr & SCE_KERNEL_VPA_PASS))
                 break;
@@ -552,7 +530,6 @@ int sceKernelReferVplStatus(SceUID uid, SceKernelVplInfo *info)
     vpl = UID_CB_TO_DATA(cb, g_threadman.vplType, SceThreadmanVpl);
     waitQ = UID_CB_TO_DATA(cb, g_threadman.waitQType, SceThreadmanWaitQ);
     buf = &g_threadman.statusBuf.vplInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (cb->name != NULL)
@@ -572,9 +549,6 @@ int sceKernelReferVplStatus(SceUID uid, SceKernelVplInfo *info)
  * Find the variable-length memory pool using a given heap.
  *
  * @return The UID of the pool, or -1 if not found.
- */
-/*
- * PARITY-Q048 (905162f, e0f7084): Value read once into a local (the original keeps it in one register).
  */
 // Subroutine sub_0000C1FC - Address 0x0000C1FC
 SceUID _sceKernelGetVplByHeapId(SceUID heapId)
@@ -625,12 +599,6 @@ static s32 _sceKernelVplDelete(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc,
 /*
  * Give the free memory to the waiting threads (called by the WaitQ code, for example after a waiting thread
  * was released). Returns the number of threads to reschedule.
- */
-/*
- * PARITY-Q050 (4e5b0b9, bef87e6): Loop shape (guarded block instead of continue / separate next cursor / head pointer
- *     walk) as the original's layout.
- * PARITY-Q065 (bef87e6): Guard and arm shape taken from the original's layout (wait arm first, positive guards, addr
- *     != NULL block).
  */
 // Subroutine sub_0000C32C - Address 0x0000C32C
 static s32 _sceKernelVplWakeupWaiters(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc __attribute__((unused)),

@@ -28,16 +28,6 @@
 
 #include "threadman_int.h"
 
-/*
- * PARITY-Q020 (ac3e625): the thread event handlers and the callbacks are one file, as in the original's function
- * order (0x1140 - 0x2DBC, one object: the only padded boundary, see PARITY-Q014, falls at its start).
- */
-
-/*
- * PARITY-Q014: The original object for this file has a 16-byte aligned .text: 6.60 pads one nop at 0x113C so that it
- * starts at 0x1140, the only padded file boundary in threadman (see threadman-deviations.md section 4). GCC 3.3 cannot
- * align a function (aligned() on a function is an error), so the section alignment is set here.
- */
 asm(".balign 16");
 
 static s32 _sceKernelThreadEventHandlerInitialize(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc, s32 funcId,
@@ -77,15 +67,6 @@ static inline void _sceKernelCallbackUnlink(SceThreadmanCallback *callback)
     callback->link.next = &callback->link;
 }
 
-/*
- * PARITY-Q045 (e3e6f07): The new UID kept in a local id read before the data pointer (the original's register use).
- * PARITY-Q054: Comparison operand order as the original: the current thread's mode on the left.
- * PARITY-Q076: Caller mode read once into a userMode local after the thread lookup, for the permission and mode checks.
- *   (Superseded by Q163: the local is gone again.)
- * PARITY-Q163: pspK1IsUserMode() written at both checks instead of a userMode local: the caller mode is then
- *   a CSE/GCSE temporary created after the threadUid load, so the global allocator's equal-priority tie
- *   (allocno number order) gives the two the original's a0/a1.
- */
 /**
  * Register a thread event handler.
  *
@@ -189,10 +170,6 @@ SceUID sceKernelRegisterThreadEventHandler(const char *name, SceUID threadID, s3
     return id;
 }
 
-/*
- * PARITY-Q051: interrupt state and the current thread read into locals before the check (the original loads
- *     curThread in the branch delay slot, ahead of the threadEventMask test).
- */
 /**
  * Release a thread event handler.
  *
@@ -211,10 +188,6 @@ s32 sceKernelReleaseThreadEventHandler(SceUID uid)
     SceThreadmanThread *thread;
 
     oldK1 = pspShiftK1();
-    /*
-     * PARITY-Q012: per-site: the interrupt check here uses the volatile cfc0 (Q011); the only one of the 98
-     * interrupt checks where the original's order needs it
-     */
     isIntr = threadmanCop0CtrlGet(COP0_CTRL_IS_INTERRUPT);
     thread = g_threadman.curThread;
     if (isIntr || thread->threadEventMask) {
@@ -250,13 +223,6 @@ s32 sceKernelReleaseThreadEventHandler(SceUID uid)
     return status;
 }
 
-/*
- * PARITY-Q126: The skip paths of the handler loop jump to a shared `skip:` label at the end of the loop body
- * (`next = entry->next;`) instead of a `next = entry->next; continue;` in each failed check. Block layout now
- * matches the original (mask test falls through into the checks, deleted test as bnel to the latch).
- * wsim +0.099, csim -0.017 (size 162 -> 158, orig 160). Residue: the %hi(g_threadman) reuse (orig: fresh lui) and
- * the s-register choice.
- */
 // Subroutine sub_00001580 - Address 0x00001580
 /* Call the handlers of the thread event event which occurred on thread. Always return 0. */
 s32 sub_00001580(u32 event, SceThreadmanThread *thread, s32 intr)
@@ -319,11 +285,6 @@ skip:
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q043 (76cf7f6): Struct fields filled in struct order (the original's store order).
- * PARITY-Q059 (6810a13): ThreadId selected with a switch over the special IDs (GCC's case tree = the original's
- *     -8/-7/-16/-1 tests).
- */
 /**
  * Get the status of a thread event handler.
  *
@@ -364,7 +325,6 @@ s32 sceKernelReferThreadEventHandlerStatus(SceUID uid, SceKernelThreadEventHandl
 
     eventHandler = UID_CB_TO_DATA(cb, g_threadman.threadEventHandlerType, SceThreadmanThreadEventHandler);
     buf = &g_threadman.statusBuf.threadEventHandlerInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (cb->name != NULL)
@@ -389,9 +349,6 @@ s32 sceKernelReferThreadEventHandlerStatus(SceUID uid, SceKernelThreadEventHandl
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q045 (a4d5017): The new UID kept in a local id read before the data pointer (the original's register use).
- */
 /**
  * Create a callback belonging to the current thread.
  *
@@ -564,9 +521,6 @@ s32 sceKernelNotifyCallback(SceUID uid, s32 arg)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q042 (578dde3): Statement/store order taken from the original's store order.
- */
 /**
  * Cancel the pending notifications of a callback.
  *
@@ -650,9 +604,6 @@ s32 sceKernelGetCallbackCount(SceUID uid)
     return count;
 }
 
-/*
- * PARITY-Q042 (18b8790): Statement/store order taken from the original's store order.
- */
 /**
  * Run the notified callbacks of the current thread.
  *
@@ -691,11 +642,6 @@ s32 sceKernelCheckCallback(void)
     return ret;
 }
 
-/*
- * PARITY-Q042 (116eeb6): Statement/store order taken from the original's store order.
- * PARITY-Q050 (116eeb6): Loop shape (guarded block instead of continue / separate next cursor / head pointer walk) as
- *     the original's layout.
- */
 // Subroutine sub_00002170 - Address 0x00002170
 /* Call the notified callbacks of the current thread. Return the number of callbacks called. */
 s32 sub_00002170(s32 intr)
@@ -796,7 +742,6 @@ s32 sceKernelReferCallbackStatus(SceUID uid, SceKernelCallbackInfo *info)
 
     callback = UID_CB_TO_DATA(cb, g_threadman.callbackType, SceThreadmanCallback);
     buf = &g_threadman.statusBuf.callbackInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (cb->name != NULL)
@@ -828,9 +773,6 @@ s32 _sceKernelReturnFromCallback(void)
     return sub_000028C0();
 }
 
-/*
- * PARITY-Q042 (578dde3): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_00002570 - Address 0x00002570
 /* End the thread event handler call of thread, which exits from within the handler. */
 void sub_00002570(SceThreadmanThread *thread)
@@ -852,12 +794,6 @@ void sub_00002570(SceThreadmanThread *thread)
     thread->threadEventHandler = NULL;
 }
 
-/*
- * PARITY-Q040 (b287e0d): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q042 (3908d6a, 034d6ec): Statement/store order taken from the original's store order.
- * PARITY-Q050 (034d6ec, 3908d6a): Loop shape (guarded block instead of continue / separate next cursor / head pointer
- *     walk) as the original's layout.
- */
 // Subroutine sub_000025FC - Address 0x000025FC
 /* Return 1 if a thread event handler would be called for the thread event event on thread, 0 otherwise. */
 s32 sub_000025FC(u32 event, SceThreadmanThread *thread)
@@ -884,9 +820,6 @@ s32 sub_000025FC(u32 event, SceThreadmanThread *thread)
     return 0;
 }
 
-/*
- * PARITY-Q042 (4e268f7): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_000026CC - Address 0x000026CC
 /* Delete the callbacks of thread (which is being deleted). */
 void sub_000026CC(SceThreadmanThread *thread)
@@ -960,9 +893,6 @@ s32 _sceKernelCallbackInit(void)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q052 (5248502): Fatal break loop placed at the end of the function, as the original.
- */
 // Subroutine sub_000028C0 - Address 0x000028C0
 /* Return from the current callback (or thread event handler) to the context which called it. */
 s32 sub_000028C0(void)
@@ -987,18 +917,6 @@ fatal:
         pspBreak(THREADMAN_BREAKCODE_FATAL);
 }
 
-/*
- * PARITY-Q038 (c9b95ca): Saved thread state kept in a local struct (the original's stack layout and reload order).
- * PARITY-Q117: thread->fpuUsed is saved before the other fields. The scheduler then loads it with the others before
- *     the stack stores (lw 0x18 before the sw's, the last sw in the sub_00016FA4 call's delay slot), as in the
- *     original. csim +0.016. Residue: the 0x24/0x28 loads are swapped, and the restore block's first load fills the
- *     beqz delay slot (the original has a nop there). The 18 orders of the save/restore lines on top of this are all down.
- * PARITY-Q156: The callback context's gpr[29] is set before gpr[30] and gpr[26] (store order).
- * PARITY-Q176: The saved struct holds syscallFrame before userSp. Member order only; csim +0.016. This is NOT the
- *     original's layout: the original keeps userSp (thread+0x28) at 0x0($sp) and syscallFrame (thread+0x24) at
- *     0x4($sp) on both save and restore, which is the userSp-first order. That order scores lower here
- *     (0.8127 -> 0.7968) because of the remaining load-order/rename residue, so this order stays for now.
- */
 // Subroutine sub_00002944 - Address 0x00002944
 /*
  * Call func(arg0, arg1, arg2, arg3) on the current thread with $gp set to gp, in user mode if userMode is

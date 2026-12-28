@@ -40,7 +40,6 @@ typedef struct {
     s32 isReceiving; // 116
 } SceThreadmanMsgPipeWaitData;
 
-/* PARITY-Q036: wait data accessed through the thread (the original's addressing) */
 #define MSG_PIPE_WAIT_DATA(thread) ((SceThreadmanMsgPipeWaitData *)(thread)->waitData)
 
 static s32 __attribute__((used)) _sceKernelSendMsgPipe(SceUID uid, void *message, SceSize size, s32 waitMode, int *result, SceUInt *timeout);
@@ -49,11 +48,6 @@ static void _sceKernelMsgPipeWrite(SceThreadmanMsgPipe *msgPipe, const u8 *data,
 static void _sceKernelMsgPipeRead(SceThreadmanMsgPipe *msgPipe, u8 *data, SceSize size);
 static s32 _sceKernelMsgPipeInitialize(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc, s32 funcId, va_list ap);
 static s32 _sceKernelMsgPipeDelete(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc, s32 funcId, va_list ap);
-/*
- * PARITY-Q041: Checks combined in one condition / merged identical error checks: the original shares one branch.
- * PARITY-Q065 (993611e): Guard and arm shape taken from the original's layout (wait arm first, positive guards, addr
- *     != NULL block).
- */
 static s32 _sceKernelMsgPipeWakeupWaiters(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc, s32 funcId,
     va_list ap);
 static s32 _sceKernelMsgPipeEndWait(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc, s32 funcId, va_list ap);
@@ -67,13 +61,6 @@ SceSysmemUidLookupFunc g_MsgPipeFuncs[] = {
     { 0, NULL }
 };
 
-/*
- * PARITY-Q037 (cf293fa): UID attr | (k1 >> 31) passed to sceKernelCreateUID, as the original computes it.
- * PARITY-Q045 (58379bc): The new UID kept in a local id read before the data pointer (the original's register use).
- * PARITY-Q051: The wait queue reached through a waitQ local derived before msgPipe, and the UID read before the
- * fields are filled (the original's addressing and load order).
- * PARITY-Q065: blockId = 0 in the then-arm of `bufSize == 0`, allocation in the else-arm (the original's arm layout).
- */
 /**
  * Create a message pipe.
  *
@@ -84,10 +71,6 @@ SceSysmemUidLookupFunc g_MsgPipeFuncs[] = {
  * @param option The option parameter (can be NULL).
  *
  * @return The UID of the message pipe on success, < 0 on error.
- */
-/*
- * PARITY-Q042: msgPipe control block resolved before waitQ, and the field stores in the order that
- *     schedules as the original (readPtr, attr, writePtr before buf; used before blockId).
  */
 // Subroutine sceKernelCreateMsgPipe - Address 0x00009468
 SceUID sceKernelCreateMsgPipe(const char *name, int part, int attr, SceSize bufSize,
@@ -255,10 +238,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelSendMsgPipeCB, _sceKernelSendMsgPipe, 1)
  * with SCE_KERNEL_MPW_ASAP. Updates DATA and SIZE and sets NW to the number of threads to reschedule
  * (a macro: the original keeps the caller's data pointer and size in registers, they are never address-taken).
  */
-/*
- * PARITY-Q036: give/take as macros on the caller's data pointer and size: the original inlines both into each
- * caller
- */
 #define MSG_PIPE_GIVE_TO_RECEIVERS(MP, WQ, DATA, SIZE, NW) do {                                           \
     SceSize n;                                                                                            \
     SceThreadmanThread *thread;                                                                           \
@@ -287,14 +266,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelSendMsgPipeCB, _sceKernelSendMsgPipe, 1)
     }                                                                                                     \
 } while (0)
 
-/*
- * PARITY-Q174: sceKernelTrySendMsgPipe's copy of the give loop. The give/take loops are uOFW's macros (the
- *     original inlines its own copy into each caller), and the copies diverge to match the original: here the loop is
- *     an `if (receivers waiting) for (;;)` with the waiting test repeated at the end of the iteration (as in
- *     MSG_PIPE_TAKE_FROM_SENDERS); _sceKernelSendMsgPipe keeps the while loop above. TrySend wsim +0.030,
- *     csim +0.051, 264 -> 266 instructions (= original); 1 up / 0 down. In _sceKernelSendMsgPipe this form
- *     (and the next-first loop of Q173) is down: wsim -0.014 / csim -0.073 (not taken).
- */
 #define MSG_PIPE_TRY_GIVE_TO_RECEIVERS(MP, WQ, DATA, SIZE, NW) do {                                       \
     SceSize n;                                                                                            \
     SceThreadmanThread *thread;                                                                           \
@@ -327,26 +298,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelSendMsgPipeCB, _sceKernelSendMsgPipe, 1)
     }                                                                                                     \
 } while (0)
 
-/*
- * PARITY-Q147: In the copy loop, copied = 0 comes before the next-thread read, and SIZE is decremented
- * before the sender's remaining count (statement order).
- */
-/*
- * PARITY-Q172: the per-sender firstServing test is written with the ASAP-and-copied case first, as an
- *     else-if chain (`if (ASAP && copied) fs = 0; else if (remaining == 0) fs = 0; else { fs = 1; break; }`).
- *     This gives the original's `xori; sltiu; and; bnel` test (ours computed the De Morgan inverse with
- *     `sltu; or; beql`); sceKernelTryReceiveMsgPipe control flow becomes exact, _sceKernelReceiveMsgPipe goes
- *     from 6 control-flow hunks to 5. Try +0.022/+0.011, Receive +0.009/+0.006 (wsim/csim), 2 up / 0 down.
- *     Known open residue: each function loses one spill reload (Receive 375 vs 377, Try 289 vs 290 instructions;
- *     a downstream register-allocation difference, not the source shape).
- */
-/*
- * PARITY-Q173: the sender loop reads the first waiting thread into `next` before the loop and starts each
- *     iteration with `thread = next` (instead of `thread = next` at the end of the iteration). The original copies
- *     the first thread from a separate register at the loop entry (`move s1,s3`). _sceKernelReceiveMsgPipe
- *     +0.012/+0.002 and one instruction closer (376 vs 377), sceKernelTryReceiveMsgPipe +0.003/+0.014;
- *     2 up / 0 down. Q172's one-instruction gap in _sceKernelReceiveMsgPipe is closed; TryReceive is still 289 vs 290.
- */
 /*
  * Take data from the sending threads waiting on a message pipe, in their wait order: their data is copied
  * to the receiver's buffer and, once it is full, to the message pipe buffer. Updates DATA and
@@ -400,11 +351,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelSendMsgPipeCB, _sceKernelSendMsgPipe, 1)
     }                                                                                                     \
 } while (0)
 
-/*
- * PARITY-Q145: the overtake check as a static inline shared by the four send / receive paths (uOFW open-coded
- *     it in each). The inline's argument pseudos shift the allocation ranking in sceKernelTrySendMsgPipe and
- *     sceKernelTryReceiveMsgPipe toward the original. Plain C.
- */
 /**
  * Check whether a thread must wait behind the threads already waiting on a message pipe: it may only overtake
  * them when they wait in priority order (prioAttr: SCE_KERNEL_MPA_THPRI_S or _R), none is being served and its
@@ -416,17 +362,6 @@ static inline s32 threadmanMsgPipeMustWait(SceThreadmanWaitQ *waitQ, SceThreadma
         || thread->currentPriority >= ((SceThreadmanThread *)waitQ->waitList.next)->currentPriority;
 }
 
-/*
- * PARITY-Q054: Comparison operand order as the original: the free room clamped with `if (n >= size) n = size`.
- * PARITY-Q129: Wait data stored with isReceiving before waitMode, as in the receive path (sub_0000A1B4):
- *   the isReceiving zero store then precedes the reloaded waitMode store, as in the original.
- * PARITY-Q149: After the buffered write, data is advanced before size is decremented (statement order).
- * PARITY-Q167: mustWait declared after origSize: spilled pseudos get their stack slots in pseudo
- *   (declaration) order (as Q164/Q166), which moves one spill slot to the original's.
- * PARITY-Q175: msgPipe declared first and withCallbacks (with its $t3 read) after mustWait: by the same
- *   declaration-order rule the msgPipe spill slot comes before intr's and withCallbacks' after mustWait's,
- *   as in the original (0x20 / 0x34). Plain C, no code moves (the initializer still runs first).
- */
 /*
  * Common part of sceKernelSendMsgPipe() and sceKernelSendMsgPipeCB().
  * Note: the original passes withCallbacks in $t3 (an unused $t2 argument).
@@ -567,10 +502,6 @@ static s32 __attribute__((used)) _sceKernelSendMsgPipe(SceUID uid, void *message
     return status;
 }
 
-/*
- * PARITY-Q047 (2356fce): Interrupt state read raw / at the original's position.
- * PARITY-Q054: Comparison operand order as the original: the free room clamped with `if (n >= size) n = size`.
- */
 /**
  * Send data to a message pipe without waiting.
  *
@@ -723,17 +654,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelReceiveMsgPipe, _sceKernelReceiveMsgPipe
 THREADMAN_WITH_CALLBACKS_THUNK(sceKernelReceiveMsgPipeCB, _sceKernelReceiveMsgPipe, 1);
 
 /*
- * PARITY-Q148: After the buffered read, buf is advanced before size is decremented (statement order).
- * PARITY-Q164: mustWait declared before numWokenUp: both are spilled, and reload assigns their stack
- *   slots in pseudo (declaration) order, so the two 0x28/0x2C slots swap into the original's assignment.
- * PARITY-Q171: in the wait loop the overtake check is written out, with the not-by-priority case as the else arm
- *     (`if (attr & THPRI_R) { if (firstServing || prio >= first) mustWait = 1; } else mustWait = 1;`). The two
- *     `mustWait = 1` stores stay separate blocks (the else arm's 1 set in the branch delay slot), as in the original;
- *     through the || helper they share one block reached by a threaded bnel. wsim +0.003, csim +0.002, 2 instructions
- *     closer, 1 up / 0 down; still equiv. Same form in _sceKernelSendMsgPipe: csim -0.046 (not taken); the plain
- *     if/else-if order and the three-arm chain: down.
- */
-/*
  * Common part of sceKernelReceiveMsgPipe() and sceKernelReceiveMsgPipeCB().
  * Note: the original passes withCallbacks in $t3 (an unused $t2 argument).
  */
@@ -873,11 +793,6 @@ static s32 __attribute__((used)) _sceKernelReceiveMsgPipe(SceUID uid, void *mess
     return status;
 }
 
-/*
- * PARITY-Q047 (2356fce): Interrupt state read raw / at the original's position.
- * PARITY-Q166: numWokenUp declared before intr: both are spilled, and reload assigns their stack slots in
- *   pseudo (declaration) order, so intr gets the original's 0xC slot.
- */
 /**
  * Receive data from a message pipe without waiting.
  *
@@ -992,9 +907,6 @@ int sceKernelTryReceiveMsgPipe(SceUID uid, void *message, SceSize size, int wait
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q042 (71a2a63): Statement/store order taken from the original's store order.
- */
 /**
  * Cancel the waits on a message pipe and empty its buffer. The waiting threads are released with
  * SCE_ERROR_KERNEL_WAIT_CANCEL.
@@ -1104,7 +1016,6 @@ int sceKernelReferMsgPipeStatus(SceUID uid, SceKernelMppInfo *info)
     msgPipe = UID_CB_TO_DATA(cb, g_threadman.msgPipeType, SceThreadmanMsgPipe);
     waitQ = UID_CB_TO_DATA(cb, g_threadman.waitQType, SceThreadmanWaitQ);
     buf = &g_threadman.statusBuf.msgPipeInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (cb->name != NULL)
@@ -1124,9 +1035,6 @@ int sceKernelReferMsgPipeStatus(SceUID uid, SceKernelMppInfo *info)
 }
 
 /* Append data to the ring buffer of a message pipe (the caller checked there is enough room). */
-/*
- * PARITY-Q042 (40373d4): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_0000AFC0 - Address 0x0000AFC0
 static void _sceKernelMsgPipeWrite(SceThreadmanMsgPipe *msgPipe, const u8 *data, SceSize size)
 {
@@ -1151,9 +1059,6 @@ static void _sceKernelMsgPipeWrite(SceThreadmanMsgPipe *msgPipe, const u8 *data,
 }
 
 /* Take data from the ring buffer of a message pipe (the caller checked there is enough data). */
-/*
- * PARITY-Q042 (40373d4): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_0000B094 - Address 0x0000B094
 static void _sceKernelMsgPipeRead(SceThreadmanMsgPipe *msgPipe, u8 *data, SceSize size)
 {
@@ -1181,9 +1086,6 @@ static void _sceKernelMsgPipeRead(SceThreadmanMsgPipe *msgPipe, u8 *data, SceSiz
  * Find the message pipe whose buffer is a given memory block.
  *
  * @return The UID of the message pipe, or -1 if not found.
- */
-/*
- * PARITY-Q048 (905162f, e0f7084): Value read once into a local (the original keeps it in one register).
  */
 // Subroutine sub_0000B16C - Address 0x0000B16C
 SceUID _sceKernelGetMsgPipeByBlockId(SceUID blockId)
@@ -1232,10 +1134,6 @@ static s32 _sceKernelMsgPipeDelete(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithF
 }
 
 /*
- * PARITY-Q040: Separate ifs for the early checks (each returns 0 on its own): the original gives each check its own branch.
- * PARITY-Q054: Comparison operand order as the original: n starts as the remaining size and is clamped to the free room.
- */
-/*
  * Move the data of the waiting senders to the buffer once room was made (called by the WaitQ code, for
  * example after a waiting thread was released). Returns the number of threads to reschedule.
  */
@@ -1279,9 +1177,6 @@ static s32 _sceKernelMsgPipeWakeupWaiters(SceSysmemUidCB *uid, SceSysmemUidCB *u
 }
 
 /* Called when a thread stops waiting on a message pipe. */
-/*
- * PARITY-Q040 (eb31f8d): Separate ifs for the early error checks: the original gives each check its own branch.
- */
 // Subroutine sub_0000B3C4 - Address 0x0000B3C4
 static s32 _sceKernelMsgPipeEndWait(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc __attribute__((unused)),
     s32 funcId __attribute__((unused)), va_list ap __attribute__((unused)))

@@ -4,16 +4,11 @@
 
 /*
  * uOFW/trunk/src/kd/threadman/timer_handler.c
- *
  * Timers, continued (original address range 0x000112F8 - 0x00011A24): the suspend and resume handlers of
  * the system timer, the system clock division, the alarm and virtual timer handler calls, sceKernelSetAlarm()'s
  * common function and the timer UID type functions.
- *
  * In the original module these functions follow sub_000112E0 (timer_syscall.S), which itself follows the
  * functions of timer.c: timer.c, timer_syscall.S and this file are linked in this order to reproduce it.
- *
- * PARITY-Q021 (ac3e625): the split of the timer functions into timer.c / timer_handler.c reproduces the original's
- * function order around sub_000112E0.
  */
 
 #include <common_imp.h>
@@ -30,10 +25,6 @@
 /** The counter of the system timer, saved on suspend and restored on resume. */
 u32 g_sysTimerSavedCounter;
 
-/*
- * PARITY-Q025 (696dede): Uses nextCompare volatile.
- * PARITY-Q063 (696dede): Single read and s32 difference of the compare value (the original's code).
- */
 /**
  * The suspend handler of the system timer: save its counter.
  *
@@ -60,9 +51,6 @@ s32 _sceKernelSysTimerSuspend(s32 unk, void *param)
     return 0;
 }
 
-/*
- * PARITY-Q001 (91cfbbf): Uses divu asm in the system clock division.
- */
 /**
  * The resume handler of the system timer: restore its state.
  *
@@ -94,16 +82,12 @@ s32 _sceKernelSysTimerResume(s32 unk, void *param)
  * 32-bit unsigned division through inline asm, as in the original module: the two-operand
  * `divu rs, rt` is expanded by the assembler as its divide macro (`divu rs, rs, rt`: zero-divisor
  * check, `divu $zero`, `break 7`, `mflo rs`), which GCC never emits itself. The quotient and remainder
- * are then read from LO/HI, so the macro's own `mflo rs` is dead. See threadman-deviations.md.
+ * are then read from LO/HI, so the macro's own `mflo rs` is dead.
  * As in the original, the asm does not declare that the macro also writes its first operand: the dividend
  * must be dead after each use (it is at both uses below; checked in the compiled code).
  * GCC 4.4 and later have no "h" constraint: they use the C division, which is equivalent.
  */
 #if __GNUC__ > 4 || (__GNUC__ == 4 && __GNUC_MINOR__ >= 4)
-/*
- * PARITY-Q001: divu through inline asm: the original's _sceKernelSysClockDivide has a bare divu/mflo/mfhi with no
- * zero-divide trap
- */
 #define THREADMAN_DIVU(quot, rem, a, b) do { \
     u32 _dividend = (a), _divisor = (b); \
     (quot) = _dividend / _divisor; \
@@ -111,22 +95,9 @@ s32 _sceKernelSysTimerResume(s32 unk, void *param)
 } while (0)
 #else
 #define THREADMAN_DIVU(quot, rem, a, b) \
-    __asm__ __volatile__ ("divu %2, %3" : "=h" (rem), "=l" (quot) : "r" (a), "r" (b)) /* PARITY-Q191: "=h" first */
+    __asm__ __volatile__ ("divu %2, %3" : "=h" (rem), "=l" (quot) : "r" (a), "r" (b))
 #endif
 
-/*
- * PARITY-Q001 (91cfbbf): Uses divu asm in the system clock division.
- * PARITY-Q121: quot->hi is stored before quot->low. The scheduler then emits the stores in the original's order
- *     (sw 0x0 then sw 0x4). wsim +0.028, csim 0, still equiv. Residue: the quot argument is copied to $t3 and $a0 is
- *     reused for quotHi; the remainder stays in HI across the loop (the original keeps it in $v1 with an mfhi in
- *     the loop); and beqz/nop is used where the original has bnel for the rem store.
- *     Rejected: the three orders of the low/quotHi/first-divide statements (0 or down).
- * PARITY-Q191 (trick): the remainder and quotHi are local register variables ($v1, $t2) and the divu asm lists the
- *     "=h" output before "=l" (mfhi is emitted before mflo, as in the original). This forces the remainder out of
- *     HI into $v1 with the mfhi at the loop end. wsim +0.056, csim +0.277, still equiv. Residue: quot is copied to
- *     $t3 and quotHi goes through $v0 plus a move. Rejected: widening the asm to divu/mflo/mfhi (csim -0.081), a
- *     tied dividend operand (no change), and 64 pin combinations of r/quotLow/low/quotHi/i (best kept).
- */
 /**
  * Divide a system clock value by a 32-bit value.
  *
@@ -141,9 +112,9 @@ void _sceKernelSysClockDivide(SceKernelSysClock *quot, SceKernelSysClock *clock,
     s32 i;
     u32 low;
     u32 cur;
-    register u32 r asm("$3"); /* PARITY-Q191: remainder kept in $v1 (mfhi at the loop end) */
+    register u32 r asm("$3");
     u32 quotLow;
-    register u32 quotHi asm("$10"); /* PARITY-Q191: quotHi in $t2 */
+    register u32 quotHi asm("$10");
     u32 q;
 
     low = clock->low;
@@ -164,9 +135,6 @@ void _sceKernelSysClockDivide(SceKernelSysClock *quot, SceKernelSysClock *clock,
         *rem = r;
 }
 
-/*
- * PARITY-Q005 (3d248ac): Uses volatile $gp swap around handler calls.
- */
 /**
  * Call the handler of an expired alarm.
  *
@@ -201,9 +169,6 @@ SceUInt _sceKernelCallAlarmHandler(SceSysmemUidCB *uid, s32 intr)
     return ret;
 }
 
-/*
- * PARITY-Q005 (3d248ac): Uses volatile $gp swap around handler calls.
- */
 /**
  * Call the handler of an expired virtual timer.
  *
@@ -251,11 +216,6 @@ SceUInt _sceKernelCallVTimerHandler(SceSysmemUidCB *uid, s32 intr)
     return ret;
 }
 
-/*
- * PARITY-Q053 (acc54fa, 99612ae): Error/success paths share one return (the original's join).
- * PARITY-Q065 (99612ae): Guard and arm shape taken from the original's layout (wait arm first, positive guards, addr
- *     != NULL block).
- */
 /**
  * Create an alarm.
  *
@@ -357,9 +317,6 @@ s32 _sceKernelVTimerDelete(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc, s32
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q042 (df2331f): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_000119B8 - Address 0x000119B8
 s32 _sceKernelTimerInitialize(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc, s32 funcId, va_list ap)
 {

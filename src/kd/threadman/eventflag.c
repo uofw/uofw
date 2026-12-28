@@ -49,12 +49,6 @@ SceSysmemUidLookupFunc g_EventFlagFuncs[] = {
 #define THREADMAN_EVENT_FLAG_MATCH(pattern, bits, wait) \
     (((wait) & SCE_KERNEL_EW_OR) ? ((pattern) & (bits)) : (((pattern) & (bits)) == (bits)))
 
-/*
- * PARITY-Q037 (cf293fa): UID attr | (k1 >> 31) passed to sceKernelCreateUID, as the original computes it.
- * PARITY-Q085: Creation failure returns through its own resume/return tail (success path dedented).
- * PARITY-Q042: uid->uid read first, then the stores in the order that schedules as the original (option, owner,
- *     attr, curPattern, ownerWaitCount, initPattern).
- */
 // Subroutine sceKernelCreateEventFlag - Address 0x00005138
 SceUID sceKernelCreateEventFlag(const char *name, int attr, int bits, SceKernelEventFlagOptParam *opt)
 {
@@ -138,15 +132,6 @@ int sceKernelDeleteEventFlag(int evid)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q047 (b2ff651): Interrupt state read raw / at the original's position.
- * PARITY-Q060 (6d518d4): A 'matched' value tested / returned directly, as the original.
- * PARITY-Q065: Guard and arm shape taken from the original's layout (!isIntr arm first, interrupt arm last).
- * PARITY-Q077: Wake-up walk driven by the next local (`thread = next` at the top of the body, the original's
- * register use: the next pointer is the loop variable, one instruction less than walking `thread`).
- * PARITY-Q178: Each waiter's wait pattern is loaded into the bits parameter (dead once it is OR-ed into
- * curPattern), not a separate local; the original's register use.
- */
 // Subroutine sceKernelSetEventFlag - Address 0x000053C0
 int sceKernelSetEventFlag(SceUID evid, u32 bits)
 {
@@ -272,19 +257,11 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelWaitEventFlag, _sceKernelWaitEventFlag, 
 // Subroutine sceKernelWaitEventFlagCB - Address 0x00005738
 THREADMAN_WITH_CALLBACKS_THUNK(sceKernelWaitEventFlagCB, _sceKernelWaitEventFlag, 1);
 
-/*
- * PARITY-Q048: Value read once into a local (the original keeps it in one register).
- * PARITY-Q060 (a024847): A 'matched' value tested / returned directly, as the original.
- * PARITY-Q193 (trick): wait and outBits are copied into local register variables ($s3, $s1), which gives the
- *     original's callee-saved assignment for bits/wait/outBits (global alloc otherwise swaps bits/wait and puts
- *     outBits in $s0). sched, csim +0.123, wsim 0, same size. Residue: timeout/oldK1/eventFlag still rotated
- *     ($s5/$s4/$s6 vs $s6/$s5/$s4); pinning them adds 1-6 moves. Not applied to sceKernelPollEventFlag (wsim -0.007).
- */
 // Subroutine sub_00005740 - Address 0x00005740
 static s32 __attribute__((used)) _sceKernelWaitEventFlag(SceUID evid, u32 bits, u32 wait_, u32 *outBits_, SceUInt *timeout)
 {
-    register u32 wait asm("$19") = wait_; /* PARITY-Q193: wait in $s3 (bits then gets $s2) */
-    register u32 *outBits asm("$17") = outBits_; /* PARITY-Q193: outBits in $s1 */
+    register u32 wait asm("$19") = wait_;
+    register u32 *outBits asm("$17") = outBits_;
     s32 withCallbacks = threadmanGetWithCallbacks();
     s32 oldK1;
     s32 intr;
@@ -389,7 +366,6 @@ static s32 __attribute__((used)) _sceKernelWaitEventFlag(SceUID evid, u32 bits, 
             pspSetK1(oldK1);
             return SCE_ERROR_OK;
         }
-        /* PARITY-Q071: outBits is stored before wait (the original's store order) */
         thread->waitData[0] = bits;
         thread->waitData[2] = (s32)outBits;
         thread->waitData[1] = wait;
@@ -402,16 +378,11 @@ static s32 __attribute__((used)) _sceKernelWaitEventFlag(SceUID evid, u32 bits, 
     return status;
 }
 
-/*
- * PARITY-Q194 (trick): wait and outBits are copied into local register variables ($s0, $s1), the original's
- *     callee-saved registers for them (bits then gets $s2 as in the original). sched, csim +0.151, wsim 0, same size.
- *     Residue: evid/oldK1/intr/%hi(g_threadman) rotated. Also pinning bits: csim +0.186 but wsim -0.007 (rejected).
- */
 // Subroutine sceKernelPollEventFlag - Address 0x00005B70
 int sceKernelPollEventFlag(int evid, u32 bits, u32 wait_, u32 *outBits_)
 {
-    register u32 wait asm("$16") = wait_; /* PARITY-Q194: wait in $s0 (bits then gets $s2) */
-    register u32 *outBits asm("$17") = outBits_; /* PARITY-Q194: outBits in $s1 */
+    register u32 wait asm("$16") = wait_;
+    register u32 *outBits asm("$17") = outBits_;
     s32 oldK1;
     s32 intr;
     s32 matched;
@@ -554,7 +525,6 @@ int sceKernelReferEventFlagStatus(SceUID event, SceKernelEventFlagInfo *status)
     eventFlag = UID_CB_TO_DATA(uid, g_threadman.eventFlagType, SceThreadmanEventFlag);
     waitQ = UID_CB_TO_DATA(uid, g_threadman.waitQType, SceThreadmanWaitQ);
     buf = &g_threadman.statusBuf.eventFlagInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (uid->name != NULL)
@@ -573,11 +543,6 @@ int sceKernelReferEventFlagStatus(SceUID event, SceKernelEventFlagInfo *status)
 /*
  * Release the ownership of all the event flags owned by a thread (called when the thread terminates, so that
  * other threads can wait on them again).
- */
-/*
- * PARITY-Q042 (503f2bb): Statement/store order taken from the original's store order.
- * PARITY-Q050 (503f2bb): Loop shape (guarded block instead of continue / separate next cursor / head pointer walk) as
- *     the original's layout.
  */
 // Subroutine sub_000060D4 - Address 0x000060D4
 void _sceKernelEventFlagReleaseOwned(SceThreadmanThread *thread)

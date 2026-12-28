@@ -21,10 +21,6 @@
 #include <sysmem_sysclib.h>
 #include <threadman_kernel.h>
 
-/*
- * PARITY-Q016: only threadman.c sees g_threadman's 64-byte alignment (the original's 0x80/+8 offset splits appear
- * in threadman.c only)
- */
 #define THREADMAN_C
 #include "threadman_int.h"
 
@@ -36,7 +32,6 @@ SCE_MODULE_INFO(
 SCE_MODULE_BOOTSTART("ThreadManInit");
 SCE_MODULE_REBOOT_BEFORE("ThreadManRebootBefore");
 SCE_SDK_VERSION(SDK_VERSION);
-
 
 // 0x00019F40 (exported as ThreadManForKernel_921B7ACD)
 /* Aligned on a data cache line (64 bytes), as in the original module (it follows g_sysTimerSavedCounter). */
@@ -59,7 +54,6 @@ static s32 _sceKernelThreadDelete(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFu
 
 /* Semaphores (0x00004248 - 0x00005138) are implemented in semaphore.c. */
 
-
 /* Event flags (0x00005138 - 0x00006284) are implemented in eventflag.c. */
 
 /* Mutexes (0x00006284 - 0x000076D8) are implemented in mutex.c. */
@@ -80,12 +74,6 @@ static s32 _sceKernelThreadDelete(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFu
 
 /* KTLS (0x00011A24 - 0x00011F68) is implemented in ktls.c. */
 
-/*
- * PARITY-Q039 (92af30a): List heads initialised with threadmanListInit (the original's store pattern).
- * PARITY-Q049 (4f79906): If/else statements instead of ternaries (the original branches, no movz/movn).
- * PARITY-Q157: The idle thread context's type is set after gpr[31] and gpr[30] (store order).
- * PARITY-Q158: The init thread's stackLow is stored right after its status (store order).
- */
 /**
  * Initialize the thread manager: the UID types and the data of all the subsystems, the idle and cleaner
  * system threads, and the "SceThreadmanInit" thread, which the caller of this function becomes.
@@ -302,10 +290,6 @@ s32 _sceKernelThreadmanIntrHandler(void)
     return -1;
 }
 
-/*
- * PARITY-Q075: The dead-thread block is walked through a cur local: count cleared, then the next block read, then
- * next cleared (the original's store/load order).
- */
 /**
  * The entry of the cleaner thread ("SceThreadmanCleaner"), deleting the dead threads queued by
  * sub_000126AC().
@@ -397,37 +381,6 @@ void sub_000127D0(SceThreadmanThread *thread)
     threadmanReadyQueueAdd(thread);
 }
 
-/*
- * PARITY-Q098: The profiler registers are saved by an inline helper that jumps to the copy with a goto after the
- *     no-profiler return, as threadmanProfilerPause() (PARITY-Q089): the front end's goto prediction places the copy
- *     loop out of line after the dispatcher's return (the original's `bnez` to the end and `j` back). The plain
- *     `if (profiler != NULL) copy` (50%, no prediction) keeps the copy inline; an inline helper with an early
- *     `return` gives the same output as the plain form. Same layout with the copy after the return in
- *     sub_00012828 itself (goto there and back): wsim +0.075, csim lower. In sub_00012828 the user-mode arm of the
- *     stack checks comes first (kernel arm as the else: same layout, closer schedule). wsim +0.077, 1 up / 0 down;
- *     still equiv (the original keeps the user-mode arm as the fall-through, ours the kernel arm: the
- *     sign-test opcode heuristic predicts `attr < 0` false at 79%).
- * PARITY-Q106: the user-mode stack-check test written as `thread->attr >> 31` (as Q082): no opcode-positive
- *     prediction, so the user-mode arm becomes the fall-through as in the original. wsim +0.077, csim +0.093,
- *     1 up / 0 down; still equiv (the original moves the sub_000177C4 calls out of line). Same output: `!= 0`.
- * PARITY-Q107: the stack-bottom UID checks go through an inline helper that jumps to the sub_000177C4 call with a goto
- *     after the return (the Q089/Q098 pattern), and the context-status test is written `!= 0` with the user-mode
- *     interrupted arm first. The goto prediction (with the call heuristic, against opcode-nonequal: 69%) moves the
- *     UID-check calls out of line (the original's `bnel`/`bne` far), and the arm order gives the original's
- *     fall-through `lw 0xB4`/`lw 0x28`. wsim +0.090, csim +0.069, 1 up / 0 down; still equiv: bbro now also moves
- *     the two `sp < stackLow` calls out of line (the original keeps them inline; 70% call heuristic in both).
- *     Arms swapped only: +0.024; helper for the user arm only: +0.040 / with swap +0.064; helper in both arms
- *     without swap: +0.066.
- * PARITY-Q162: the profiler load at the end tests `thread->profiler == NULL` first (the clear as the then-arm). The
- *     front end then predicts the copy arm cold, so the copy goes out of line after the return and the clear stays
- *     inline, as in the original. wsim +0.061, csim +0.024, same size, 1 up / 0 down; still equiv. The original
- *     re-reads thread->profiler after the sync; ours reuses the register.
- * PARITY-Q169: the two user-mode `sp < stackLow` checks jump over the sub_000177C4 call with a goto when the stack
- *     pointer is in range. The goto prediction (skip not taken) outweighs the call heuristic, so bbro keeps the calls
- *     inline as in the original (the plain `if` puts them out of line). wsim +0.019, csim +0.022, 2 instructions
- *     closer, 1 up / 0 down; still equiv (ours `beql` over the call, the original `beqz`). Either check alone:
- *     +0.013/+0.029; the same form in the kernel-mode arm: no change.
- */
 /** Report a stack overflow of a thread if the UID at the bottom of its stack was overwritten. */
 static inline void threadmanCheckStackUid(SceThreadmanThread *thread, void *stackLow, s32 kernelStack, u32 sp)
 {
@@ -459,14 +412,10 @@ save:
  *
  * @return The context to resume.
  */
-/*
- * PARITY-Q195 (trick): arg is copied into a $s4 local register variable (the original's register for it). The
- *     dispatcher drops from 249 to 248 instructions (original 247); wsim +0.002, csim +0.006, still equiv.
- */
 // Subroutine sub_00012828 - Address 0x00012828
 SceThreadmanContext *sub_00012828(SceThreadmanContext *context, s32 arg_)
 {
-    register s32 arg asm("$20") = arg_; /* PARITY-Q195: arg in $s4 */
+    register s32 arg asm("$20") = arg_;
     u32 sp;
     u32 kSp;
     u64 now;
@@ -552,9 +501,6 @@ userKSpOk:
     return thread->context;
 }
 
-/*
- * PARITY-Q054 (52d2bdc): Comparison operand order as the original's branch operands.
- */
 /**
  * Switch the FPU and VFPU contexts to a thread.
  *
@@ -601,62 +547,6 @@ void sub_00012C04(SceThreadmanThread *thread)
  * @param option The options (the partition of the stack), or NULL.
  *
  * @return The UID of the created thread, or < 0 on error.
- */
-/*
- * PARITY-Q096: Option-buffer pointer initialised at declaration, interrupt-context and thread-event-mask checks as
- *     two ifs, option fields cleared stackMpid first (MATCHING FORM for the store order, not believed to be the original's
- *     literal source). The early pointer gives the original's prologue `addiu $s1, G+0x6ec` with the curThread load
- *     relative to it (`lw -0x6EC($s1)`, CSE related value) and the split checks give the original's shared error
- *     exit (ours duplicated the second return). wsim +0.028, 1 up / 0 down; still differs (allocation, and the
- *     original keeps &g_threadman in $s1 across sceKernelCreateUID). size-first order: +0.022; optBuf in memcpy:
- *     +0.008..0.016; without the split: +0.012; split alone: +0.008; optBuf assigned after pspShiftK1: same output.
- * PARITY-Q099: Kernel-entry check as nested ifs. With `!user && (s32)entry >= 0`, fold turns the && into
- *     `(attr | entry) >= 0` (one `nor`/`bltz`, BRANCH_COST short-circuit removal) and the merged block lets CSE
- *     carry the &g_threadman pseudo from before sceKernelCreateUID to the snprintf, so it is not allocated and
- *     reload rematerialises `lui/addiu` after the call. Nested: the original's `bltz`/`bgez` pair and &g kept
- *     in a saved register across sceKernelCreateUID. wsim +0.021, 1 up / 0 down; still differs. Same output as
- *     before: `!((u32)entry & 0x80000000)`.
- * PARITY-Q100: kernel-stack partition stored in both arms of an if/else. With `if (user) stackMpid = 1;` ce2
- *     makes `slti/movn`; the original keeps the branch with the `addiu 1` block out of line and the two stores
- *     cross-jumped into one. wsim +0.029, 1 up / 0 down. Ternary: +0.003 (still movn); arms swapped: same output.
- * PARITY-Q101: stack partition permission check as nested ifs per mode, each arm with its own error return
- *     (cross-jumped into one out-of-line block), instead of a ternary condition. Gives the original's kernel arm
- *     `bnez` to the shared error block and the restored $s1 thread register. wsim +0.038, csim +0.146, 1 up /
- *     0 down. Shared label (goto from the user arm): +0.003.
- * PARITY-Q102: heap allocation option through a local pointer, assigned just before the context allocation and
- *     reused for the VFPU context. Gives the original's `addiu $s0, G+0x6e4` first with heapId loaded relative
- *     to it (`addiu -0x6E4`) and align stored as `0x4($s0)`. wsim +0.018, 1 up / 0 down. Pointer only for the
- *     context allocation: +0.014; pointer initialised at declaration: -0.024 (down); size stored first: same
- *     output or down.
- * PARITY-Q103: partition info through a local pointer, assigned just before the size store and used for the
- *     query and both attribute checks (same pattern as Q102). Gives the original's `addiu $s4, -0x20` (relative
- *     to the stack name), the stackMpid load as `lw -0x4($s4)` and the attribute loads as `0xC($s4)`; size now
- *     equal (367). wsim +0.030, csim +0.159, 1 up / 0 down. Pointer for the size store and query only: +0.005.
- * PARITY-Q104: thread profiler fields initialised savedEnable, enable, pauseCount (the original's stores come
- *     out pauseCount first, sched1 reverses the source order here). wsim +0.005, 1 up / 0 down. Other orders:
- *     savedEnable/pauseCount/enable +0.002, enable first: same output as before.
- * PARITY-Q105: the UID read from the control block right after the thread pointer, before the field stores.
- *     Gives the original's early `lw 0xC(cb)` and its store order. wsim +0.011, csim +0.092, 1 up / 0 down.
- *     Same output: before the thread pointer. After the option store: +0.008; after entry: same as before.
- * PARITY-Q108: VFPU-context allocation failure handled by its own inline error return instead of `goto no_memory`
- *     (cross-jumped into the shared block). The label after the error return ends CSE's skip-block path over the
- *     VFPU block, so the dormant-list address is no longer derived from the &g_threadman/allocOpt registers: the
- *     original's fresh `lui/addiu G+0x4a8` (also fixes the SuspendIntr delay slot). differs -> sched, wsim +0.011,
- *     1 up / 0 down. The same change for the context allocation: no change.
- * PARITY-Q109: both heap-option blocks store `size` before `align` (the struct's field order) instead of align
- *     first. Fixes the $s5 (&g_threadman) / $s6 (constant 8) register swap (pseudo numbering follows the first
- *     store). sched -> sched, csim +0.017, 1 up / 0 down. Only the first block matters; the second is changed for
- *     consistency (same output).
- * PARITY-Q110: profiler allocation failure also handled by its own inline error return (like Q108) instead of
- *     `goto no_memory`. The return block is cross-jumped into no_memory as before; the `sw v0,0x3C(s1)` store
- *     now stays before the `beqz` and the slot is filled from the fall-through (`addiu v1,v0,-0x64`) as in the
- *     original. sched -> sched, wsim/csim +0.003, 1 up / 0 down. Locals for the profiler pointer: no change.
- * PARITY-Q112: thread field stores ordered mutexPriority, attr, initAttr, entry, initPriority, basePriority,
- *     currentPriority, option. With all stores ready together, sched1 (rank_for_schedule) puts the stores that end a
- *     register's life (INSN_REG_WEIGHT) first, then source order. So the original's output order means the last
- *     uses of initPriority and option are currentPriority and option. Not type-based alias analysis: option as
- *     u32 / void * gives the same output. sched -> exact, 1 up / 0 down. Also exact: the same order with mutexPriority
- *     after basePriority.
  */
 // Subroutine sceKernelCreateThread - Address 0x00012CF8
 SceUID sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, s32 initPriority,
@@ -824,7 +714,6 @@ SceUID sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, s32 i
                 return SCE_ERROR_KERNEL_NO_MEMORY;
             }
             profiler = thread->profiler;
-            /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
             memset(profiler, 0, sizeof(SceThreadmanThreadProfiler));
             thread->profiler->profiler.savedEnable = 1;
             thread->profiler->profiler.enable = (vu32 *)0xBC400000;
@@ -877,9 +766,6 @@ no_memory:
     return SCE_ERROR_KERNEL_NO_MEMORY;
 }
 
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- */
 /**
  * Delete a dormant thread.
  *
@@ -953,9 +839,6 @@ s32 sceKernelDeleteThread(SceUID thid)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q042 (46fbca9): Statement/store order taken from the original's store order.
- */
 /**
  * Initialize a thread context, filling the registers with recognizable garbage.
  *
@@ -981,16 +864,6 @@ void sub_000134A8(SceThreadmanContext *context)
     context->cop0Ctrl23 = 0;
 }
 
-/*
- * PARITY-Q040 (dfa690b): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q048 (d9f1b73): Value read once into a local (the original keeps it in one register).
- * PARITY-Q055 (80149d7): Gpr[29] set in each branch / gpr[30] = gpr[29] chain (the original reloads it).
- * PARITY-Q130: State reset with the priorities last, `currentPriority = basePriority = prio` then mutexPriority:
- *   the base priority store is the one left for the sub_000134A8 delay slot, as in the original.
- * PARITY-Q150: The k0 unk248 = -1 store comes before the stackLow copy (store order).
- * PARITY-Q154: The start context's epc is set after gpr[28] and status (store order).
- * PARITY-Q155: The k0 unk248 = -1 store comes first in the k0 init (store order; extends Q150).
- */
 /**
  * Start a dormant thread.
  *
@@ -1062,7 +935,6 @@ s32 sceKernelStartThread(SceUID thid, SceSize arglen, void *argp)
         /* The $k0 area of a user mode thread is at the top of its stack. */
         sp -= sizeof(SceThreadmanK0);
         thread->k0 = (SceThreadmanK0 *)sp;
-        /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
         memset(thread->k0, 0, sizeof(SceThreadmanK0));
         thread->k0->unk248 = -1;
         thread->k0->unk252 = -1;
@@ -1073,7 +945,6 @@ s32 sceKernelStartThread(SceUID thid, SceSize arglen, void *argp)
     *(SceUID *)thread->stackLow = thread->uid;
     if (THREADMAN_IS_USER_THREAD(thread))
         *(SceUID *)thread->kStackLow = thread->uid;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(thread->ktls, 0, sizeof(thread->ktls));
 
     if (arglen == 0 || argp == NULL) {
@@ -1138,10 +1009,6 @@ s32 sceKernelStartThread(SceUID thid, SceSize arglen, void *argp)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q040 (7f1d701): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q053 (8353439): Error/success paths share one return (the original's join).
- */
 /**
  * Exit the current thread. Its exit status is set and it becomes dormant (or deleted if a thread
  * event handler asked for it).
@@ -1186,11 +1053,6 @@ end:
     return ret;
 }
 
-/*
- * PARITY-Q040 (7f1d701): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q042 (a747357): Statement/store order taken from the original's store order.
- * PARITY-Q053 (8353439): Error/success paths share one return (the original's join).
- */
 /**
  * Exit and delete the current thread.
  *
@@ -1234,9 +1096,6 @@ end:
     return ret;
 }
 
-/*
- * PARITY-Q067 (a82624b): The control block's uid logged (the original reads it from the CB).
- */
 /**
  * Terminate a thread. Its exit status is set to SCE_ERROR_KERNEL_THREAD_IS_TERMINATED and it
  * becomes dormant.
@@ -1289,9 +1148,6 @@ s32 sceKernelTerminateThread(SceUID thid)
     return ret;
 }
 
-/*
- * PARITY-Q067 (1983710): The control block's uid logged (the original reads it from the CB).
- */
 /**
  * Terminate and delete a thread.
  *
@@ -1339,29 +1195,9 @@ s32 sceKernelTerminateDeleteThread(SceUID thid)
     return ret;
 }
 
-/*
- * PARITY-Q030: Placed after sceKernelTerminateDeleteThread: the original's function order.
- * PARITY-Q049 (36877a1): If/else statements instead of ternaries (the original branches, no movz/movn).
- * PARITY-Q055 (36877a1): Gpr[29] set in each branch / gpr[30] = gpr[29] chain (the original reloads it).
- */
 /**
  * The entry of a started thread (in kernel mode): call the thread start event handlers, then build the context
  * calling the entry of the thread and resume it.
- */
-/*
- * PARITY-Q116: context->gpr[4] (argSize) is stored before context->gpr[5] (argp). With this order the
- * scheduler gives the original's load/store order for the context setup (lw 0x128, lw 0x124, lw 0xDC;
- * sw 0x54, 0x50, 0xA8). csim +0.037, 1 up / 0 down. 6 of the 24 orders of the four setup stores are up,
- * this one most. Residue: the context pointer stays in $t3 (original $a0, temporaries shifted by one), and
- * the VFPU ctrl stores are scheduled differently (the original keeps source order).
- * PARITY-Q124: SceThreadmanK0.dispatchSuspended is a one-member union (threadman_int.h, the Q070 form). The
- * `thread->k0->dispatchSuspended = 0` store is in alias set 0, so GCSE no longer removes the thread->context
- * reload in the USE_VFPU block. equiv -> sched, csim +0.374. Residue: the VFPU ctrl store order.
- * PARITY-Q128: The VFPU control registers are initialized in index order (ctrl[0] to ctrl[15]). sched1 puts
- *     the stores that free a register (the last use of the shared 0xE4 / 0x3F800000 constants, and the RCX0-3
- *     values) first, in source order, and the others after them. With the index order this gives the
- *     original's store order (0x204, 0x20C, 0x220-0x22C, 0x23C, then 0x200, 0x208, 0x210, 0x230-0x238).
- *     sched -> exact. A volatile ctrl[] also gives the store order, but it loses the beq delay-slot fill.
  */
 // Subroutine sub_00013E80 - Address 0x00013E80
 void sub_00013E80(void)
@@ -1474,16 +1310,6 @@ s32 sceKernelSuspendDispatchThread(void)
  *
  * @return 0.
  */
-/*
- * PARITY-Q115: case 3 written before case 2, with the !isIntr call first. -frename-registers follows insn order
- * (see Q113), so this gives the original's temporaries in both arms ($t8/$t7/$t0 for the threadType CB, $t3/$t9
- * for the suspended-list add). Case order alone: csim +0.112; !isIntr alone: +0.056. Residue: the list-add
- * entry->next store and the status store are scheduled in a different order. All 6 orders of the case-2
- * statements give the same output, and so does reordering the shared threadmanListAddTail() (or it goes down).
- * PARITY-Q165: the suspended-list add goes through the SceThreadmanListHead view (see threadman_int.h, user-
- *   approved, this function only): the head's stores are then in their own alias set and sched2 orders the
- *   entry->next and status stores as the original.
- */
 // Subroutine sub_00014124 - Address 0x00014124
 s32 sub_00014124(s32 resume, s32 isIntr, s32 intr)
 {
@@ -1566,11 +1392,7 @@ s32 sceKernelResumeDispatchThread(s32 state)
  * Read-modify-write of the COP0 Status register with a 32-bit immediate, as hand-written inline asm in the
  * original: the module uses "or/and reg, reg, imm32", which the assembler expands through $at (lui $at; [ori $at;]
  * or/and). The compiler never emits that sequence (it loads such constants into an allocatable register or uses
- * ins), so this is genuine asm, see threadman-deviations.md.
- */
-/*
- * PARITY-Q008: mfc0/or|and/mtc0 with a 32-bit immediate expanded through $at by gas, as the original (C cannot use
- * $at)
+ * ins), so this is genuine asm.
  */
 #define THREADMAN_STATUS_OR(imm) do { \
     asm volatile (".set noreorder\n\tmfc0 $v1, $12\n\tor $v1, $v1, %0\n\tmtc0 $v1, $12\n\t.set reorder" : : "i" (imm) : "$3"); \
@@ -1579,15 +1401,6 @@ s32 sceKernelResumeDispatchThread(s32 state)
     asm volatile (".set noreorder\n\tmfc0 $v1, $12\n\tand $v1, $v1, %0\n\tmtc0 $v1, $12\n\t.set reorder" : : "i" (imm) : "$3"); \
 } while (0)
 
-/*
- * PARITY-Q008 (c5aeee2): Uses Status.CU2 set/clear asm in sceKernelChangeCurrentThreadAttr.
- * PARITY-Q040 (19301c6): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q042: curThread read before the k1 shift (the original loads it ahead of the shift).
- * PARITY-Q128: The VFPU control registers are initialized in index order (ctrl[0] to ctrl[15]), as in
- *     sub_00013E80. The scheduler then emits the stores in the original's order (sw 0x23C, 0x204, 0x20C, ...).
- *     csim +0.018, still equiv. Rejected: the order 0, 2, 4, 12-15, 1, 3, 8-11 (csim -0.14).
- * PARITY-Q151: The VFPU context alloc option's align is set before its size (store order).
- */
 /**
  * Change the attributes of the current thread. Only SCE_KERNEL_TH_USE_VFPU can be changed.
  *
@@ -1627,7 +1440,7 @@ s32 sceKernelChangeCurrentThreadAttr(u32 clearAttr, u32 setAttr)
     THREADMAN_LOG(SCE_THREADMAN_LOG_CHANGE_CURRENT_THREAD_ATTR, 2, clearAttr, setAttr);
     intr = sceKernelCpuSuspendIntr();
     thread->attr = (thread->attr & ~clearAttr) | setAttr;
-    status = threadmanCop0StateGet(COP0_STATE_STATUS); /* PARITY-Q185 */
+    status = threadmanCop0StateGet(COP0_STATE_STATUS);
     if ((thread->attr & SCE_KERNEL_TH_USE_VFPU) && !(status & SCE_THREADMAN_CONTEXT_STATUS_CU2)) {
         /* Enable the VFPU. */
         if (thread->vfpuContext == NULL) {
@@ -1636,12 +1449,6 @@ s32 sceKernelChangeCurrentThreadAttr(u32 clearAttr, u32 setAttr)
             vfpuContext = sceKernelAllocHeapMemoryWithOption(g_threadman.heapId, sizeof(SceThreadmanVfpuContext),
                 &allocOpt);
             thread->vfpuContext = vfpuContext;
-            /*
-             * PARITY-Q202 (source form): the NaN fill value is held in a local set
-             * before the NULL check, and the option size is stored before the
-             * alignment; this keeps the constant's high part live across the
-             * allocation call as in the original code.
-             */
             nan = 0x7F800001;
             if (vfpuContext == NULL) {
                 thread->attr &= ~SCE_KERNEL_TH_USE_VFPU;
@@ -1683,14 +1490,6 @@ s32 sceKernelChangeCurrentThreadAttr(u32 clearAttr, u32 setAttr)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q041 (b8da06e): Checks combined in one condition / merged identical error checks: the original shares one
- *     branch.
- * PARITY-Q047 (b8da06e): Interrupt state read raw / at the original's position.
- * PARITY-Q065 (0cfff40): Guard and arm shape taken from the original's layout (wait arm first, positive guards, addr
- *     != NULL block).
- */
 /**
  * Change the current priority of a thread, moving it in its ready queue or its wait queue and
  * rescheduling if needed.
@@ -1785,15 +1584,6 @@ s32 sub_00014598(SceThreadmanThread *thread, s32 priority, s32 intr)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q047 (09d9be8): Interrupt state read raw / at the original's position.
- * PARITY-Q082 (b98d90a): user-mode test as attr >> 31 (no opcode-positive branch prediction; the original's layout).
- * PARITY-Q094: Priority range checked in each arm of the user/kernel test, each failing arm with its own
- *     resume-intr/k1-restore/return. With a shared `valid` flag set in both arms, ce2 if-conversion (IF-CASE-1)
- *     speculates the 2-insn user arm into the test block, which swaps two registers ($v1/$a0) against the original
- *     (regalloc -> exact). The calls in the failing arms keep the arms out of if-conversion. A goto to one shared
- *     error block gives the same output; the ternary form is identical to the flag form.
- */
 /**
  * Change the priority of a thread.
  *
@@ -1870,13 +1660,6 @@ s32 sceKernelChangeThreadPriority(SceUID thid, s32 priority)
     return ret;
 }
 
-/*
- * PARITY-Q078: the ready-bitmap scan (threadmanReadyQueueGetHighestPriority) written out at the site, its last
- *     clz going straight into priority (the original's movz writes the result register; equiv -> regalloc).
- */
-/*
- * PARITY-Q047 (d9d18b9): Interrupt state read raw / at the original's position.
- */
 /**
  * Rotate a ready queue: its first thread goes to its end. For the queue of the current thread, the
  * current thread yields to the other threads of the same priority.
@@ -1959,13 +1742,6 @@ s32 sceKernelRotateThreadReadyQueue(s32 priority)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q076: caller mode read once into a userMode local after the UID lookup and shared by both permission
- *     checks (the original computes k1 >> 31 once and reuses it).
- */
-/*
- * PARITY-Q047 (d9d18b9): Interrupt state read raw / at the original's position.
- */
 /**
  * Release a thread from its wait: its wait ends with SCE_ERROR_KERNEL_WAIT_STATUS_RELEASED.
  *
@@ -2077,10 +1853,6 @@ s32 sceKernelGetThreadExitStatus(SceUID thid)
     return exitStatus;
 }
 
-/*
- * PARITY-Q040 (ab321a9): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q052 (ab321a9): Fatal break loop placed at the end of the function, as the original.
- */
 /**
  * Return from a function run on a user stack extension (see sub_00017EB4()): restore the previous user
  * stack of the current thread and free the extension stack. Called by the syscall instruction built at the
@@ -2183,11 +1955,7 @@ s32 ThreadManForUser_28BFD974(SceUID blockId, s32 (*func)(void *), void *argp)
         /*
          * The original also loads 0xDEADBEEF into $v1, the second return register of the syscall, which this
          * function never reads: a dead register write C cannot express, so the original source must have set it with a
-         * register variable / asm. Hand-written register effect, see threadman-deviations.md section 4.
-         */
-        /*
-         * PARITY-Q002: $v1 = 0xDEADBEEF built in $v1 itself, as the original (no C variable lives in $v1
-         * here)
+         * register variable / asm. Hand-written register effect.
          */
         asm volatile("li $v1, 0xDEADBEEF" : : : "$3");
     }
@@ -2245,21 +2013,13 @@ s32 sceKernelExtendThreadStack(SceSize size, s32 (*func)(void *), void *argp)
         /*
          * The original also loads 0xDEADBEEF into $v1, the second return register of the syscall, which this
          * function never reads: a dead register write C cannot express, so the original source must have set it with a
-         * register variable / asm. Hand-written register effect, see threadman-deviations.md section 4.
-         */
-        /*
-         * PARITY-Q002: $v1 = 0xDEADBEEF built in $v1 itself, as the original (no C variable lives in $v1
-         * here)
+         * register variable / asm. Hand-written register effect.
          */
         asm volatile("li $v1, 0xDEADBEEF" : : : "$3");
     }
     return 0xDEADBEEF;
 }
 
-/*
- * PARITY-Q013 (e48c6d9): Uses mtie + 8-nop interrupt switch.
- * PARITY-Q051 (c944f20): Access through a local/named pointer (the original's addressing).
- */
 /**
  * Run a kernel function on a new stack (the kernel stack of a user mode thread). The stack is freed when
  * the function returns.
@@ -2379,11 +2139,6 @@ s32 sceKernelExtendKernelStack(SceSize size, s32 (*func_)(void *), void *arg_)
     return ret;
 }
 
-/*
- * PARITY-Q082: user-mode test as attr >> 31 and the $k0 area in a pointer local: GCC 3.3's branch prediction then
- *     sees no sign test (opcode heuristic) and a pointer NULL test (pointer heuristic), giving the original's
- *     inline layout of the TLS release block
- */
 /**
  * Clear the $k0 area and the TLS blocks of a dead thread and, with SCE_KERNEL_TH_CLEAR_STACK, its stacks.
  *
@@ -2400,7 +2155,6 @@ void sub_000155B8(SceThreadmanThread *thread, s32 intr)
         k0 = thread->k0;
         if (k0 != NULL) {
         _sceKernelReleaseThreadTls(thread);
-        /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
         memset(thread->k0, 0, sizeof(SceThreadmanK0));
         }
     }
@@ -2420,12 +2174,6 @@ void sub_000155B8(SceThreadmanThread *thread, s32 intr)
     sceKernelCpuSuspendIntr();
 }
 
-/*
- * PARITY-Q074: The first loop keeps the freed block in its own local (kBlockId), separate from the second loop's
- * blockId (the original's register use: a temporary, not a callee-saved register, in the first loop).
- * PARITY-Q050: Both loops test the list head, then load it into ext in the body (the original's loop-closing
- * load and register copy).
- */
 /**
  * Free the stack extensions of a thread, restoring its original stacks.
  *
@@ -2471,11 +2219,6 @@ void sub_000156BC(SceThreadmanThread *thread)
     }
 }
 
-/*
- * PARITY-Q048 (6fd4087): Value read once into a local (the original keeps it in one register).
- * PARITY-Q083: kernel-stack fast path as `if (freeSize >= 64) goto end;` (goto prediction cancels the call heuristic;
- * the original's overflow fall-through layout).
- */
 /**
  * Check the free space of the user stack of the current thread (its stack for a kernel mode thread).
  * The thread is deleted if less than 64 bytes are left.
@@ -2483,12 +2226,6 @@ void sub_000156BC(SceThreadmanThread *thread)
  * @return The free stack space, 0 if the thread has no stack or when called from an interrupt handler.
  */
 // Subroutine sceKernelCheckThreadStack - Address 0x000157C8
-/*
- * PARITY-Q113: the kernel-thread path is written first (inverted user-thread test) and the user-thread path
- * comes after it. -frename-registers walks the blocks in insn order and picks the least recently used
- * register, so the block order decides the temporaries ($a0/$a3/$t0.. in the kernel path, $t2-$t4 in the
- * user path) the original binary uses. Same output with an explicit else around the user path.
- */
 s32 sceKernelCheckThreadStack(void)
 {
     s32 oldK1;
@@ -2598,9 +2335,6 @@ s32 sceKernelGetThreadStackFreeSize(SceUID thid)
     return i * 4;
 }
 
-/*
- * PARITY-Q042 (684132a): Statement/store order taken from the original's store order.
- */
 /**
  * Get the never used space of the kernel stack of a thread (its stack for a kernel mode thread),
  * measured from the stack fill pattern.
@@ -2663,18 +2397,6 @@ s32 sceKernelGetThreadKernelStackFreeSize(SceUID thid)
     return i * 4;
 }
 
-/*
- * PARITY-Q042 (4d63843, b89af15): Statement/store order taken from the original's store order.
- * PARITY-Q047 (09d9be8): Interrupt state read raw / at the original's position.
- * PARITY-Q048 (b89af15): Value read once into a local (the original keeps it in one register).
- * PARITY-Q049 (b89af15): If/else statements instead of ternaries (the original branches, no movz/movn).
- * PARITY-Q054 (b0f43f4): Comparison operand order as the original's branch operands.
- * PARITY-Q061 (7bc6a6b, 4d63843): Status copy-out from buf / size store through g_threadman / name read before the
- *     clear, as the original.
- * PARITY-Q139: gpReg copied after currentPriority, as the original's last store of the field-copy run.
- * PARITY-Q137: &buf->runClocks taken into a local before the run time is computed (as Q136): the original computes
- *     the address before the current-thread test and keeps it in a callee-saved register across the call.
- */
 /**
  * Get the status of a thread.
  *
@@ -2729,7 +2451,6 @@ s32 sceKernelReferThreadStatus(SceUID thid, SceKernelThreadInfo *info)
 
     name = cb->name;
     buf = &g_threadman.statusBuf.threadInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (name != NULL)
@@ -2781,17 +2502,6 @@ s32 sceKernelReferThreadStatus(SceUID thid, SceKernelThreadInfo *info)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q048 (fcf209a): Value read once into a local (the original keeps it in one register).
- * PARITY-Q049 (fcf209a): If/else statements instead of ternaries (the original branches, no movz/movn).
- * PARITY-Q054 (b0f43f4): Comparison operand order as the original's branch operands.
- * PARITY-Q061 (1737d25): Status copy-out from buf / size store through g_threadman / name read before the clear, as
- *     the original.
- * PARITY-Q137: &buf->runClocks taken into a local before the run time is computed (as Q136): the original computes
- *     the address before the current-thread test and keeps it in a callee-saved register across the call.
- * PARITY-Q138: The copy-out names &g_threadman.statusBuf.threadRunStatus as its source (as sceKernelReferThreadStatus
- *     and sceKernelReferThreadDebugStatus do): the original reads the size through the g_threadman base.
- */
 /**
  * Get the runtime status of a thread.
  *
@@ -2841,7 +2551,6 @@ s32 sceKernelReferThreadRunStatus(SceUID thid, SceKernelThreadRunStatus *status)
     THREADMAN_LOG(SCE_THREADMAN_LOG_REFER_THREAD_RUN_STATUS, 2, thid, status);
 
     buf = &g_threadman.statusBuf.threadRunStatus;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     threadStatus = thread->status;
@@ -2871,10 +2580,6 @@ s32 sceKernelReferThreadRunStatus(SceUID thid, SceKernelThreadRunStatus *status)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q013 (e48c6d9, 7792c36): Uses mtie + 8-nop interrupt switch.
- * PARITY-Q042 (ed256d9): Statement/store order taken from the original's store order.
- */
 /**
  * Get the debug status of a thread (with its contexts, stacks and wait data).
  *
@@ -2930,18 +2635,6 @@ s32 sceKernelReferThreadDebugStatus(SceUID thid, SceKernelThreadKInfo *info)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q050: Both list walks skip a UID without the refer permission with `continue` (the original's layout: the
- *     counting block out of line, the loop step as the fall-through).
- * PARITY-Q090: The thread-list switch is on (s32)type: the original's case tree compares signed (slti) and splits at
- *     SCE_KERNEL_TMID_SuspendThread.
- * PARITY-Q180: The UID-type walk takes the address of the link first (`link = &cb->PARENT0`) and steps with a plain
- *     dereference (`cb = *link`). cb is address-taken (&cb for sceKernelGetUIDcontrolBlock), so it has a stack slot.
- *     A member read (cb->PARENT0) is marked as a struct access, which the compiler assumes cannot alias a scalar
- *     local (alias.c fixed_scalar_and_varying_struct_p), so loop.c load_mems keeps cb in a register and sinks its
- *     store out of the loop. A plain *link read may alias the slot, so cb is stored on every step as in the original
- *     (lw $t5,0($a0); sw $t5,0($sp)).
- */
 /**
  * Get a list of UIDs from threadman. Allows you to enumerate resources such as threads or semaphores.
  *
@@ -2962,7 +2655,7 @@ s32 sceKernelGetThreadmanIdList(SceKernelIdListType type, SceUID *readbuf, s32 r
     s32 numIds;
     SceSysmemUidCB *cb;
     SceSysmemUidCB *uidType;
-    SceSysmemUidCB **link; /* PARITY-Q180 */
+    SceSysmemUidCB **link;
     SceThreadmanListEntry *list;
     SceThreadmanListEntry *entry;
 
@@ -3028,7 +2721,7 @@ s32 sceKernelGetThreadmanIdList(SceKernelIdListType type, SceUID *readbuf, s32 r
 
         numWritten = 0;
         numIds = 0;
-        for (cb = uidType->PARENT0; cb != uidType; cb = *link) { /* PARITY-Q180 */
+        for (cb = uidType->PARENT0; cb != uidType; cb = *link) {
             link = &cb->PARENT0;
             if (uidType == g_threadman.threadType) {
                 SceThreadmanThread *thread = UID_CB_TO_DATA(cb, uidType, SceThreadmanThread);
@@ -3097,9 +2790,6 @@ s32 sceKernelGetThreadmanIdList(SceKernelIdListType type, SceUID *readbuf, s32 r
     return numWritten;
 }
 
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- */
 /**
  * Get the type of a threadman uid
  *
@@ -3166,16 +2856,6 @@ SceKernelIdListType sceKernelGetThreadmanIdType(SceUID uid)
     return type;
 }
 
-/*
- * PARITY-Q048 (0e15864): Value read once into a local (the original keeps it in one register).
- * PARITY-Q064 (9568ff2): Switch result kept in its own variable / lookup result and owner type in one variable (the
- *     original's register use).
- * PARITY-Q192 (trick): owner is a local register variable ($s1; blockId then gets $s2 as in the original); the
- *     thread-found type store builds SCE_KERNEL_TMID_Thread in a $v0 register variable held by an empty asm input,
- *     and the final type store has an empty volatile asm. Without them, cross-jumping merges the two stores (the
- *     thread block branches into the main tail, 5 instructions short) and regrename picks $a3/$t5. equiv -> exact.
- *     Each of the three alone or in pairs: still equiv.
- */
 /**
  * Find the threadman object owning a memory block (a memory pool or a thread stack).
  *
@@ -3190,7 +2870,7 @@ SceUID sceKernelGetThreadmanIdOwner(SceUID blockId, SceKernelIdListType *type)
     s32 oldK1;
     s32 intr;
     s32 ret;
-    register SceUID owner asm("$17"); /* PARITY-Q192: owner in $s1, blockId in $s2 */
+    register SceUID owner asm("$17");
     SceSysmemUidCB *cb;
     SceSysmemUidCB *threadType;
 
@@ -3239,7 +2919,6 @@ SceUID sceKernelGetThreadmanIdOwner(SceUID blockId, SceKernelIdListType *type)
             }
             if (owner > 0) {
                 if (type != NULL) {
-                    /* PARITY-Q192: type built in $v0; keeps this store out of the cross-jump with the one below */
                     register s32 tmid asm("$2") = SCE_KERNEL_TMID_Thread;
                     asm("" : : "r"(tmid));
                     *type = tmid;
@@ -3255,7 +2934,7 @@ SceUID sceKernelGetThreadmanIdOwner(SceUID blockId, SceKernelIdListType *type)
     }
 
     if (type != NULL) {
-        asm volatile(""); /* PARITY-Q192: the store keeps its own beqz/nop block */
+        asm volatile("");
         *type = ret;
     }
     sceKernelCpuResumeIntr(intr);
@@ -3389,15 +3068,6 @@ s32 _sceKernelExitThread(void)
     return ret;
 }
 
-/*
- * PARITY-Q093: pspSetK1(oldK1) in each return path instead of once before the interrupt-context check. With a single
- *     restore, the error return is a one-insn THEN block that if-conversion (IF-CASE-1) speculates into the test
- *     block, and the error constant is then scheduled after the k1 restore. The per-arm restore (a volatile asm)
- *     cannot be speculated, so the error path keeps its own block as in the original (sched -> exact). MATCHING FORM,
- *     not believed to be the original's literal source: the sibling getters (GetThreadCurrentPriority, GetUserLevel,
- *     IsUserModeThread) match with the single restore. Alternatives tried with the single restore (ret local,
- *     ternary, inverted if, goto, switch, do/while): identical output.
- */
 /**
  * Get the UID of the current thread.
  *
@@ -3484,11 +3154,6 @@ s32 sceKernelIsUserModeThread(void)
     return thread->attr >> 31;
 }
 
-/*
- * PARITY-Q083: fast path as `if (freeSize >= 64) goto end;`: the C front end's goto prediction (70% not taken) cancels
- * GCC 3.3's call heuristic on the overflow block (50%), so block reordering keeps the overflow path as the fall-through
- * and the shared return after it (the original's layout and beql/delay-slot shape).
- */
 /**
  * Check the free space of the stack the current thread runs on (its kernel stack for a user mode thread).
  * The thread is deleted if less than 64 bytes are left.
@@ -3507,13 +3172,6 @@ s32 sub_00016FA4(void)
     else {
         if (thread->stackLow == NULL)
             return 0;
-        /*
-         * PARITY-Q199 (trick): empty volatile asm barrier. It keeps the kernel-stack arm's
-         * `freeSize = &freeSize - stackLow` from being merged with the user arm at the join
-         * (cross-jumping) and changes the register choice for freeSize, which gives the
-         * original's separate subu/sw per arm and its $v0/$a2/$a3/$t0 registers (barrier/pin search,
-         * /workspace/scratch-alloc/ab; -fno-crossjumping alone: equiv 0.725).
-         */
         __asm__ __volatile__("");
         freeSize = (u32)&freeSize - (u32)thread->stackLow;
     }
@@ -3529,11 +3187,6 @@ end:
     return freeSize;
 }
 
-/*
- * PARITY-Q083: fast path as `if (freeSize >= 64) goto end;`: the C front end's goto prediction (70% not taken) cancels
- * GCC 3.3's call heuristic on the overflow block (50%), so block reordering keeps the overflow path as the fall-through
- * and the shared return after it (the original's layout and beql/delay-slot shape).
- */
 /**
  * Check the free space of the stack the current thread runs on (its kernel stack for a user mode thread).
  * The thread is deleted if less than 64 bytes are left.
@@ -3634,21 +3287,6 @@ s32 sceKernelReferSystemStatus(SceKernelSystemStatus *status)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q006 (a257619): Uses SceThreadmanSegAddr union for the profiler register address.
- * PARITY-Q095: Result preset to NULL and set inside the mode test, with the segment field written before the
- *     profiler test and the offset only when the thread has a profiler: the original's preset `move $a0, $zero`, entry
- *     block and in-block `lui 0x4000` (wsim +0.054, still equiv: the original keeps the thread-mode path as the
- *     fall-through, ours moves it out of line on the opcode-nonequal prediction). Forms with the same output: goto end,
- *     nested ifs, switch. Folded/other forms tried (segment+offset together -> constant folded to 0x5C40, early
- *     `return NULL`, union NULL preset): differs or down.
- * PARITY-Q170: the mode test is a switch whose THREAD case returns ret and whose default returns NULL. The
- *     default's NULL return note (90%) outweighs the opcode-nonequal prediction (71%) on the mode test (21.4% skip in
- *     the .bp dump), so the thread-mode path stays the fall-through and the other modes branch to the end, as in the
- *     original. wsim +0.194, csim +0.155, 19 = orig size, 1 up / 0 down; still equiv (ours copies ret through a
- *     second register; the original's NULL reset is a beql). Same layout with `break` in the case (+0.123/+0.097,
- *     20 instructions); plain-if forms with a separate `return NULL` for the mode test: differs.
- */
 /**
  * Get the profiler registers of the current thread (in profiler thread mode).
  *
@@ -3676,17 +3314,6 @@ PspDebugProfilerRegs *sceKernelReferThreadProfiler(void)
     return ret;
 }
 
-/*
- * PARITY-Q006 (a257619): Uses SceThreadmanSegAddr union for the profiler register address.
- * PARITY-Q084: NULL case stored in the union (one return path): the original's NULL block sets the register
- *     holding the address, not a separate return value.
- * PARITY-Q083: The NULL case is reached with a goto: the front end's goto prediction moves it after the return
- *     (the original's bne to an out-of-line NULL block that jumps back).
- * PARITY-Q189 (trick): two local register variables anchored with empty asm statements: the profiler register
- *     offset (0xBC400000) is built first, in $a1, and the profiler mode is compared from $a2, as in the original
- *     (GCC 3.3 schedules the mode constant before the offset and register-renames all three temporaries).
- *     They force the registers and the order only; no code is added.
- */
 /**
  * Get the global profiler registers (in profiler global mode).
  *
@@ -3696,12 +3323,12 @@ PspDebugProfilerRegs *sceKernelReferThreadProfiler(void)
 PspDebugProfilerRegs *sceKernelReferGlobalProfiler(void)
 {
     SceThreadmanSegAddr regs;
-    register u32 offset asm("$5") = (u32)THREADMAN_HW_PROFILER_REGS; /* PARITY-Q189: $a1, built first */
+    register u32 offset asm("$5") = (u32)THREADMAN_HW_PROFILER_REGS;
 
     asm("" : "+r"(offset));
     regs.s.segment = THREADMAN_PROFILER_REGS_SEGMENT;
     {
-        register u32 mode asm("$6") = g_threadman.profilerMode; /* PARITY-Q189: compared from $a2 */
+        register u32 mode asm("$6") = g_threadman.profilerMode;
 
         asm("" : : "r"(mode));
         if (mode != SCE_THREADMAN_PROFILER_MODE_GLOBAL)
@@ -3756,8 +3383,6 @@ void sub_000172C8(void)
  * The return address of the entry of the kernel mode threads (see sub_00013E80()): exit the thread with the
  * result of its entry, in $v0 on entry. This cannot be written in C as $v0 is read on entry.
  */
-/* PARITY-Q186: in its own .text.sub_000172DC section so that -ffunction-sections links it between sub_000172C8() and
- * sub_000172F8() (see THREADMAN_WITH_CALLBACKS_THUNK) */
 // Subroutine sub_000172DC - Address 0x000172DC
 asm(".pushsection .text.sub_000172DC, \"ax\", @progbits\n"
     ".align 2\n"
@@ -3779,12 +3404,6 @@ asm(".pushsection .text.sub_000172DC, \"ax\", @progbits\n"
     ".size sub_000172DC, . - sub_000172DC\n"
     ".popsection\n");
 
-/*
- * PARITY-Q042 (7a75223): Statement/store order taken from the original's store order.
- * PARITY-Q135: The cleanup path reads g_threadman.cleanerThread once into the `thread` local (before clearing
- * cleanupRequested) and uses it for both the status store and nextThread; this gives the original's $v0/$a0
- * assignment in that path.
- */
 /**
  * Select the next thread to run (g_threadman.nextThread): the cleaner thread if dead threads must be deleted,
  * otherwise the first thread of the highest priority ready queue if it has a higher priority than the
@@ -3895,9 +3514,6 @@ void sub_0001752C(SceSysmemUidCB *uid)
     g_threadman.deadThreadHandler(thread->uid, thread->context);
 }
 
-/*
- * PARITY-Q068 (3a8ed2d): The stack overflow reported with a single Kprintf (the original's one call).
- */
 /**
  * Report a stack overflow of a thread and delete it.
  *
@@ -3949,10 +3565,6 @@ void sub_00017844(SceThreadmanThread *thread)
     sub_0001752C(THREADMAN_UID_DATA_TO_CB(thread, g_threadman.threadType));
 }
 
-/*
- * PARITY-Q081: Final reschedule/panic loop written with a label and goto (not for (;;)): the original does not
- *     hoist the &g_threadman address out of it (no loop-invariant motion).
- */
 /**
  * Exit the current thread (the end of sceKernelExitThread() and sceKernelExitDeleteThread(), also
  * run by a thread terminated by sub_00017A14()): run its exit event handlers, release its
@@ -4007,20 +3619,6 @@ loop:
     goto loop;
 }
 
-/*
- * PARITY-Q047 (d9d18b9): Interrupt state read raw / at the original's position.
- * PARITY-Q048 (a670bf7): Value read once into a local (the original keeps it in one register).
- * PARITY-Q055 (7197c1b): Gpr[29] set in each branch / gpr[30] = gpr[29] chain (the original reloads it).
- * PARITY-Q042: curThread read right after the interrupt state (the original loads it before the UID data pointer).
- * PARITY-Q111: `ret` declared volatile. MATCHING FORM, not believed to be the original's literal source. The original
- *     keeps ret in its stack slot all through (`sw zero,0(sp)` in the prologue, `sw v0` / `lw` around the
- *     wait) and does not if-convert `if (ret == THREAD_IS_TERMINATED) ret = 0` (beql + out-of-line store),
- *     whereas a plain local is converted to xor/movz. A volatile local is the only form found that keeps it in
- *     memory. equiv -> sched, wsim +0.008, 1 up / 0 down. Tried with no gain: goto/else-goto skip, ternary,
- *     separate status local; per-arm early return (+0.002, duplicated tail); nested `ret != 0` test (down).
- * PARITY-Q152: The thread context's gpr[28] (gp) is set before its epc (store order).
- * PARITY-Q153: The thread context's gpr[30] copy is set before its gpr[31] return address (store order).
- */
 /**
  * Terminate a thread (sceKernelTerminateThread() and sceKernelTerminateDeleteThread()). If the
  * thread has exit event handlers or KTLS destructors to run, it is made to run sub_000178C0() itself
@@ -4159,10 +3757,6 @@ s32 sub_00017A14(SceSysmemUidCB *uid, s32 deleteThread, s32 intr)
     return ret;
 }
 
-/*
- * PARITY-Q091: The stub address is written stackSize + stackLow (the original's addu operand order).
- * PARITY-Q134: The syscall frame is set ra, epc, then sp (sp, ra, epc before).
- */
 /**
  * Make the current (user mode) thread run a function on a new user stack on return of the syscall.
  * A stub at the top of the new stack calls the function, then returns to the caller of the syscall
@@ -4241,17 +3835,6 @@ s32 sub_00017EB4(SceUID blockId, void *stackLow, SceSize stackSize, s32 (*func)(
     return 0;
 }
 
-/*
- * PARITY-Q048 (6ff02fa, b89af15): Value read once into a local (the original keeps it in one register).
- * PARITY-Q049 (b89af15, 0a815ff): If/else statements instead of ternaries (the original branches, no movz/movn).
- * PARITY-Q054 (b0f43f4, 52d2bdc): Comparison operand order as the original's branch operands.
- * PARITY-Q062 (52d2bdc, 0a815ff): FPU save skip via goto / syscallRa NULL-first if/else (the original's layout).
- * PARITY-Q136: &info->runClocks taken into a local before the run time is computed: the original computes the
- *     address before the current-thread test and keeps it in a callee-saved register across the
- *     _sceKernelGetSystemTime64() call.
- * PARITY-Q140: SceKernelThreadKInfo.entry is a `void *` like the other address fields: the store then shares their
- *     alias set, which gives the original's load order in the field-copy run (entry read right after attr).
- */
 /**
  * Build the debug status of a thread (see sceKernelReferThreadDebugStatus()).
  *
@@ -4270,7 +3853,6 @@ void sub_000180AC(SceSysmemUidCB *cb, SceKernelThreadKInfo *info, s32 isIntr __a
     s32 status;
 
     thread = UID_CB_TO_DATA(cb, g_threadman.threadType, SceThreadmanThread);
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(info, 0, sizeof(*info));
     info->size = sizeof(*info);
     if (cb->name != NULL)
@@ -4378,7 +3960,6 @@ void sub_000183EC(SceKernelSystemStatus *status, s32 intr)
 {
     SceThreadmanThread *idleThread;
 
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(status, 0, sizeof(*status));
     status->size = sizeof(*status);
 
@@ -4398,12 +3979,6 @@ void sub_000183EC(SceKernelSystemStatus *status, s32 intr)
     status->comesOutOfIdleCount = idleThread->intrPreemptCount;
 }
 
-/*
- * PARITY-Q039 (99969ad): List heads initialised with threadmanListInit (the original's store pattern).
- * PARITY-Q042 (99969ad): Statement/store order taken from the original's store order.
- * PARITY-Q131: Status cleared after the list heads (the status zero store is the last use of thread, so sched1
- *   still places it first; the list-head stores then follow the original's order).
- */
 /** Initialize a "Thread" UID object. */
 // Subroutine sub_00018474 - Address 0x00018474
 static s32 _sceKernelThreadInitialize(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc, s32 funcId, va_list ap)

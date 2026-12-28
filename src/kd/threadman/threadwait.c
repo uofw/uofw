@@ -179,9 +179,6 @@ int sceKernelWakeupThread(SceUID thid)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q047 (09d9be8): Interrupt state read raw / at the original's position.
- */
 /**
  * Cancel the pending wakeups of a thread.
  *
@@ -314,11 +311,6 @@ s32 sceKernelDonateWakeupThread(SceUID thid)
     return curThread->waitStatus;
 }
 
-/*
- * PARITY-Q048: Value read once into a local (the original keeps it in one register).
- * PARITY-Q064 (a8737ef): Switch result kept in its own variable / lookup result and owner type in one variable (the
- *     original's register use).
- */
 /**
  * Suspend a thread.
  *
@@ -406,11 +398,6 @@ int sceKernelSuspendThread(SceUID thid)
     return ret;
 }
 
-/*
- * PARITY-Q048: Value read once into a local (the original keeps it in one register).
- * PARITY-Q064 (d3844c2): Switch result kept in its own variable / lookup result and owner type in one variable (the
- *     original's register use).
- */
 /**
  * Resume a thread suspended by sceKernelSuspendThread().
  *
@@ -497,9 +484,6 @@ int sceKernelResumeThread(SceUID thid)
     return ret;
 }
 
-/*
- * PARITY-Q051: Access through a local/named pointer (the original's addressing): the thread UID type read once.
- */
 /**
  * Suspend all the user mode threads, and skip them when waking up waiting threads from now on.
  *
@@ -576,11 +560,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelWaitThreadEnd, _sceKernelWaitThreadEnd, 
 // Subroutine sceKernelWaitThreadEndCB - Address 0x00003AC8
 THREADMAN_WITH_CALLBACKS_THUNK(sceKernelWaitThreadEndCB, _sceKernelWaitThreadEnd, 1);
 
-/*
- * PARITY-Q054 (d07dd48): Comparison operand order as the original's branch operands.
- * PARITY-Q066 (d07dd48): The target compared with g_threadman.curThread directly (curThread only loaded before the
- *     loop, as the original).
- */
 // Subroutine sub_00003AD0 - Address 0x00003AD0
 static s32 __attribute__((used)) _sceKernelWaitThreadEnd(SceUID thid, SceUInt *timeout)
 {
@@ -687,9 +666,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelDelayThread, _sceKernelDelayThread, 0);
 // Subroutine sceKernelDelayThreadCB - Address 0x00003D80
 THREADMAN_WITH_CALLBACKS_THUNK(sceKernelDelayThreadCB, _sceKernelDelayThread, 1);
 
-/*
- * PARITY-Q042 (96e1ce5): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_00003D88 - Address 0x00003D88
 static s32 __attribute__((used)) _sceKernelDelayThread(SceUInt delay)
 {
@@ -777,9 +753,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelDelaySysClockThread, _sceKernelDelaySysC
 // Subroutine sceKernelDelaySysClockThreadCB - Address 0x00003FA4
 THREADMAN_WITH_CALLBACKS_THUNK(sceKernelDelaySysClockThreadCB, _sceKernelDelaySysClockThread, 1);
 
-/*
- * PARITY-Q042 (96e1ce5): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_00003FAC - Address 0x00003FAC
 static s32 __attribute__((used)) _sceKernelDelaySysClockThread(SceKernelSysClock *delay)
 {

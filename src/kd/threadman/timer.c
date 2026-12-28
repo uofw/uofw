@@ -67,14 +67,6 @@ SceSysmemUidLookupFunc g_TimerFuncs[] = {
     { 0, NULL }
 };
 
-/*
- * PARITY-Q039 (f6c063a): List heads initialised with threadmanListInit (the original's store pattern).
- * PARITY-Q049 (36877a1): If/else statements instead of ternaries (the original branches, no movz/movn).
- * PARITY-Q125: The g_threadman field stores are written in structure-offset order (unk2032/unk2036, then
- *     minTimerDelay, minCompareDelay, getSystemTimeLow, getSystemTime). Prologue now matches. Alternative
- *     (non-natural order minCompareDelay, getSystemTimeLow, getSystemTime, minTimerDelay) scores slightly higher.
- * PARITY-Q161: The overflow timer's schedule is set with threadmanSysClockSet32() (equiv -> sched, size = orig).
- */
 /**
  * Initialize the system timer and the timer list.
  */
@@ -107,18 +99,6 @@ void _sceKernelSysTimerInit(void)
     sceKernelRegisterIntrHandler(g_threadman.sysTimerIntr, 1, _sceKernelSysTimerIntr, &g_threadman, NULL);
     sceKernelSetIntrLevel(g_threadman.sysTimerIntr, 2);
 
-    /*
-     * PARITY-Q198 (source order): timers is initialised before freeDelays. In the natural
-     * order the freeDelays head chain closes after the hoisted %hi("SceThreadmanDelay") and
-     * regrename hands it $s4 (tick 0), which shifts the later %hi chains ($s4/$a3 -> $a3/$t0)
-     * and drops the lui $s4 out of the SetPrimarySyscallHandler delay slot.
-     *
-     * PARITY-Q201 (source form): the free delay loop counts up and threadmanListInit stores
-     * next before prev. loop.c reverses the count-up loop (i is only a counter; the original
-     * counts down to bgezl), and with that the i = 31 init no longer precedes the hoisted
-     * lui %hi("SceThreadmanDelay"): sched2 then emits lui $s4 before the freeDelays prev
-     * store and addiu $s2 after it, as in the original.
-     */
     threadmanListInit(&g_threadman.timers);
     threadmanListInit(&g_threadman.freeDelays);
     g_threadman.numFreeDelays = 0;
@@ -131,12 +111,6 @@ void _sceKernelSysTimerInit(void)
     timer = UID_CB_TO_DATA(uid, ((SceSysmemUidCB *)g_threadman.timerType), SceThreadmanTimer);
     threadmanSysClockSet32(&timer->schedule, SYSTIMER_OVF_PERIOD);
     threadmanSysClockSet32(&g_threadman.sysTimeBase, 0);
-    /*
-     * PARITY-Q197 (source order): the overflow timer is linked into the timers list
-     * before nextCompare is copied from its schedule. With the copy first, sched1's
-     * register-weight rule puts entry->prev->next = entry ahead of the nextCompare.hi
-     * store and ListAddTail's $t1/$t2/$t3 come out permuted against the original.
-     */
     threadmanListAddTail(&g_threadman.timers, &timer->link);
     g_threadman.nextCompare = timer->schedule;
 
@@ -158,10 +132,6 @@ void _sceKernelSysTimerInit(void)
     sceKernelCpuResumeIntr(intr);
 }
 
-/*
- * PARITY-Q088: The alarm re-arm adds the clamped delay directly (`schedule += delay < min ? min : delay;`) instead
- *     of reassigning delay (the original's movz into the minTimerDelay register).
- */
 /**
  * The interrupt handler of the system timer: run the expired timers.
  *
@@ -249,16 +219,6 @@ static s32 _sceKernelSysTimerIntr(s32 intrNum, SceThreadman *threadman)
     return -1;
 }
 
-/*
- * PARITY-Q050 (7957ad3): Loop shape (guarded block instead of continue / separate next cursor / head pointer walk) as
- *     the original's layout.
- * PARITY-Q051 (7957ad3): Access through a local/named pointer (the original's addressing).
- * PARITY-Q119: the schedule pointer is a local declared in the loop body, not set once before the loop. Its
- *     address is then recomputed inside the loop and hoisted only late, so the low word is read through timer
- *     (lw 0x8(timer)) and the high word through the pointer, and `move timer` fills the beq delay slot, as in
- *     the original. equiv -> exact. An assignment in the loop to a function-scope pointer matches the same way.
- *     Rejected: dropping the pointer (down), and swapping the head/schedule assignments (0).
- */
 /**
  * Insert a timer in the timer list, after the timers expiring before or at the same time.
  *
@@ -282,16 +242,6 @@ void _sceKernelInsertTimer(SceThreadmanTimer *timer)
     timer->link.prev->next = &timer->link;
 }
 
-/*
- * PARITY-Q025: Uses nextCompare volatile.
- * PARITY-Q050 (a5da7c8): Loop shape (guarded block instead of continue / separate next cursor / head pointer walk) as
- *     the original's layout.
- * PARITY-Q051 (d2ad177): Access through a local/named pointer (the original's addressing).
- * PARITY-Q120: the first schedule is read through head->next, and entry is set in the for init, not assigned
- *     before. The first timer's address and the loop cursor are then separate values, which gives the original's
- *     register assignment for the loop. equiv -> exact. Assigning `entry = head->next;` after the schedule read
- *     matches the same way; the for init is closer to natural source.
- */
 /**
  * Program the compare register of the system timer for the next timer to expire.
  *
@@ -364,9 +314,6 @@ u64 _sceKernelGetSystemTime64(void)
     return ((u64)hi << 32) + low;
 }
 
-/*
- * PARITY-Q054 (4f442e8): Comparison operand order as the original's branch operands.
- */
 /**
  * Cancel an alarm.
  *
@@ -491,7 +438,6 @@ int sceKernelReferAlarmStatus(SceUID alarmid, SceKernelAlarmInfo *info)
     alarm = UID_CB_TO_DATA(uid, g_threadman.alarmType, SceThreadmanAlarm);
     timer = UID_CB_TO_DATA(uid, ((SceSysmemUidCB *)g_threadman.timerType), SceThreadmanTimer);
     buf = &g_threadman.statusBuf.alarmInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     buf->schedule = timer->schedule;
@@ -504,9 +450,6 @@ int sceKernelReferAlarmStatus(SceUID alarmid, SceKernelAlarmInfo *info)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q042 (3b11026): Statement/store order taken from the original's store order.
- */
 /**
  * Create a virtual timer.
  *
@@ -595,9 +538,6 @@ int sceKernelDeleteVTimer(SceUID uid)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q042 (4fb02df): Statement/store order taken from the original's store order.
- */
 /**
  * Get the base of a virtual timer (the system time at which it was virtually started).
  *
@@ -646,18 +586,6 @@ int sceKernelGetVTimerBase(SceUID uid, SceKernelSysClock *base)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q072: Success path inside the then-block of a positive UID/permission check, shared error tail after it
- * (the original's layout: error return out of line at the end).
- * PARITY-Q040: Permission check as its own if with its own error return inside the UID check (the original's
- *     block count keeps the log call setup in its own block).
- * PARITY-Q080: base assigned in both arms of an if/else instead of pre-set to 0 (the original's block layout and
- *     instruction count).
- * PARITY-Q122: UID lookup failure handled first with an early return (the success path follows a jump target).
- *     The label starts a new cselib table in postreload, so the log handler address is rebuilt from the kept
- *     %hi register (lui/addiu pair) instead of being copied from the vtimerType pointer register. Q040's
- *     permission check is now its own if after the lookup check rather than nested inside it.
- */
 /**
  * Get the base of a virtual timer (the system time at which it was virtually started).
  *
@@ -701,9 +629,6 @@ SceInt64 sceKernelGetVTimerBaseWide(SceUID uid)
     return base;
 }
 
-/*
- * PARITY-Q042 (e0d596d): Statement/store order taken from the original's store order.
- */
 /**
  * Get the current time of a virtual timer.
  *
@@ -754,12 +679,6 @@ int sceKernelGetVTimerTime(SceUID uid, SceKernelSysClock *time)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q072: Success path inside the then-block of a positive UID/permission check, shared error tail after it
- * (the original's layout: error return out of line at the end).
- * PARITY-Q040: Permission check as its own if with its own error return inside the UID check (the original's
- *     block count keeps the log call setup in its own block).
- */
 /**
  * Get the current time of a virtual timer.
  *
@@ -804,11 +723,6 @@ SceInt64 sceKernelGetVTimerTimeWide(SceUID uid)
     return -1;
 }
 
-/*
- * PARITY-Q065 (0cfff40): active arm first (the original's block layout and register choice).
- * PARITY-Q088: The rescheduled expiry goes into its own `schedule` local instead of reusing `base` (separate
- *     lifetimes give the original's register assignment).
- */
 /**
  * Set the current time of a virtual timer.
  *
@@ -878,13 +792,6 @@ int sceKernelSetVTimerTime(SceUID uid, SceKernelSysClock *time)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q072: Success path inside the then-block of a positive UID/permission check, shared error tail after it
- * (the original's layout: error return out of line at the end).
- * PARITY-Q040: Permission check as its own if with its own error return inside the UID check (the original's
- *     block count keeps the log call setup in its own block).
- * PARITY-Q065 (0cfff40): active arm first (the original's block layout and register choice).
- */
 /**
  * Set the current time of a virtual timer.
  *
@@ -948,12 +855,6 @@ SceInt64 sceKernelSetVTimerTimeWide(SceUID uid, SceInt64 time)
     return -1;
 }
 
-
-/*
- * PARITY-Q054 (4f442e8): Comparison operand order as the original's branch operands.
- * PARITY-Q080 (86f7e58): ret assigned in both arms of an if/else instead of pre-set to 1 (the original
- *     materializes the active = 1 store constant separately from the return value).
- */
 /**
  * Start a virtual timer.
  *
@@ -1012,9 +913,6 @@ int sceKernelStartVTimer(SceUID uid)
     return ret;
 }
 
-/*
- * PARITY-Q054 (4f442e8): Comparison operand order as the original's branch operands.
- */
 /**
  * Stop a virtual timer.
  *
@@ -1071,11 +969,6 @@ int sceKernelStopVTimer(SceUID uid)
     return ret;
 }
 
-/*
- * PARITY-Q040: Separate ifs for the early checks: the kernel-mode handler address check is its own branch, as in
- * sceKernelSetVTimerHandlerWide.
- * PARITY-Q054 (4f442e8): Comparison operand order as the original's branch operands.
- */
 /**
  * Set the handler of a virtual timer.
  *
@@ -1153,10 +1046,6 @@ int sceKernelSetVTimerHandler(SceUID uid, SceKernelSysClock *time, SceKernelVTim
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q054 (4f442e8): Comparison operand order as the original's branch operands.
- */
 /**
  * Set the handler of a virtual timer.
  *
@@ -1233,9 +1122,6 @@ int sceKernelSetVTimerHandlerWide(SceUID uid, SceInt64 time, SceKernelVTimerHand
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q054 (4f442e8): Comparison operand order as the original's branch operands.
- */
 /**
  * Cancel the handler of a virtual timer.
  *
@@ -1326,7 +1212,6 @@ int sceKernelReferVTimerStatus(SceUID uid, SceKernelVTimerInfo *info)
 
     vtimer = UID_CB_TO_DATA(cb, g_threadman.vtimerType, SceThreadmanVTimer);
     buf = &g_threadman.statusBuf.vtimerInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (cb->name != NULL)
@@ -1406,11 +1291,6 @@ int sceKernelSysClock2USec(SceKernelSysClock *clock, unsigned int *low, unsigned
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q041 (c572844): Checks combined in one condition / merged identical error checks: the original shares one
- *     branch.
- */
 /**
  * Convert a system clock value to seconds and microseconds.
  *
@@ -1443,9 +1323,6 @@ int sceKernelSysClock2USecWide(SceInt64 clock, unsigned int *low, unsigned int *
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q042 (e0d596d): Statement/store order taken from the original's store order.
- */
 /**
  * Get the system time.
  *
@@ -1478,9 +1355,6 @@ int sceKernelGetSystemTime(SceKernelSysClock *time)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q069 (57a9a84): K1 shifted and restored around the read, as the original.
- */
 /**
  * Get the system time.
  *
@@ -1577,9 +1451,6 @@ SceUID sceKernelSetAlarm(SceUInt clock, SceKernelAlarmHandler handler, void *com
     return uid;
 }
 
-/*
- * PARITY-Q054 (fa733b6): Comparison operand order as the original's branch operands.
- */
 /**
  * Set an alarm.
  *
@@ -1610,28 +1481,6 @@ SceUID sceKernelSetSysClockAlarm(SceKernelSysClock *clock, SceKernelAlarmHandler
     return uid;
 }
 
-/*
- * PARITY-Q043 (71496bf): Struct fields filled in struct order (the original's store order).
- * PARITY-Q044 (71496bf): Register copy cb of the UID control block (the original does not reload the address-taken
- *     uid from the stack).
- */
-/*
- * PARITY-Q097: Both out-of-memory exits share one return through a label, the sceKernelCreateUID success branching
- *     forward to `created` (MATCHING FORM, not believed to be the original's literal source). Gives the original's layout: one
- *     shared out-of-line `lui/j/ori` error block, the CreateUID failure as `bnel $v0` to it and the success path
- *     falling through to `j` back into the main path; with separate returns the error block was duplicated and the
- *     return value went through $v1. equiv -> sched, wsim +0.075, 1 up / 0 down (remaining: sched1 order of the
- *     timerType load after the free-list unlink). Same output: the CreateUID test inside a plain else block.
- *     Shared label with the success test as `!= SCE_ERROR_OK` goto (label in either arm or at the end): +0.040, still
- *     equiv (CreateUID success branches back instead of falling through).
- * PARITY-Q127: delay is computed before timer (the two UID_CB_TO_DATA lines swapped): the timerType load of the
- *     data pointers now follows the clock->low load as in the original. wsim +0.011, csim +0.058, still sched,
- *     1 up / 0 down. Rejected: schedule copy right after timer (down), field-wise copy (down), uid computed before the
- *     unlink (down). Residue: the free-list path's timerType load (sched1 places it before the unlink loads).
- * PARITY-Q159: g_threadman.timerType is an s32 cast to SceSysmemUidCB * at each use (threadman_int.h), so its
- *     load conflicts with the s32 numFreeDelays store and stays after it, as in the original (fixes the Q127 residue).
- *     User-approved type-pun exception (19:03 PT 2026-10-27): the s32 alias set is what gives the original load order here.
- */
 /**
  * Start a delay timer.
  *
@@ -1680,10 +1529,6 @@ nomem:
     return cb->uid;
 }
 
-/*
- * PARITY-Q073: The system time read into a local before the schedule is loaded (the original calls
- * _sceKernelGetSystemTime64 first).
- */
 /**
  * Cancel a delay timer.
  *

@@ -44,24 +44,6 @@ SceSysmemUidLookupFunc g_MutexFuncs[] = {
     { 0, NULL }
 };
 
-/*
- * PARITY-Q037 (cf293fa): UID attr | (k1 >> 31) passed to sceKernelCreateUID, as the original computes it.
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q051 (173e6b7): Access through a local/named pointer (the original's addressing).
- * PARITY-Q079 (a72237c): memcpy() destination named through g_threadman, not the option local (the original
- *     re-derives that address from the %hi part).
- * PARITY-Q085: Creation failure returns through its own resume/return tail (success path dedented).
- * PARITY-Q087: the new UID kept in its own `id` local instead of reusing the CreateUID status. csim only, still equiv
- *     (intr is still spilled to the stack).
- * PARITY-Q123: option ceilingPriority cleared before size, and lockCount set before initCount. With this order the
- *     scheduler emits the original's store order (size, then ceilingPriority; initCount, then lockCount). wsim
- *     only, still equiv (intr is still spilled).
- */
-/*
- * PARITY-Q144: the mutex data pointer is computed before the wait queue's, and the uid is stored last (after
- *     owner, initCount, lockCount). The original loads the mutex type's size first and stores initCount after
- *     the uid; GCC's scheduler reverses both relative to the source order. Plain C.
- */
 /**
  * Create a mutex.
  *
@@ -201,10 +183,6 @@ s32 sceKernelDeleteMutex(SceUID mutexId)
 }
 
 /*
- * PARITY-Q065: Guard and arm shape taken from the original's layout (positive priority-ceiling guard, plain
- *     add in the else arm).
- */
-/*
  * Make thread the owner of a mutex with the lock count count, raising the priority of the thread to the
  * ceiling priority of the mutex if needed.
  */
@@ -235,11 +213,6 @@ static void _sceKernelMutexLock(SceSysmemUidCB *uid, SceThreadmanThread *thread,
         threadmanListAddTail(&thread->ownedMutexes, &mutex->ownerLink);
 }
 
-/*
- * PARITY-Q042 (1d26f02): Statement/store order taken from the original's store order.
- * PARITY-Q050 (1d26f02): Loop shape (guarded block instead of continue / separate next cursor / head pointer walk) as
- *     the original's layout.
- */
 /**
  * Release the mutexes owned by an exiting thread: the mutexes with SCE_THREADMAN_MUTEX_ATTR_KEEP_ON_EXIT stay
  * locked (their owner becomes SCE_THREADMAN_MUTEX_OWNER_EXITED), the others are unlocked and given to their
@@ -284,13 +257,6 @@ void _sceKernelMutexReleaseOwned(SceThreadmanThread *thread)
     }
 }
 
-/*
- * PARITY-Q046 (1598082): Object pointer derived before waitQ (the original loads the object's type word first).
- * PARITY-Q051: curThread read into a local after the mutex/waitQ pointers (the original loads it in the delay
- *     slot of the count check, before the owner test).
- * PARITY-Q083: still-locked case as `goto end` (goto prediction: the original's block frequencies, hence its $s1/$s2
- *     allocation).
- */
 /**
  * Unlock a mutex owned by the current thread. When its lock count reaches 0, the mutex is given to the first
  * waiting thread, if any.
@@ -364,10 +330,6 @@ s32 sceKernelUnlockMutex(SceUID mutexId, s32 unlockCount)
     /* Give the mutex to the first waiting thread. */
     for (thread = (SceThreadmanThread *)waitQ->waitList.next;
          thread != (SceThreadmanThread *)&waitQ->waitList; thread = (SceThreadmanThread *)thread->link.next) {
-        /*
-         * PARITY-Q015: skipUserThreads is predicted false so the skip test's block layout matches
-         * the original
-         */
         if (__builtin_expect(g_threadman.skipUserThreads != 0, 0)
             && (THREADMAN_IS_USER_THREAD(thread) || (thread->attr & SCE_THREADMAN_THREAD_ATTR_UNK_08000000)))
             continue;
@@ -413,9 +375,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelLockMutex, _sceKernelLockMutex, 0);
 // Subroutine sceKernelLockMutexCB - Address 0x00006A74
 THREADMAN_WITH_CALLBACKS_THUNK(sceKernelLockMutexCB, _sceKernelLockMutex, 1);
 
-/*
- * PARITY-Q056 (c3b7a81): Must-wait priority checks as if / else if (the original's branch chain).
- */
 // Subroutine sub_00006A7C - Address 0x00006A7C
 static s32 __attribute__((used)) _sceKernelLockMutex(SceUID mutexId, s32 count, SceUInt *timeout)
 {
@@ -483,10 +442,6 @@ static s32 __attribute__((used)) _sceKernelLockMutex(SceUID mutexId, s32 count, 
             pspSetK1(oldK1);
             return SCE_ERROR_KERNEL_MUTEX_RECURSIVE_NOT_ALLOWED;
         }
-        /*
-         * PARITY-Q177: The new lock count is accumulated in count itself (no separate newCount): the original
-         *     keeps it in count's register ($s5) across the overflow check and store. Whole function exact.
-         */
         count += mutex->lockCount;
         if (count < 0) {
             sceKernelCpuResumeIntr(intr);
@@ -517,10 +472,6 @@ static s32 __attribute__((used)) _sceKernelLockMutex(SceUID mutexId, s32 count, 
         if (waitQ->numWaitThreads > 0) {
             for (waiter = (SceThreadmanThread *)waitQ->waitList.next;
                  waiter != (SceThreadmanThread *)&waitQ->waitList; waiter = (SceThreadmanThread *)waiter->link.next) {
-                /*
-                 * PARITY-Q015: skipUserThreads is predicted false so the skip test's block layout
-                 * matches the original
-                 */
                 if (__builtin_expect(g_threadman.skipUserThreads != 0, 0)
                     && (THREADMAN_IS_USER_THREAD(waiter) || (waiter->attr & SCE_THREADMAN_THREAD_ATTR_UNK_08000000)))
                     continue;
@@ -546,9 +497,6 @@ static s32 __attribute__((used)) _sceKernelLockMutex(SceUID mutexId, s32 count, 
     return status;
 }
 
-/*
- * PARITY-Q042 (096181d): Statement/store order taken from the original's store order.
- */
 /**
  * Lock a mutex without waiting.
  *
@@ -736,7 +684,6 @@ s32 sceKernelReferMutexStatus(SceUID mutexId, SceKernelMutexInfo *pInfo)
     mutex = UID_CB_TO_DATA(uid, g_threadman.mutexType, SceThreadmanMutex);
     waitQ = UID_CB_TO_DATA(uid, g_threadman.waitQType, SceThreadmanWaitQ);
     buf = &g_threadman.statusBuf.mutexInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (uid->name != NULL)
@@ -773,14 +720,6 @@ s32 _sceKernelMutexInit(void)
 /*
  * Unlock a mutex (lock count 0, no owner) and remove it from the owned mutexes of its owner, whose priority is
  * lowered back to the ceiling priority of the mutexes it still owns, or to its base priority.
- */
-/*
- * PARITY-Q048 (fe568a5): Value read once into a local (the original keeps it in one register).
- * PARITY-Q049 (67a73b6): If/else statements instead of ternaries (the original branches, no movz/movn).
- * PARITY-Q057 (a5007fb): The first owned mutex's UID CB computed into uid before UID_CB_TO_DATA (the original's
- *     order).
- * PARITY-Q065 (67a73b6): Guard and arm shape taken from the original's layout (wait arm first, positive guards, addr
- *     != NULL block).
  */
 // Subroutine sub_00007480 - Address 0x00007480
 static void _sceKernelMutexUnlock(SceSysmemUidCB *uid)
@@ -854,10 +793,6 @@ static s32 _sceKernelMutexWakeupWaiters(SceSysmemUidCB *uid, SceSysmemUidCB *uid
 
     for (thread = (SceThreadmanThread *)waitQ->waitList.next;
          thread != (SceThreadmanThread *)&waitQ->waitList; thread = (SceThreadmanThread *)thread->link.next) {
-        /*
-         * PARITY-Q015: skipUserThreads is predicted false so the skip test's block layout matches the
-         * original
-         */
         if (__builtin_expect(g_threadman.skipUserThreads != 0, 0)
             && (THREADMAN_IS_USER_THREAD(thread) || (thread->attr & SCE_THREADMAN_THREAD_ATTR_UNK_08000000)))
             continue;

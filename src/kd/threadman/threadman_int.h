@@ -59,7 +59,6 @@ typedef struct SceThreadmanListEntry {
  * interruptman, exceptionman; survey33/ctc0zero.py). common/cop0.h's pspCop0CtrlSet() only takes a register ("r"),
  * which makes the compiler materialize 0 in a register (often a callee-saved one) first.
  */
-/* PARITY-Q009: ctc0 that takes $zero directly ("dJ" + %z), as all 7 original sites; uses grep threadmanCop0CtrlSet */
 static inline void threadmanCop0CtrlSet(int reg, int val)
 {
     asm("ctc0 %z0, $%1" : : "dJ" (val), "ri" (reg));
@@ -69,10 +68,6 @@ static inline void threadmanCop0CtrlSet(int reg, int val)
  * COP0 control register read in program order (a volatile asm). common/cop0.h's pspCop0CtrlGet() is non-volatile,
  * so GCC schedules the cfc0 above earlier stores/branches; in the original the reads stay where the source has them
  * (e.g. sub_00002944: the context stores, then `cfc0 BadVaddr`).
- */
-/*
- * PARITY-Q011: volatile cfc0 for the non-interrupt COP0 reads (EXC_TABLE, FPU owner, profiler base): the original
- * keeps them in source order
  */
 static inline s32 threadmanCop0CtrlGet(int reg)
 {
@@ -90,10 +85,6 @@ static inline s32 threadmanCop0CtrlGet(int reg)
  * Why not C: C has no way to read a COP0 register, so an asm is unavoidable; and common/cop0.h's pspCop0StateGet()
  * is a non-volatile asm, which GCC is free to sink below the attr test to the first use of the value. Only a
  * volatile asm stays where the source puts it.
- */
-/*
- * PARITY-Q185 (user-approved inline asm, 19:03 PT 2026-10-27): volatile mfc0 for the Status read in
- * sceKernelChangeCurrentThreadAttr; uses grep threadmanCop0StateGet
  */
 static inline s32 threadmanCop0StateGet(int reg)
 {
@@ -113,17 +104,12 @@ static inline s32 threadmanCop0StateGet(int reg)
  * its result a second register ($t6 read, $t5 or-result/write); the original uses $v0 for all three instructions.
  * Keeping the three in one asm with one early-clobber operand is the only way to tie them to one register.
  */
-/*
- * PARITY-Q184 (user-approved inline asm, 19:03 PT 2026-10-27): single-asm mfc0/ori/mtc0 Cause read-modify-write in
- * sub_00000FE4; uses grep threadmanCop0StateOr
- */
 #define threadmanCop0StateOr(reg, imm) do { \
     s32 _v; \
     asm volatile ("mfc0 %0, $%1\n\tori %0, %0, %2\n\tmtc0 %0, $%1" : "=&r" (_v) : "i" (reg), "i" (imm)); \
 } while (0)
 
 /* Read $gp in program order (a volatile asm, like common/registers.h's pspGetSp()). */
-/* PARITY-Q010: volatile $gp read: the original reads $gp in program order; uses grep threadmanGetGp */
 static inline u32 threadmanGetGp(void)
 {
     u32 gp;
@@ -135,10 +121,6 @@ static inline u32 threadmanGetGp(void)
  * An address as a segment (top 3 bits) and an offset in it. The profiler getters build the address of the profiler
  * registers in segment 2 (0x5C400000) with it: 6.60 has `lui rX, 0x4000` before the mode check and
  * `ins rX, rY(0xBC400000), 0, 29` after it, a bit-field insertion that GCC does not fold across blocks.
- */
-/*
- * PARITY-Q006: segment/offset bit-field union: reproduces the original's `lui 0x4000` + `ins ...,0,29` profiler
- * address build
  */
 typedef union {
     u32 addr;
@@ -159,7 +141,6 @@ typedef union {
  * mtie there is followed by exactly 8 nops, which the compiler never emits (sysmem's 46 compiled mtie have
  * at most 1 nop); the same mtie + nop runs are in hand-written code (interruptman, usersystemlib).
  */
-/* PARITY-Q013: mfic/mtic followed by exactly 8 nops, as the original (the compiler never emits the nop runs) */
 static inline s32 threadmanSuspendIntrSync(void)
 {
     s32 intr;
@@ -176,7 +157,6 @@ static inline void threadmanResumeIntrSync(s32 intr)
 }
 
 /** The bit of a priority in g_threadman.readyBitmap[THREADMAN_READY_INDEX(priority)] (a rotation of 0x80000000). */
-/* PARITY-Q034: ready bit as a rotation with % 32, the form GCC turns into the original's rotr */
 #define THREADMAN_READY_BIT(prio)           ((0x80000000 >> ((prio) % 32)) | (0x80000000 << (32 - (prio) % 32)))
 
 /** A thread is deleted when less than this many bytes are left on its stack. */
@@ -219,8 +199,6 @@ static inline void threadmanResumeIntrSync(s32 intr)
 
 /**
  * Initialize the circular list head as empty.
- *
- * PARITY-Q201 (source form): next is stored before prev (see _sceKernelSysTimerInit).
  */
 static inline void threadmanListInit(SceThreadmanListEntry *head)
 {
@@ -237,13 +215,6 @@ static inline void threadmanListAddTail(SceThreadmanListEntry *head, SceThreadma
     entry->prev->next = entry;
 }
 
-/*
- * PARITY-Q165: A list head seen as its own record type, used only for the suspended-thread add in
- * sub_00014124 (user-approved). Its accesses are in a different alias set from SceThreadmanListEntry's,
- * which reproduces the original's store order there (head->prev and entry->next scheduled as in the original
- * build). Applied to the suspendedThreads field itself, it regresses the four other adds of that list
- * (they keep the entry type), so the type is used through a cast in that one function only.
- */
 /** A circular list head (its own type: not a list entry, but linked to like one). */
 typedef struct {
     /** The first entry (the head itself if the list is empty). */
@@ -318,26 +289,14 @@ typedef void (*SceThreadmanDeadThreadHandler)(SceUID thid, SceThreadmanContext *
 typedef struct {
     u32 unk0[16]; // 0
     /** The TLS pool blocks of the thread, indexed by the slot of their pool. */
-    /*
-     * PARITY-Q026: u32 words (alias set of SceSize): the blockSize load stays after the tls store as in the
-     * original
-     */
     u32 tls[16]; // 64
     u32 unk128[16]; // 128
     /** The UID of the thread. */
     SceUID threadId; // 192
     /** Set while the thread dispatch is suspended (sceKernelSuspendDispatchThread()), for user threads. */
-    /*
-     * PARITY-Q124: wrapped in a union (as Q070): the union access gives alias set 0, so the store conflicts with
-     * the thread->context load and sub_00013E80 reloads the context as the original does
-     */
     union {
         u32 dispatchSuspended;
     }; // 196
-    /*
-     * PARITY-Q141: k0 stackLow typed u8 * (not void *): the store in sceKernelStartThread then has its own alias
-     *   set instead of sharing the void * one with the thread's stack fields.
-     */
     /** The lowest address of the stack of the thread. */
     u8 *stackLow; // 200
     u32 unk204[11]; // 204
@@ -448,7 +407,6 @@ typedef struct SceThreadmanThread {
     /** The saved thread context. */
     SceThreadmanContext *context; // 28
     /** The VFPU context of the thread (allocated from the threadman heap, NULL if the thread does not use the VFPU). */
-    /* PARITY-Q027: void * (vfpuContext, syscallFrame): the alias-set reloads of the original in sub_000180AC */
     void *vfpuContext; // 32
     /** The register frame of the current syscall (NULL when none). */
     void *syscallFrame; // 36
@@ -479,10 +437,6 @@ typedef struct SceThreadmanThread {
     /**
      * Wait type specific data (for semaphores: the requested count; for event flags: the bit pattern,
      * the wait mode and the address receiving the matched pattern).
-     */
-    /*
-     * PARITY-Q070: wrapped in a union (the original reuses one field per wait type); the union access gives alias set 0,
-     * which the original's scheduling of the wait-data stores/loads needs
      */
     union {
         s32 waitData[6];
@@ -522,10 +476,6 @@ typedef struct SceThreadmanThread {
     s16 basePriority; // 186
     /** The highest ceiling priority of the mutexes the thread owns (0x7F when none). */
     s32 mutexPriority; // 188
-    /*
-     * PARITY-Q142: entry typed void * (threadman never calls it, only loads it into EPC): the load then shares
-     *   the void * alias set, so sceKernelReferThreadStatus reads it at the original's position.
-     */
     /** The entry point of the thread. */
     void *entry; // 192
     /** The size of the (user or kernel) stack of the thread. */
@@ -778,22 +728,12 @@ static inline u64 threadmanSysClockGet(SceKernelSysClock *clock)
 }
 
 /** Set the system clock clock to the 64-bit value value. */
-/*
- * PARITY-Q007: clock setter stores hi then low through a volatile pointer (the original's store order); pointer-
- * taking accessors
- */
 static inline void threadmanSysClockSet(volatile SceKernelSysClock *clock, u64 value)
 {
     clock->hi = (u32)(value >> 32);
     clock->low = (u32)value;
 }
 
-/*
- * PARITY-Q161: A separate 32-bit setter (hi stored as 0, low from a u32) for the 32-bit constant sets. Through the
- *     u64 threadmanSysClockSet() the 64-bit constant SYSTIMER_OVF_PERIOD leaves a dead `li $v1, 0` (its high word)
- *     in _sceKernelSysTimerInit, which the original does not have. Used for every constant set (SysTimerInit x2,
- *     the two zero clears in timer.c); the zero clears are unchanged.
- */
 /** Set a SceKernelSysClock to a 32-bit value. */
 static inline void threadmanSysClockSet32(volatile SceKernelSysClock *clock, u32 value)
 {
@@ -946,16 +886,6 @@ typedef struct {
  * on MIPS, and it would set the unused argument registers), so the thunk is written as top-level assembly.
  * The common function takes only its real arguments and reads $t3 with threadmanGetWithCallbacks().
  */
-/*
- * PARITY-Q003: the Wait and WaitCB entry points are `j impl; addiu $t3,$zero,N` thunks in the original (top-level
- * asm); all uses grep THREADMAN_WITH_CALLBACKS_THUNK
- */
-/*
- * PARITY-Q186: each thunk is put in its own `.text.<name>` section (pushsection/popsection) instead of `.text`. The
- * matching build compiles with -ffunction-sections (one gas fixup chain per function, which is what reproduces the
- * HI16/LO16 order of the original relocation stream); a thunk left in `.text` would be linked before all the function
- * sections of its object, moving it away from its place between the C functions.
- */
 #define THREADMAN_WITH_CALLBACKS_THUNK(name, impl, withCallbacks) \
     asm(".pushsection .text." #name ", \"ax\", @progbits\n" \
         ".align 2\n" \
@@ -977,18 +907,12 @@ typedef struct {
  * after the load of the new value and before everything that follows (no interblock motion), which is what volatile
  * asm gives (registers.h pspSetGp() is non-volatile, so GCC hoists the $gp read into an earlier block).
  */
-/* PARITY-Q005: volatile $gp save+switch kept together after the new value's load, as in the original handler calls */
-/*
- * PARITY-Q190 (trick): memory clobber on the $gp switch: the compiler may not keep memory values in registers
- *     across it, so _sceKernelFreeThreadKTLS reloads the destructor after the switch (lw $v1,0xC($s2) after
- *     move $gp,$v0) as the original does. The alarm/vtimer handler calls are unchanged.
- */
 static inline u32 threadmanSwapGp(u32 gp)
 {
     u32 oldGp;
 
     asm volatile("move %0, $gp" : "=r" (oldGp));
-    asm volatile("move $gp, %0" : : "r" (gp) : "memory"); /* PARITY-Q190: memory clobber */
+    asm volatile("move $gp, %0" : : "r" (gp) : "memory");
     return oldGp;
 }
 
@@ -998,11 +922,6 @@ static inline u32 threadmanSwapGp(u32 gp)
  * is a full scheduling barrier (every callee save, argument copy and argument spill is before it, every body
  * instruction after it, including the k1/cfc0 entry checks that GCC otherwise moves into the prologue). Only a
  * volatile asm gives that: a C parameter in $t3 is an ordinary argument copy that the scheduler moves freely.
- * See threadman-deviations.md section 4 (assembly usage).
- */
-/*
- * PARITY-Q004: volatile read of $t3: in all 12 common wait functions the original's `move rX,$t3` is a full
- * scheduling barrier
  */
 static inline s32 threadmanGetWithCallbacks(void)
 {
@@ -1020,7 +939,6 @@ static inline s32 threadmanGetWithCallbacks(void)
  * mode caller always has it.
  */
 /** Check whether the caller may do the operations perm (SCE_THREADMAN_UID_ATTR_*) on uid (always in kernel mode). */
-/* PARITY-Q033: permission check as an inline function (the original's branch shape) */
 static inline u32 threadmanUidPermOk(SceSysmemUidCB *uid, u32 perm)
 {
     u32 ok = uid->attr & perm;
@@ -1032,7 +950,7 @@ static inline u32 threadmanUidPermOk(SceSysmemUidCB *uid, u32 perm)
 
 #define THREADMAN_UID_PERM_OK(uid, perm) threadmanUidPermOk((SceSysmemUidCB *)(uid), (perm))
 
-/* THREADMAN_UID_PERM_OK with the caller mode (pspK1IsUserMode()) already read. PARITY-Q076 */
+/* THREADMAN_UID_PERM_OK with the caller mode (pspK1IsUserMode()) already read. */
 static inline u32 threadmanUidPermOkMode(SceSysmemUidCB *uid, u32 perm, u32 userMode)
 {
     u32 ok = uid->attr & perm;
@@ -1043,10 +961,6 @@ static inline u32 threadmanUidPermOkMode(SceSysmemUidCB *uid, u32 perm, u32 user
 }
 
 /* Copy a status structure to the caller's buffer, truncated to the smaller of both sizes. */
-/*
- * PARITY-Q018: src passed as an address expression so the size is read through a constant address, as the
- * original; uses grep THREADMAN_COPY_STATUS
- */
 #define THREADMAN_COPY_STATUS(dst, src) \
     memcpy((dst), (src), ((src)->size < (dst)->size) ? (src)->size : (dst)->size)
 
@@ -1287,10 +1201,8 @@ typedef struct {
     /** The system time of the last thread switch. */
     SceKernelSysClock lastSwitchClock; // 112
     /** The 64-bit system time at the last system timer overflow (its upper 32 bits). */
-    /* PARITY-Q024: volatile: _sceKernelGetSystemTime64 loads it in source order as the original */
     volatile SceKernelSysClock sysTimeBase; // 120 (volatile: updated by the system timer interrupt; read without interrupts disabled in _sceKernelGetSystemTime64)
     /** The value programmed in the compare register of the system timer. */
-    /* PARITY-Q025: volatile: the original's lw/sw/lw/sw copy in _sceKernelSysTimerIntr */
     volatile SceKernelSysClock nextCompare; // 128
     /** Bitmap of the non-empty ready queues. */
     u32 readyBitmap[4]; // 136
@@ -1334,16 +1246,6 @@ typedef struct {
     SceSysmemUidCB *threadEventHandlerType; // 1268
     /** The "Callback" UID type. */
     SceSysmemUidCB *callbackType; // 1272
-    /*
-     * PARITY-Q159: Integer field (cast to SceSysmemUidCB * at each use) instead of a pointer: its loads share the s32
-     *     alias set, so the scheduler keeps them after int stores to g_threadman (sub_00010FAC: after the
-     *     numFreeDelays decrement), as in the original.
-     *     USER-APPROVED TYPE-PUN EXCEPTION (19:03 PT 2026-10-27): kept although it is a pointer held in an integer.
-     *     Why: under -fstrict-aliasing a pointer-typed field gets its own alias set, and sched2 then hoists the
-     *     free-list path's timerType load above the s32 numFreeDelays store; only the s32 alias set gives the original
-     *     load order in sub_00010FAC (exact with it, sched 0.988 without it). See threadman-deviations.md
-     *     "Approved exceptions".
-     */
     /** The "Timer" UID type (the base type of the delay timers, the alarms and the virtual timers). */
     s32 timerType; // 1276
     /** The "Delay" UID type (internal timers, used by timeouts and thread delays). */
@@ -1425,7 +1327,6 @@ typedef struct {
     u64 (*getSystemTime)(void); // 2048
 } SceThreadman; // size: 2052
 
-/* PARITY-Q016: see threadman.c: the aligned declaration is for threadman.c only */
 #ifdef THREADMAN_C
 /* threadman.c defines it on a data cache line (64 bytes); declared here with the same alignment for its inlines. */
 extern SceThreadman g_threadman __attribute__((aligned(64)));
@@ -1436,11 +1337,6 @@ extern SceThreadman g_threadman;
 /* Interrupt context check (the threadman reads the COP0 control register directly). */
 #define THREADMAN_IS_INTR_CONTEXT() (pspCop0CtrlGet(COP0_CTRL_IS_INTERRUPT) != 0)
 
-/*
- * PARITY-Q143: a static inline rather than a macro (sceKernelCreateMutex, its only user). The inline copies
- * priority into its own pseudo, which changes the allocation ranking: $fp then holds name (a0) and the s-registers
- * follow the original order (equiv -> sched, 156 -> 155 instructions). Residue: two load/shift pairs swapped. Plain C.
- */
 /** Check whether prio is a valid thread priority for the caller (8 - 119 in user mode, 1 - 126 in kernel mode). */
 static inline s32 THREADMAN_IS_VALID_PRIORITY(s32 prio)
 {
@@ -1453,18 +1349,10 @@ static inline s32 THREADMAN_IS_VALID_PRIORITY(s32 prio)
  * __builtin_expect: with it, the layout is the same but the call blocks get a lower frequency, which changes
  * the register allocation of the values passed to the handler.
  */
-/*
- * PARITY-Q029: log hook passes __builtin_frame_address(0) (the original's `move $a1,$fp`); handler check expected
- * to fail, calls out of line
- */
 #define THREADMAN_LOG(eventId, numArgs, ...) \
     if (g_threadman.logHandler != NULL) \
         g_threadman.logHandler(eventId, __builtin_frame_address(0), numArgs, ##__VA_ARGS__)
 
-
-/*
- * PARITY-Q042 (dae0923): Statement/store order taken from the original's store order.
- */
 /** Add a thread at the end of the ready queue of its priority (see sub_000127D0()). */
 static inline void threadmanReadyQueueAdd(SceThreadmanThread *thread)
 {
@@ -1520,10 +1408,6 @@ static inline void threadmanReadyQueueRemove(SceThreadmanThread *thread, s32 pri
     threadmanListRemove(&thread->link);
 }
 
-/*
- * PARITY-Q089: threadmanProfilerPause()/threadmanProfilerResume() jump to the profiler code with a goto after the
- * no-profiler return: the original places both profiler blocks of sub_00000FE4 out of line, after the return.
- */
 /** Pause the hardware profiler, if one is in use (it must not count the thread switch). */
 static inline void threadmanProfilerPause(void)
 {
@@ -1565,14 +1449,12 @@ resume:
  * (sceKernelStartThread, sceKernelGetThreadmanIdList, ThreadManForUser_28BFD974, the MsgPipe senders and
  * receivers) do `and rd, k1, mask`, while the static-size checks do `and rd, mask, k1`.
  */
-/* PARITY-Q017: k1 & mask operand order of all 7 dynamic-size buffer checks of the original */
 static inline int threadmanK1DynBufOk(const void *ptr, int size)
 {
     return ((pspGetK1() & (((int)ptr + size) | (int)ptr | size)) >= 0);
 }
 
 /** Check whether the calling application was compiled with an SDK newer than version. */
-/* PARITY-Q035: a macro with a signed compare: the original's slt, constant not held across the call */
 #define threadmanSdkVersionAbove(version) ((s32)sceKernelGetCompiledSdkVersion() > (s32)(version))
 
 /*
@@ -1680,9 +1562,6 @@ s32 _sceKernelTlsplInit(void);
 /** The syscall / suspend / resume handler slot of the system timer. */
 #define SYSTIMER_HANDLER_ID (0x18)
 
-/*
- * PARITY-Q054 (4f442e8): Comparison operand order as the original's branch operands.
- */
 /** Remove the active timer timer from the timer list (keeping the interrupt handler's iterator valid). */
 static inline void _sceKernelRemoveTimer(SceThreadmanTimer *timer)
 {
@@ -1737,15 +1616,10 @@ void sub_000180AC(SceSysmemUidCB *cb, SceKernelThreadKInfo *info, s32 isIntr);
 s32 sub_00017EB4(SceUID blockId, void *stackLow, SceSize stackSize, s32 (*func)(void *), void *argp);
 void sub_00017844(SceThreadmanThread *thread);
 
-/*
- * PARITY-Q065 (35fb533): Guard and arm shape taken from the original's layout (wait arm first, positive guards, addr
- *     != NULL block).
- */
 /**
  * Make a thread ready, switching to it if it has a higher priority than the current thread (the body
  * of sub_00016C48(), which sceKernelStartThread() has inlined).
  */
-/* PARITY-Q032: inline ready/preempt logic: sceKernelStartThread has sub_00016C48's body inlined in the original */
 static inline void threadmanReadyThread(SceThreadmanThread *thread, s32 intr)
 {
     s32 prio;

@@ -39,17 +39,6 @@ SceSysmemUidLookupFunc g_LwMutexFuncs[] = {
     { 0, NULL }
 };
 
-/*
- * PARITY-Q037 (cf293fa): UID attr | (k1 >> 31) passed to sceKernelCreateUID, as the original computes it.
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q041 (c823030, a9f295b): Checks combined in one condition / merged identical error checks: the original
- *     shares one branch.
- * PARITY-Q045 (7868031): The new UID kept in a local id read before the data pointer (the original's register use).
- * PARITY-Q046 (1598082): Object pointer derived before waitQ (the original loads the object's type word first).
- * PARITY-Q051 (c99ebb4): Access through a local/named pointer (the original's addressing).
- * PARITY-Q079: memcpy() destination named through g_threadman, not the opt local: the original re-derives
- *     that address from the %hi part instead of reusing the pointer that cleared opt->size.
- */
 /**
  * Create a lightweight mutex.
  *
@@ -134,9 +123,6 @@ s32 sceKernelCreateLwMutex(SceLwMutex *mutex, const char *name, u32 attr, s32 in
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q051 (ddad211): Access through a local/named pointer (the original's addressing).
- */
 /**
  * Delete a lightweight mutex. The threads waiting on it are released with SCE_ERROR_KERNEL_WAIT_DELETE.
  *
@@ -193,16 +179,6 @@ s32 sceKernelDeleteLwMutex(SceLwMutex *mutex)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q041 (d26a239): Checks combined in one condition / merged identical error checks: the original shares one
- *     branch.
- * PARITY-Q051 (a7f87d9): Access through a local/named pointer (the original's addressing).
- * PARITY-Q083: still-locked case as `goto end` (goto prediction: the original's block frequencies and layout).
- * PARITY-Q086: new owner's waitData[0] and uid read into block locals before the two stores: both are s32, so a
- *     store to the user work area may alias the thread fields and the reads stay ahead of the stores, as in the
- *     original.
- */
 /**
  * Unlock a lightweight mutex owned by the current thread. When its lock count reaches 0, the mutex is given
  * to the first waiting thread, if any.
@@ -330,13 +306,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(_sceKernelLockLwMutex, _sceKernelWaitLwMutex, 0);
 // Subroutine _sceKernelLockLwMutexCB - Address 0x00007CDC
 THREADMAN_WITH_CALLBACKS_THUNK(_sceKernelLockLwMutexCB, _sceKernelWaitLwMutex, 1);
 
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q041 (b18d693): Checks combined in one condition / merged identical error checks: the original shares one
- *     branch.
- * PARITY-Q042 (926a77b): Statement/store order taken from the original's store order.
- * PARITY-Q051 (a7f87d9): Access through a local/named pointer (the original's addressing).
- */
 // Subroutine sub_00007CE4 - Address 0x00007CE4
 static s32 __attribute__((used)) _sceKernelWaitLwMutex(SceLwMutex *mutex, s32 count, SceUInt *timeout)
 {
@@ -454,15 +423,6 @@ static s32 __attribute__((used)) _sceKernelWaitLwMutex(SceLwMutex *mutex, s32 co
     return status;
 }
 
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q041 (d26a239): Checks combined in one condition / merged identical error checks: the original shares one
- *     branch.
- * PARITY-Q042 (76fc38e): Statement/store order taken from the original's store order.
- * PARITY-Q051 (a7f87d9): Access through a local/named pointer (the original's addressing).
- * PARITY-Q085: The new-owner case returns through its own resume/return tail: cross-jumping merges it with the
- *     common tail at the call, so intr is loaded in each path as in the original.
- */
 /**
  * Lock a lightweight mutex without waiting.
  *
@@ -553,11 +513,6 @@ s32 _sceKernelTryLockLwMutex(SceLwMutex *mutex, s32 count)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q044 (f2d84ca): Register copy cb of the UID control block (the original does not reload the address-taken
- *     uid from the stack).
- * PARITY-Q049 (97fd427): If/else statements instead of ternaries (the original branches, no movz/movn).
- */
 /**
  * Get the status of a lightweight mutex.
  *
@@ -604,7 +559,6 @@ s32 sceKernelReferLwMutexStatusByID(SceUID id, SceKernelLwMutexInfo *info)
     waitQ = UID_CB_TO_DATA(cb, g_threadman.waitQType, SceThreadmanWaitQ);
     mutex = lwMutex->workarea;
     buf = &g_threadman.statusBuf.lwMutexInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (cb->name != NULL)
@@ -645,10 +599,6 @@ static s32 _sceKernelLwMutexInitialize(SceSysmemUidCB *uid, SceSysmemUidCB *uidW
     return uid->uid;
 }
 
-/*
- * PARITY-Q042 (11047a2): Statement/store order taken from the original's store order.
- * PARITY-Q051 (1b312ea): Access through a local/named pointer (the original's addressing).
- */
 // Subroutine sub_00008520 - Address 0x00008520
 static s32 _sceKernelLwMutexDelete(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc, s32 funcId, va_list ap)
 {
@@ -664,9 +614,6 @@ static s32 _sceKernelLwMutexDelete(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithF
 }
 
 /* A thread stopped waiting on the mutex: update the number of waiting threads, also in the work area. */
-/*
- * PARITY-Q051 (38fcebd): Access through a local/named pointer (the original's addressing).
- */
 // Subroutine sub_0000855C - Address 0x0000855C
 static s32 _sceKernelLwMutexEndWait(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc __attribute__((unused)),
     s32 funcId __attribute__((unused)), va_list ap __attribute__((unused)))
@@ -684,9 +631,6 @@ static s32 _sceKernelLwMutexEndWait(SceSysmemUidCB *uid, SceSysmemUidCB *uidWith
 /*
  * Give an unlocked mutex to its first waiting thread (called by the WaitQ code, for example after a waiting
  * thread was released or its priority changed). Returns 1 if a thread has to be rescheduled, 0 otherwise.
- */
-/*
- * PARITY-Q040 (1dfc604): Separate ifs for the early error checks: the original gives each check its own branch.
  */
 // Subroutine sub_000085A8 - Address 0x000085A8
 static s32 _sceKernelLwMutexWakeupWaiters(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc __attribute__((unused)),

@@ -91,11 +91,6 @@ static inline s32 _sceKernelReleaseWait(SceThreadmanThread *thread)
 }
 
 /* End the waits of all the threads waiting on uid with the wait status waitStatus. Return their number. */
-/*
- * PARITY-Q042 (7dd2985): Statement/store order taken from the original's store order.
- * PARITY-Q050 (7dd2985): Loop shape (guarded block instead of continue / separate next cursor / head pointer walk) as
- *     the original's layout.
- */
 static inline s32 _sceKernelReleaseAllWaits(SceSysmemUidCB *uid, s32 waitStatus)
 {
     s32 numReleased;
@@ -116,9 +111,6 @@ static inline s32 _sceKernelReleaseAllWaits(SceSysmemUidCB *uid, s32 waitStatus)
     return numReleased;
 }
 
-/*
- * PARITY-Q042 (3b11026): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_00000680 - Address 0x00000680
 /*
  * Make the current thread wait on uid (the wait type specific data must already be set) and switch to
@@ -172,9 +164,6 @@ s32 sub_00000680(SceSysmemUidCB *uid, s32 waitType, u32 waitAttr, SceKernelSysCl
     return thread->waitStatus;
 }
 
-/*
- * PARITY-Q042 (1db041d): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_00000858 - Address 0x00000858
 /* Make the current thread wait in the list waitList, without wait object. */
 void sub_00000858(SceThreadmanListEntry *waitList, s32 waitType)
@@ -211,9 +200,6 @@ s32 sub_00000924(SceThreadmanThread *thread)
     return _sceKernelReleaseWait(thread);
 }
 
-/*
- * PARITY-Q065: Guard and arm shape taken from the original's layout (the !dispatch arm first).
- */
 // Subroutine sub_00000A08 - Address 0x00000A08
 /*
  * End the wait of thread. If dispatch is set, the thread is made ready and a reschedule is requested,
@@ -239,9 +225,6 @@ void sub_00000A08(SceThreadmanThread *thread, s32 dispatch, s32 intr)
     }
 }
 
-/*
- * PARITY-Q051 (38fcebd): Access through a local/named pointer (the original's addressing).
- */
 // Subroutine sub_00000B08 - Address 0x00000B08
 /* End the wait of the first thread waiting on uid with the wait status waitStatus. See sub_00000A08(). */
 void sub_00000B08(SceSysmemUidCB *uid, s32 waitStatus, s32 dispatch, s32 intr)
@@ -269,10 +252,6 @@ void sub_00000BC4(SceThreadmanThread *thread)
     _sceKernelEndWait(thread);
 }
 
-/*
- * PARITY-Q023: a plain (non-inline) function so GCC 3.3 emits it at its original address (inline functions are
- * deferred to EOF)
- */
 // Subroutine sub_00000C30 - Address 0x00000C30
 /* Wake up the threads waiting on uid whose wait condition is now satisfied. Return their number. */
 s32 sub_00000C30(SceSysmemUidCB *uid)
@@ -313,9 +292,6 @@ static void sub_00000C8C(void *common)
     sceKernelCpuResumeIntr(intr);
 }
 
-/*
- * PARITY-Q039 (e85a6d8): List heads initialised with threadmanListInit (the original's store pattern).
- */
 // Subroutine sub_00000DC8 - Address 0x00000DC8
 static s32 _sceKernelWaitQInitialize(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc, s32 funcId, va_list ap)
 {
@@ -366,9 +342,6 @@ static s32 _sceKernelWaitQWakeupWaiters(SceSysmemUidCB *uid __attribute__((unuse
     return 0;
 }
 
-/*
- * PARITY-Q051 (38fcebd): Access through a local/named pointer (the original's addressing).
- */
 // Subroutine sub_00000FC4 - Address 0x00000FC4
 static s32 _sceKernelWaitQEndWait(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc,
     s32 funcId __attribute__((unused)), va_list ap __attribute__((unused)))
@@ -380,12 +353,6 @@ static s32 _sceKernelWaitQEndWait(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFu
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q114: the intr path is written first and the deferred (!intr) switch in the else branch. As for Q113,
- * -frename-registers follows insn order, so with the !intr block last the temporaries of the switch path
- * get $a1/$a2, $a3/$v1/$t0, $t1-$t4 as in the original. Same output: `if (intr) { ...; return; }` and
- * a nested `if (!dispatchSuspended)`. Residue: the deferred block's mfc0/ori/mtc0 use $t6/$t5, not $v0.
- */
 // Subroutine sub_00000FE4 - Address 0x00000FE4
 /*
  * Switch to the next thread. release is set when the current thread releases the CPU (by waiting) rather
@@ -416,7 +383,7 @@ void sub_00000FE4(s32 release, s32 intr)
         thread->waitWithCallbacks = 0;
         threadmanProfilerResume();
     } else {
-        threadmanCop0StateOr(COP0_STATE_CAUSE, 0x200); /* PARITY-Q184 */
+        threadmanCop0StateOr(COP0_STATE_CAUSE, 0x200);
         sceKernelEnableIntr(SCE_THREAD1_INT);
     }
 }

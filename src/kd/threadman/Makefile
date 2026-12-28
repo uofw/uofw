@@ -22,18 +22,18 @@ LIBS = 	-lInterruptManagerForKernel -lExceptionManagerForKernel -lSysMemForKerne
 # -g: the original was compiled with DWARF2 debug info (stripped from the PRX) by a cc1 configured for a .loc-capable
 # gas (HAVE_AS_DWARF2_DEBUG_LINE): the $LBB/$LBE block labels keep gas from filling the delay slot of a labelled
 # branch, e.g. after an inlined threadmanSysClockSet().
-# PARITY-Q028 (-ffunction-sections): one gas fixup chain per function. With the binutils-2.14 %hi/%lo pairing of the patched
+# -ffunction-sections: one gas fixup chain per function. With the binutils-2.14 %hi/%lo pairing of the patched
 # assembler (oldgcc patches/binutils-allegrex-hilo-pairing-2.14.patch) this gives the HI16/LO16 order of the
 # original's relocation stream (475/475 HI16 positions in 6.60 threadman; per-function chains fit 102 of the 172 6.60 kd
-# modules, per-object 31). Code and linked image are unchanged; the top-level asm goes to its own sections (PARITY-Q186).
+# modules, per-object 31). Code and linked image are unchanged; the top-level asm goes to its own sections.
 # -msplit-addresses: the original's compiler emitted the %hi/%lo halves of an address itself, so the lui gets its own
 # register (sub_00000858: lui $t0 / lw $a3, %lo($t0)); without it GCC 3.3 emits gas's `lw $r, sym` macro, which reuses
 # the destination register.
-# PARITY-Q028: flags reproducing the original compiler's choices (see the comment above)
+# Flags reproducing the original compiler's choices (see the comment above)
 MATCHING_CFLAGS = -O2 -G0 -g -ffunction-sections -msplit-addresses -mabi=eabi -mgp32 -mlong32 -msingle-float -fno-merge-constants -fno-optimize-sibling-calls \
 				  -frename-registers $(filter-out -fno-builtin-memset,$(BUILTINS_DISABLE)) -march=allegrex
 
-# PARITY-Q031: imports, lib.ent NID index and module data laid out as in the original
+# Imports, lib.ent NID index and module data laid out as in the original
 # MATCHING=1: the imports are linked in the layout of the original module (imports.S, see there) instead of
 # from the stub libraries.
 ifeq ($(MATCHING),1)

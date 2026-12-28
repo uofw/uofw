@@ -35,10 +35,6 @@ SceSysmemUidLookupFunc g_MbxFuncs[] = {
     { 0, NULL }
 };
 
-/*
- * PARITY-Q037 (cf293fa): UID attr | (k1 >> 31) passed to sceKernelCreateUID, as the original computes it.
- * PARITY-Q051 (17a1ee9): Access through a local/named pointer (the original's addressing).
- */
 /**
  * Create a message box.
  *
@@ -47,12 +43,6 @@ SceSysmemUidLookupFunc g_MbxFuncs[] = {
  * @param option The option parameter (can be NULL).
  *
  * @return The UID of the message box on success, < 0 on error.
- */
-/*
- * PARITY-Q085: Creation failure returns through its own resume/return tail (success path dedented).
- * PARITY-Q042: uid->uid read between the option and attr stores.
- * PARITY-Q087: the new UID kept in its own `id` local instead of reusing the CreateUID status: the shorter status
- *     lifetime gives the original's register assignment (name/status in s0, option in fp).
  */
 // Subroutine sceKernelCreateMbx - Address 0x00008650
 SceUID sceKernelCreateMbx(const char *name, SceUInt attr, SceKernelMbxOptParam *option)
@@ -140,10 +130,6 @@ int sceKernelDeleteMbx(SceUID mbxid)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q046 (93831a4): Object pointer derived before waitQ (the original loads the object's type word first).
- * PARITY-Q047 (ce8a24a): Interrupt state read raw / at the original's position.
- */
 /**
  * Send a message to a message box. If a thread is waiting on the message box, the message is directly
  * given to it, otherwise it is queued.
@@ -234,13 +220,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelReceiveMbx, _sceKernelReceiveMbx, 0);
 // Subroutine sceKernelReceiveMbxCB - Address 0x00008A70
 THREADMAN_WITH_CALLBACKS_THUNK(sceKernelReceiveMbxCB, _sceKernelReceiveMbx, 1);
 
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q041 (455e483): Checks combined in one condition / merged identical error checks: the original shares one
- *     branch.
- * PARITY-Q065 (455e483): Guard and arm shape taken from the original's layout (wait arm first, positive guards, addr
- *     != NULL block).
- */
 // Subroutine sub_00008A78 - Address 0x00008A78
 static s32 __attribute__((used)) _sceKernelReceiveMbx(SceUID mbxid, void **pmessage, SceUInt *timeout)
 {
@@ -352,11 +331,6 @@ receive:
  *
  * @return 0 on success, SCE_ERROR_KERNEL_MESSAGEBOX_NO_MESSAGE if the message box is empty, < 0 on error.
  */
-/*
- * PARITY-Q183: The message is taken inside `if (mbx->numMessages > 0)`, with the empty-box path after it. The
- *     taking path then precedes the "nomsg" block in the instruction stream, and register renaming (which picks the
- *     least recently used register, block by block in stream order) gives the original's registers.
- */
 // Subroutine sceKernelPollMbx - Address 0x00008DC0
 int sceKernelPollMbx(SceUID mbxid, void **pmessage)
 {
@@ -364,8 +338,6 @@ int sceKernelPollMbx(SceUID mbxid, void **pmessage)
     s32 intr;
     SceSysmemUidCB *uid;
     SceThreadmanMbx *mbx;
-    /* PARITY-Q187 (trick): local register variable: `last` lives in $a1 as in the original (GCC 3.3's allocator picks
-     * $a2 for it); it forces the register only, no code is added. */
     register SceKernelMsgPacket *last asm("$5");
     SceKernelMsgPacket *message;
 
@@ -391,7 +363,7 @@ int sceKernelPollMbx(SceUID mbxid, void **pmessage)
     mbx = UID_CB_TO_DATA(uid, g_threadman.mbxType, SceThreadmanMbx);
     THREADMAN_LOG(SCE_THREADMAN_LOG_POLL_MBX, 2, mbxid, pmessage);
 
-    if (mbx->numMessages > 0) { /* PARITY-Q183 */
+    if (mbx->numMessages > 0) {
         /* Take the first message. */
         last = mbx->lastMessage;
         message = last->next;
@@ -512,7 +484,6 @@ int sceKernelReferMbxStatus(SceUID mbxid, SceKernelMbxInfo *info)
     mbx = UID_CB_TO_DATA(uid, g_threadman.mbxType, SceThreadmanMbx);
     waitQ = UID_CB_TO_DATA(uid, g_threadman.waitQType, SceThreadmanWaitQ);
     buf = &g_threadman.statusBuf.mbxInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (uid->name != NULL)
@@ -544,11 +515,6 @@ s32 _sceKernelMbxInit(void)
 /*
  * Queue a message: at the end of the list (SCE_KERNEL_MBA_MSFIFO), or after the messages with a lower or
  * equal priority (SCE_KERNEL_MBA_MSPRI).
- */
-/*
- * PARITY-Q054 (96277f9): Comparison operand order as the original's branch operands.
- * PARITY-Q081 (b232876): Priority scan written as a label/goto loop, not for (;;) (the original's block layout,
- *     no loop pass rotation).
  */
 // Subroutine sub_00009338 - Address 0x00009338
 static s32 _sceKernelMbxAddMessage(SceThreadmanMbx *mbx, SceThreadmanWaitQ *waitQ, SceKernelMsgPacket *message)

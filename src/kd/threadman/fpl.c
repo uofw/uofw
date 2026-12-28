@@ -39,21 +39,6 @@ SceSysmemUidLookupFunc g_FplFuncs[] = {
     { 0, NULL }
 };
 
-/*
- * PARITY-Q037 (cf293fa): UID attr | (k1 >> 31) passed to sceKernelCreateUID, as the original computes it.
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q041 (8248a90): Checks combined in one condition / merged identical error checks: the original shares one
- *     branch.
- * PARITY-Q045 (58379bc): The new UID kept in a local id read before the data pointer (the original's register use).
- * PARITY-Q046 (1598082): Object pointer derived before waitQ (the original loads the object's type word first).
- * PARITY-Q049 (b8fea45): If/else statements instead of ternaries (the original branches, no movz/movn).
- * PARITY-Q132: links, size, then blockSize (structure offset order 12, 20, 28) after the inline-links block. The
- *     blockSize store used to come first; with this order the callee-saved assignment and the post-CreateUID
- *     schedule follow the original (equiv -> sched). Residue: two s-register swaps ($s6/$s7, $s0/$s1).
- * PARITY-Q133: option and blockId are set before blockSize, so the block fields read blockId, blockSize,
- *     numBlocks (parameter order). Same 1 up as blockSize after numBlocks or after lastFree; this grouping was
- *     taken as the most natural. Still sched (register residue as above).
- */
 /**
  * Create a fixed-length memory pool.
  *
@@ -119,12 +104,6 @@ int sceKernelCreateFpl(const char *name, int part, int attr, unsigned int size, 
     type = (attr >> 14) & 1; /* SCE_KERNEL_SMEM_High with SCE_KERNEL_FPA_HIGHMEM */
     blockSize = (size + 3) & ~3;
     if (alignment != 0) {
-        /*
-         * PARITY-Q204 (trick: branch hint): the non-power-of-two alignment error is
-         * predicted not taken; the lower frequency of its block swaps the global
-         * allocation order of two pseudos (s6/s7 as in the original). Needs the
-         * blockSize store right after size below and oldgcc 5e56552 (hilo/mult).
-         */
         if (__builtin_expect((alignment & (alignment - 1)) != 0, 0)) {
             sceKernelCpuResumeIntr(intr);
             pspSetK1(oldK1);
@@ -201,7 +180,7 @@ int sceKernelCreateFpl(const char *name, int part, int attr, unsigned int size, 
     }
     fpl->links = links;
     fpl->size = size;
-    fpl->blockSize = blockSize; /* PARITY-Q204: stored after size (original store order) */
+    fpl->blockSize = blockSize;
     fpl->option = opt;
     fpl->blockId = blockId;
     fpl->numBlocks = blocks;
@@ -285,12 +264,6 @@ THREADMAN_WITH_CALLBACKS_THUNK(sceKernelAllocateFplCB, _sceKernelAllocateFpl, 1)
 /*
  * Common part of sceKernelAllocateFpl() and sceKernelAllocateFplCB().
  * Note: the original passes withCallbacks in $t3.
- */
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q041 (e093285): Checks combined in one condition / merged identical error checks: the original shares one
- *     branch.
- * PARITY-Q046 (8f30c3a): Object pointer derived before waitQ (the original loads the object's type word first).
  */
 // Subroutine sub_0000C950 - Address 0x0000C950
 static s32 __attribute__((used)) _sceKernelAllocateFpl(SceUID uid, void **data, unsigned int *timeout)
@@ -428,11 +401,6 @@ int sceKernelTryAllocateFpl(SceUID uid, void **data)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q040 (a142225): Separate ifs for the early error checks: the original gives each check its own branch.
- * PARITY-Q041 (c823030, a9f295b): Checks combined in one condition / merged identical error checks: the original
- *     shares one branch.
- */
 /**
  * Free a block of a fixed-length memory pool. The block is given to the first waiting thread, if any.
  *
@@ -597,7 +565,6 @@ int sceKernelReferFplStatus(SceUID uid, SceKernelFplInfo *info)
     fpl = UID_CB_TO_DATA(cb, g_threadman.fplType, SceThreadmanFpl);
     waitQ = UID_CB_TO_DATA(cb, g_threadman.waitQType, SceThreadmanWaitQ);
     buf = &g_threadman.statusBuf.fplInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (cb->name != NULL)
@@ -618,9 +585,6 @@ int sceKernelReferFplStatus(SceUID uid, SceKernelFplInfo *info)
  * Put a block in the free list.
  *
  * @return 0 on success, -1 if the block is already free.
- */
-/*
- * PARITY-Q042 (60e3c5d): Statement/store order taken from the original's store order.
  */
 // Subroutine sub_0000D2E4 - Address 0x0000D2E4
 static s32 _sceKernelFplFreeBlock(SceThreadmanFpl *fpl, s32 index)
@@ -651,9 +615,6 @@ static s32 _sceKernelFplFreeBlock(SceThreadmanFpl *fpl, s32 index)
  *
  * @return 0 on success, -1 if the block is already free.
  */
-/*
- * PARITY-Q042 (60e3c5d): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_0000D338 - Address 0x0000D338
 s32 _sceKernelTlsplFreeBlock(SceThreadmanTlspl *tlspl, s32 index)
 {
@@ -683,9 +644,6 @@ s32 _sceKernelTlsplFreeBlock(SceThreadmanTlspl *tlspl, s32 index)
  *
  * @return The index of the block, or -1 if no block is free.
  */
-/*
- * PARITY-Q042 (07d0a34): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_0000D38C - Address 0x0000D38C
 static s32 _sceKernelFplAllocBlock(SceThreadmanFpl *fpl)
 {
@@ -713,9 +671,6 @@ static s32 _sceKernelFplAllocBlock(SceThreadmanFpl *fpl)
  *
  * @return The index of the block, or -1 if no block is free.
  */
-/*
- * PARITY-Q042 (07d0a34): Statement/store order taken from the original's store order.
- */
 // Subroutine sub_0000D3DC - Address 0x0000D3DC
 s32 _sceKernelTlsplAllocBlock(SceThreadmanTlspl *tlspl)
 {
@@ -742,9 +697,6 @@ s32 _sceKernelTlsplAllocBlock(SceThreadmanTlspl *tlspl)
  * Find the fixed-length memory pool using a given partition memory block.
  *
  * @return The UID of the pool, or -1 if not found.
- */
-/*
- * PARITY-Q048 (905162f, e0f7084): Value read once into a local (the original keeps it in one register).
  */
 // Subroutine sub_0000D42C - Address 0x0000D42C
 SceUID _sceKernelGetFplByBlockId(SceUID blockId)

@@ -36,12 +36,6 @@ SceSysmemUidLookupFunc g_SemaFuncs[] = {
     { 0, NULL }
 };
 
-/*
- * PARITY-Q037 (cf293fa): UID attr | (k1 >> 31) passed to sceKernelCreateUID, as the original computes it.
- * PARITY-Q085: Creation failure returns through its own resume/return tail (success path dedented).
- * PARITY-Q042: uid->uid read first, then the stores in the order that schedules as the original (option, attr,
- *     initCount, curCount, maxCount).
- */
 // Subroutine sceKernelCreateSema - Address 0x00004248
 SceUID sceKernelCreateSema(const char *name, SceUInt attr, int initVal, int maxVal, SceKernelSemaOptParam *option)
 {
@@ -124,14 +118,6 @@ int sceKernelDeleteSema(SceUID semaid)
     return SCE_ERROR_OK;
 }
 
-/*
- * PARITY-Q047 (1aca79b): Interrupt state read raw / at the original's position.
- * PARITY-Q065: Guard and arm shape taken from the original's layout (!isIntr arm first, interrupt arm last).
- * PARITY-Q077: Wake-up walk driven by the next local (`thread = next` at the top of the body, the original's
- * register use: the next pointer is the loop variable, one instruction less than walking `thread`).
- * PARITY-Q088: Overflow-count walk also runs on `next`, so `thread` lives only in the wake-up walk (the shorter
- *     lifetime gives the original's global allocation: thread in s0, next in fp; only regrename temps differ).
- */
 // Subroutine sceKernelSignalSema - Address 0x000044D8
 int sceKernelSignalSema(SceUID semaid, int signal)
 {
@@ -189,10 +175,6 @@ int sceKernelSignalSema(SceUID semaid, int signal)
     while (next != (SceThreadmanThread *)&waitQ->waitList) {
         thread = next;
         next = (SceThreadmanThread *)thread->link.next;
-        /*
-         * PARITY-Q015: skipUserThreads is predicted false so the skip test's block layout matches the
-         * original
-         */
         if (__builtin_expect(g_threadman.skipUserThreads != 0, 0)
             && (THREADMAN_IS_USER_THREAD(thread) || (thread->attr & SCE_THREADMAN_THREAD_ATTR_UNK_08000000)))
             continue;
@@ -425,9 +407,6 @@ int sceKernelCancelSema(SceUID semaid, int setCount, int *numWaitThreads)
  * Check whether a thread trying to take the semaphore has to wait even if the count is large enough, because
  * other threads are already waiting (in FIFO mode), or because a waiting thread has a higher or the same priority.
  */
-/*
- * PARITY-Q056 (c3b7a81): Must-wait priority checks as if / else if (the original's branch chain).
- */
 // Subroutine sub_00004D68 - Address 0x00004D68
 static s32 _sceKernelSemaMustWait(SceThreadmanWaitQ *waitQ)
 {
@@ -438,10 +417,6 @@ static s32 _sceKernelSemaMustWait(SceThreadmanWaitQ *waitQ)
     if (waitQ->numWaitThreads > 0) {
         for (thread = (SceThreadmanThread *)waitQ->waitList.next;
              thread != (SceThreadmanThread *)&waitQ->waitList; thread = (SceThreadmanThread *)thread->link.next) {
-            /*
-             * PARITY-Q015: skipUserThreads is predicted false so the skip test's block layout matches
-             * the original
-             */
             if (__builtin_expect(g_threadman.skipUserThreads != 0, 0)
                 && (THREADMAN_IS_USER_THREAD(thread) || (thread->attr & SCE_THREADMAN_THREAD_ATTR_UNK_08000000)))
                 continue;
@@ -489,7 +464,6 @@ int sceKernelReferSemaStatus(SceUID semaid, SceKernelSemaInfo *info)
     sema = UID_CB_TO_DATA(uid, g_threadman.semaType, SceThreadmanSema);
     waitQ = UID_CB_TO_DATA(uid, g_threadman.waitQType, SceThreadmanWaitQ);
     buf = &g_threadman.statusBuf.semaInfo;
-    /* PARITY-Q019: constant-size clear as memset: 3.3's inline store loop is the original's */
     memset(buf, 0, sizeof(*buf));
     buf->size = sizeof(*buf);
     if (uid->name != NULL)
@@ -531,10 +505,6 @@ static s32 _sceKernelSemaDelete(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc
  * Wake up the waiting threads whose request can now be satisfied (called by the WaitQ code, for example after
  * a waiting thread was released or its priority changed). Returns the number of threads woken up.
  */
-/*
- * PARITY-Q050 (4e5b0b9): Loop shape (guarded block instead of continue / separate next cursor / head pointer walk) as
- *     the original's layout.
- */
 // Subroutine sub_00005048 - Address 0x00005048
 static s32 _sceKernelSemaWakeupWaiters(SceSysmemUidCB *uid, SceSysmemUidCB *uidWithFunc __attribute__((unused)),
     s32 funcId __attribute__((unused)), va_list ap __attribute__((unused)))
@@ -555,10 +525,6 @@ static s32 _sceKernelSemaWakeupWaiters(SceSysmemUidCB *uid, SceSysmemUidCB *uidW
     while (next != (SceThreadmanThread *)&waitQ->waitList) {
         thread = next;
         next = (SceThreadmanThread *)thread->link.next;
-        /*
-         * PARITY-Q015: skipUserThreads is predicted false so the skip test's block layout matches the
-         * original
-         */
         if (__builtin_expect(g_threadman.skipUserThreads != 0, 0)
             && (THREADMAN_IS_USER_THREAD(thread) || (thread->attr & SCE_THREADMAN_THREAD_ATTR_UNK_08000000)))
             continue;
