@@ -2631,7 +2631,7 @@ tryInitPaths:
 
 // 000042c8
 s32 isofsInit() {
-    s32 driveType = sceUmdMan_driver_65E2B3E0();
+    s32 driveType = sceUmdManIsDvdDrive();
     if (driveType == 0) {
         g_isofsMgr.driveType = 1;
     } else {
