@@ -2,6 +2,9 @@
    See the file COPYING for copying permission.
 */
 
+#ifndef DMACMAN_H
+#define DMACMAN_H
+
 #include "common_header.h"
 
 typedef struct PL080_CHREGS PL080_CHREGS, *PPL080_CHREGS;
@@ -63,8 +66,8 @@ struct sceKernelDmaOperation {
     int    (* cbfunc)(struct sceKernelDmaOperation *, int, int, void *); // 16
     void    * pCookie; // 20
     u32       evpat; // 24
-    SceUShort16 uiFlag; // 28
-    short     dmaCh; // 30
+    volatile SceUShort16 uiFlag; // 28
+    volatile short dmaCh; // 30
     SceUInt   uiSrcAddr; // 32
     SceUInt   uiDestAddr; // 36
     SceUInt   uiLLI; // 40
@@ -84,4 +87,16 @@ int sceKernelDmaOpDeQueue(sceKernelDmaOperation*);
 sceKernelDmaOperation *sceKernelDmaOpAlloc(void);
 s32 sceKernelDmaOpFree(sceKernelDmaOperation*);
 int sceKernelDmaOpConcatenate(sceKernelDmaOperation*, void*);
+s32 sceKernelDmaOpSetupMemcpy(sceKernelDmaOperation *op, s32 dst, s32 src, s32 size);
+s32 sceKernelDmaOpSetupNormal(sceKernelDmaOperation *op, s32 config, u32 dst, u32 src, u32 control);
+s32 sceKernelDmaOpAllCancel(void);
+s32 sceKernelDmaOpAssignMultiple(sceKernelDmaOperation **ops, s32 num);
+s32 sceKernelDmaOpLLIConcatenate(sceKernelDmaOperation *op, PL080_LLI *lli);
+s32 sceKernelDmaSoftRequest(s32 dmac, s32 line, s32 burst, s32 last);
+s32 sceKernelDmaRegisterDdrFlush(s32 (*func)(s32));
+s32 sceKernelDmaChExclude(u32 ch, s32 exclude);
+s32 sceKernelDmaChReserve(u32 ch, s32 reserve);
+s32 sceKernelDmaOnDebugMode(void);
+s32 sceKernelDmaOpSync(sceKernelDmaOperation *op, s32 mode, u32 timeout);
 
+#endif /* DMACMAN_H */

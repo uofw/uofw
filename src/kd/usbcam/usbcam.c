@@ -3543,11 +3543,6 @@ int sceUsbbdReqCancel(struct UsbdDeviceReq *req);
 s32 sceKernelCpuSuspendIntr(void);
 void sceKernelCpuResumeIntr(s32 intr);
 
-/* Both are implemented in src/kd/dmacman/dmacman.c but neither is listed
-   by include/dmacman.h, so they are re-stated here. */
-s32 sceKernelDmaOpSetupMemcpy(sceKernelDmaOperation *op, s32 arg1, s32 arg2, s32 arg3);
-s32 sceKernelDmaOpSync(sceKernelDmaOperation *op, s32 command, u32 *timeout);
-
 /* include/lowio_ddr.h:7, include/sysmem_suspend_kernel.h:11/13 and
    include/sysmem_kernel.h:299 verbatim; none of those headers are
    included by this file. */
@@ -3912,7 +3907,7 @@ void *dmacCopy(void *dst, const void *src, int size)
     }
     if ((u32)size & 3)
         memcpy((u8 *)dst + aligned, (const u8 *)src + aligned, (u32)size & 3);
-    res = sceKernelDmaOpSync(op, 1, NULL);
+    res = sceKernelDmaOpSync(op, 1, 0);
     sceDdrFlush(1);
     if (res < 0)
         Kprintf("%serror - Fail to transrate by DMA. 0x%08x\n", "", res);
