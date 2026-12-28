@@ -1,0 +1,607 @@
+/* Copyright (C) 2011 - 2016 The uOFW team
+   See the file COPYING for copying permission.
+*/
+
+/**
+ * umdman.c
+ *    Reverse engineered sceUmdMan_driver module of the SCE PSP system.
+ *    UMD drive manager: sits above sceAta_driver (drive hardware) and below
+ *    sceUmd / isofs / umd9660. Manages drive power, media detection, drive
+ *    status, read/seek/cache requests and insert/eject callbacks.
+ * Version: 6.60
+ *
+ * Reverse engineering from scratch is in progress; functions still marked
+ * "TODO: reverse" are documented stubs. Retail reference addresses (6.60
+ * umdman.prx, .text linked at 0) are given in comments for cross-checking.
+ */
+
+#include <common_header.h>
+#include <interruptman.h>
+#include <threadman_kernel.h>
+#include <syscon.h>
+#include <clockgen.h>
+#include <lowio_gpio.h>
+#include <umdman.h>
+
+SCE_MODULE_INFO("sceUmdMan_driver",
+                SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP
+                | SCE_MODULE_ATTR_EXCLUSIVE_LOAD | SCE_MODULE_ATTR_EXCLUSIVE_START,
+                1, 5);
+SCE_SDK_VERSION(SDK_VERSION);
+
+/*
+ * Device globals (retail .bss). Virtual addresses below are
+ * 0x10000 + signed-lo of the module's `lui r,0x1` references; only their
+ * relative layout is meaningful. These will be unified into a single device
+ * context structure once the whole .bss layout has been recovered.
+ */
+static SceUID g_umdManMutex;            /* v0xA594 - driver mutex, lock count 1 */
+static s32    g_driveStatus;            /* v0xA580 - UMD drive status flags */
+static s32   *g_umdDev;                 /* v0xA4A0 - device object pointer */
+static s32    g_alarmFired;             /* v0xA3A4 - alarm "fired" flag */
+
+s32 sceUmdMan_driver_ED53D164(s32 apitype);
+
+/* ======================================================================== */
+/* Alarm handler - retail 0x9a44                                            */
+/* ======================================================================== */
+static SceUInt umdManAlarmHandler(void *common)
+{
+    s32 intr;
+
+    (void)common;
+    intr = sceKernelCpuSuspendIntr();
+    g_alarmFired = 1;
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/* ======================================================================== */
+/* Verified exports                                                         */
+/* ======================================================================== */
+
+/* 0xdabc  0x0DC8D26D - lock the driver mutex */
+s32 sceUmdMan_driver_0DC8D26D(void)
+{
+    return sceKernelLockMutex(g_umdManMutex, 1, NULL);
+}
+
+/* 0xdae4  0x9F106F73 - try to lock the driver mutex */
+s32 sceUmdMan_driver_9F106F73(void)
+{
+    return sceKernelTryLockMutex(g_umdManMutex, 1);
+}
+
+/* 0xdb08  0xB0A43DA7 - unlock the driver mutex */
+s32 sceUmdMan_driver_B0A43DA7(void)
+{
+    return sceKernelUnlockMutex(g_umdManMutex, 1);
+}
+
+/* 0xdb2c  0x8FF7C13A - read first word of the device object (or -1) */
+s32 sceUmdMan_driver_8FF7C13A(void)
+{
+    if (g_umdDev == NULL)
+        return -1;
+    return g_umdDev[0];
+}
+
+/* 0xdb48  0xAD723306 - test drive-status bits, returns boolean */
+s32 sceUmdMan_driver_AD723306(s32 mask)
+{
+    return (g_driveStatus & mask) != 0;
+}
+
+/* 0xdb5c  0xB89A44D1 - return the current drive-status word */
+s32 sceUmdMan_driver_B89A44D1(void)
+{
+    return g_driveStatus;
+}
+
+/* 0x9788  0x6519F8D1 - arm a one-shot alarm, clearing the "fired" flag */
+SceUID sceUmdMan_driver_6519F8D1(SceUInt usec)
+{
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    g_alarmFired = 0;
+    sceKernelCpuResumeIntr(intr);
+    return sceKernelSetAlarm(usec, umdManAlarmHandler, NULL);
+}
+
+/* 0x972c  0x709E7035 - cancel the alarm and clear the "fired" flag */
+s32 sceUmdMan_driver_709E7035(SceUID alarmId)
+{
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    g_alarmFired = 0;
+    sceKernelCpuResumeIntr(intr);
+    return sceKernelCancelAlarm(alarmId);
+}
+
+/* 0x8a4c  0xD29D7FF4 - power/reset cycle of the UMD drive, then re-init */
+s32 sceUmdMan_driver_D29D7FF4(void)
+{
+    s32 ret;
+
+    sceSysconResetDevice(2, 1);             /* assert reset on the UMD device */
+    sceClockgenLeptonClkDisable();
+    sceKernelDelayThread(10000);
+    sceSysconCtrlLeptonPower(0);            /* power off */
+    sceKernelDelayThread(10000);
+    ret = sceSysconCtrlLeptonPower(1);      /* power on */
+    if (ret < 0)
+        return ret;
+    sceKernelDelayThread(10000);
+    ret = sceClockgenLeptonClkEnable();
+    if (ret < 0)
+        return ret;
+    sceKernelDelayThread(10000);
+    ret = sceSysconResetDevice(2, 0);       /* deassert reset */
+    if (ret < 0)
+        return ret;
+    sceUmdMan_driver_ED53D164(0xB0);        /* re-init controller at apitype 0xB0 */
+    return ret;
+}
+
+/* ======================================================================== */
+/* Stubs pending reverse engineering                                        */
+/* ======================================================================== */
+
+/*
+ * 0x1f8c  0xED53D164 - UMD/ATA controller hardware bring-up:
+ *   sceSysregAtaBusClockEnable; program controller registers; enable
+ *   interrupt 6 and sub-interrupts 1..7; build command/handler tables;
+ *   initialise the request queue and start the worker thread.
+ * TODO: reverse fully.
+ */
+s32 sceUmdMan_driver_ED53D164(s32 apitype)
+{
+    (void)apitype;
+    return 0;
+}
+
+/*
+ * 0x4300 - module entry. Sets own priority to 13, reads BootFrom/InitApitype,
+ * initialises UMD drive status, creates the worker thread, event flags and
+ * mutex, and brings the drive up depending on the application/boot type.
+ * TODO: reverse fully.
+ */
+s32 module_start(SceSize argc, const void *argp)
+{
+    (void)argc;
+    (void)argp;
+    return SCE_KERNEL_RESIDENT;
+}
+
+/*
+ * 0x9ddc - called before a reboot: stops the worker thread and waits for the
+ * ATA layer to go idle.
+ * TODO: reverse fully.
+ */
+s32 module_reboot_before(SceSize argc, const void *argp)
+{
+    (void)argc;
+    (void)argp;
+    return 0;
+}
+
+/* ---- remaining exports (stubs) ---- */
+
+// 0x2148  0xf5b8ed7b  TODO: reverse
+s32 sceUmdMan_driver_F5B8ED7B(void)
+{
+    return 0;
+}
+
+// 0x2478  0xfb74b6e9  TODO: reverse
+s32 sceUmdMan_driver_FB74B6E9(void)
+{
+    return 0;
+}
+
+// 0x2944  0xaef07041  TODO: reverse
+s32 sceUmdMan_driver_AEF07041(void)
+{
+    return 0;
+}
+
+// 0x2970  0xf31d8208  TODO: reverse
+s32 sceUmdMan_driver_F31D8208(void)
+{
+    return 0;
+}
+
+// 0x2f68  0xda67b566  TODO: reverse
+s32 sceUmdMan_driver_DA67B566(void)
+{
+    return 0;
+}
+
+// 0x3510  0xcb794884  TODO: reverse
+s32 sceUmdMan_driver_CB794884(void)
+{
+    return 0;
+}
+
+// 0x35e0  0x8cfed611  TODO: reverse
+s32 sceUmdMan_driver_8CFED611(void)
+{
+    return 0;
+}
+
+// 0x365c  0xcad31025  TODO: reverse
+s32 sceUmdMan_driver_CAD31025(void)
+{
+    return 0;
+}
+
+// 0x371c  0x266580bb  TODO: reverse
+s32 sceUmdMan_driver_266580BB(void)
+{
+    return 0;
+}
+
+// 0x37a8  0x47e2b6d8  TODO: reverse
+s32 sceUmdMan_driver_47E2B6D8(void)
+{
+    return 0;
+}
+
+// 0x3810  0xd372d6f3  TODO: reverse
+s32 sceUmdMan_driver_D372D6F3(void)
+{
+    return 0;
+}
+
+// 0x38c4  0xe779ecef  TODO: reverse
+s32 sceUmdMan_driver_E779ECEF(void)
+{
+    return 0;
+}
+
+// 0x39a8  0x1ec3fd42  TODO: reverse
+s32 sceUmdMan_driver_1EC3FD42(void)
+{
+    return 0;
+}
+
+// 0x3b48  0x88162e10  TODO: reverse
+s32 sceUmdMan_driver_88162E10(void)
+{
+    return 0;
+}
+
+// 0x3d10  0x43894a44  TODO: reverse
+s32 sceUmdMan_driver_43894A44(void)
+{
+    return 0;
+}
+
+// 0x3ee4  0xf62a8245  TODO: reverse
+s32 sceUmdMan_driver_F62A8245(void)
+{
+    return 0;
+}
+
+// 0x4108  0xcadcf4e0  TODO: reverse
+s32 sceUmdMan_driver_CADCF4E0(void)
+{
+    return 0;
+}
+
+// 0x49ec  0x32fb5bb9  TODO: reverse
+s32 sceUmdMan_driver_32FB5BB9(void)
+{
+    return 0;
+}
+
+// 0x4b20  0x40be225b  TODO: reverse
+s32 sceUmdMan_driver_40BE225B(void)
+{
+    return 0;
+}
+
+// 0x4bc8  0x0d3ea203  TODO: reverse
+s32 sceUmdMan_driver_0D3EA203(void)
+{
+    return 0;
+}
+
+// 0x4c2c  0x81e5e7be  TODO: reverse
+s32 sceUmdMan_driver_81E5E7BE(void)
+{
+    return 0;
+}
+
+// 0x4c38  0xc8d137fa  TODO: reverse
+s32 sceUmdMan_driver_C8D137FA(void)
+{
+    return 0;
+}
+
+// 0x55f0  0x2cbe959b  TODO: reverse
+s32 sceUmdMan_driver_2CBE959B(void)
+{
+    return 0;
+}
+
+// 0x56f0  0x5219af31  TODO: reverse
+s32 sceUmdMan_driver_5219AF31(void)
+{
+    return 0;
+}
+
+// 0x57c8  0x1b19a313  TODO: reverse
+s32 sceUmdMan_driver_1B19A313(void)
+{
+    return 0;
+}
+
+// 0x58d0  0xe3716915  TODO: reverse
+s32 sceUmdMan_driver_E3716915(void)
+{
+    return 0;
+}
+
+// 0x5c34  0x6d17fd57  TODO: reverse
+s32 sceUmdMan_driver_6D17FD57(void)
+{
+    return 0;
+}
+
+// 0x5f1c  0x14d3381c  TODO: reverse
+s32 sceUmdMan_driver_14D3381C(void)
+{
+    return 0;
+}
+
+// 0x6058  0x8da33bbd  TODO: reverse
+s32 sceUmdMan_driver_8DA33BBD(void)
+{
+    return 0;
+}
+
+// 0x61a8  0xcc40bed8  TODO: reverse
+s32 sceUmdMan_driver_CC40BED8(void)
+{
+    return 0;
+}
+
+// 0x62a8  0xeb0841ce  TODO: reverse
+s32 sceUmdMan_driver_EB0841CE(void)
+{
+    return 0;
+}
+
+// 0x63b8  0x2c5f9a65  TODO: reverse
+s32 sceUmdMan_driver_2C5F9A65(void)
+{
+    return 0;
+}
+
+// 0x64c8  0xbd974d70  TODO: reverse
+s32 sceUmdMan_driver_BD974D70(void)
+{
+    return 0;
+}
+
+// 0x65c4  0x5ac94a3c  TODO: reverse
+s32 sceUmdMan_driver_5AC94A3C(void)
+{
+    return 0;
+}
+
+// 0x669c  0xc615d6c9  TODO: reverse
+s32 sceUmdMan_driver_C615D6C9(void)
+{
+    return 0;
+}
+
+// 0x6788  0x406e8f99  TODO: reverse
+s32 sceUmdMan_driver_406E8F99(void)
+{
+    return 0;
+}
+
+// 0x68e8  0x27c1869a  TODO: reverse
+s32 sceUmdMan_driver_27C1869A(void)
+{
+    return 0;
+}
+
+// 0x6a1c  0xeebf3121  TODO: reverse
+s32 sceUmdMan_driver_EEBF3121(void)
+{
+    return 0;
+}
+
+// 0x6af8  0x77e81350  TODO: reverse
+s32 sceUmdMan_driver_77E81350(void)
+{
+    return 0;
+}
+
+// 0x6be8  0xb01f65ce  TODO: reverse
+s32 sceUmdMan_driver_B01F65CE(void)
+{
+    return 0;
+}
+
+// 0x6ccc  0x50a22288  TODO: reverse
+s32 sceUmdMan_driver_50A22288(void)
+{
+    return 0;
+}
+
+// 0x6dc4  0x4d3f98af  TODO: reverse
+s32 sceUmdMan_driver_4D3F98AF(void)
+{
+    return 0;
+}
+
+// 0x70f8  0xf861e69b  TODO: reverse
+s32 sceUmdMan_driver_F861E69B(void)
+{
+    return 0;
+}
+
+// 0x7228  0xbeee1b85  TODO: reverse
+s32 sceUmdMan_driver_BEEE1B85(void)
+{
+    return 0;
+}
+
+// 0x7a28  0x02069e94  TODO: reverse
+s32 sceUmdMan_driver_02069E94(void)
+{
+    return 0;
+}
+
+// 0x7aa8  0x736ae133  TODO: reverse
+s32 sceUmdMan_driver_736AE133(void)
+{
+    return 0;
+}
+
+// 0x7f2c  0x7bd87f0c  TODO: reverse
+s32 sceUmdMan_driver_7BD87F0C(void)
+{
+    return 0;
+}
+
+// 0x80f8  0xa684063d  TODO: reverse
+s32 sceUmdMan_driver_A684063D(void)
+{
+    return 0;
+}
+
+// 0x87c0  0xbe985da1  TODO: reverse
+s32 sceUmdMan_driver_BE985DA1(void)
+{
+    return 0;
+}
+
+// 0x9278  0x3c8c523d  TODO: reverse (insert/eject callback registry; needs gp-swap dispatch)
+s32 sceUmdManRegisterInsertEjectUMDCallBack(s32 id, void *cb, void *cbArg)
+{
+    (void)id; (void)cb; (void)cbArg;
+    return 0;
+}
+
+// 0x935c  0xa7536109  TODO: reverse
+s32 sceUmdManUnRegisterInsertEjectUMDCallBack(s32 id)
+{
+    (void)id;
+    return 0;
+}
+
+// 0x96d8  0x4fb913a3  TODO: reverse
+s32 sceUmdMan_driver_4FB913A3(void)
+{
+    return 0;
+}
+
+// 0x9808  0x2ce918b1  TODO: reverse
+s32 sceUmdMan_driver_2CE918B1(void)
+{
+    return 0;
+}
+
+// 0xa240  0x1f9afff4  TODO: reverse
+s32 sceUmdMan_driver_1F9AFFF4(void)
+{
+    return 0;
+}
+
+// 0xa2d8  0x78287331  TODO: reverse
+s32 sceUmdMan_driver_78287331(void)
+{
+    return 0;
+}
+
+// 0xa334  0xb8dc7b48  TODO: reverse
+s32 sceUmdMan_driver_B8DC7B48(void)
+{
+    return 0;
+}
+
+// 0xa718  0x921e7b7d  TODO: reverse
+s32 sceUmdMan_driver_921E7B7D(void)
+{
+    return 0;
+}
+
+// 0xa724  0xd1478023  TODO: reverse
+s32 sceUmdMan_driver_D1478023(void)
+{
+    return 0;
+}
+
+// 0xa730  0x0f648a61  TODO: reverse
+s32 sceUmdMan_driver_0F648A61(void)
+{
+    return 0;
+}
+
+// 0xa73c  0x806ce160  TODO: reverse
+s32 sceUmdMan_driver_806CE160(void)
+{
+    return 0;
+}
+
+// 0xab3c  0x3a6de7d6  TODO: reverse
+s32 sceUmdMan_driver_3A6DE7D6(void)
+{
+    return 0;
+}
+
+// 0xb460  0x57fdac38  TODO: reverse
+s32 sceUmdMan_driver_57FDAC38(void)
+{
+    return 0;
+}
+
+// 0xb49c  0x80d31d5d  TODO: reverse
+s32 sceUmdMan_driver_80D31D5D(void)
+{
+    return 0;
+}
+
+// 0xb4f4  0x34375db0  TODO: reverse
+s32 sceUmdMan_driver_34375DB0(void)
+{
+    return 0;
+}
+
+// 0xb534  0x65e2b3e0  TODO: reverse
+s32 sceUmdMan_driver_65E2B3E0(void)
+{
+    return 0;
+}
+
+// 0xc8a4  0x17f40d76  TODO: reverse
+s32 sceUmdMan_driver_17F40D76(void)
+{
+    return 0;
+}
+
+// 0xc8c8  0x1fe34641  TODO: reverse
+s32 sceUmdMan_driver_1FE34641(void)
+{
+    return 0;
+}
+
+// 0xc8e4  0x3a05ac3c  TODO: reverse
+s32 sceUmdMan_driver_3A05AC3C(void)
+{
+    return 0;
+}
+
+// 0xe288  0x291ae376  TODO: reverse
+s32 sceUmdMan_driver_291AE376(void)
+{
+    return 0;
+}
+
