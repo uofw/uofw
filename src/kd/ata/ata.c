@@ -58,6 +58,9 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define ATA_STATUS_ERR          0x01    /* error                                 */
 #define ATA_STATUS_BSY          0x80    /* busy                                  */
 
+/* Device-control register bits (written to ATA_REG_ALT_STATUS). */
+#define ATA_DEVCTL_SRST         0x04    /* software reset                        */
+
 /*
  * Driver-specific error codes (facility 0x80211xxx). These are not part of the
  * public UMD error set in umd_error.h; names are inferred from usage.
@@ -755,7 +758,18 @@ s32 sceAtaIsDvdDrive(void)
 s32 sceAtaScanDevice(void) { return 0; }
 s32 sceAtaExecPacketCmd(void) { return 0; }
 
-s32 sceAtaGetByteLimitCount(void) { return 0; }
+/**
+ * Clamp a requested transfer size to a supported ATAPI byte-limit value:
+ * at most 2048 bytes below 2 KiB, 16 KiB up to 32767, otherwise 32 KiB.
+ */
+s32 sceAtaGetByteLimitCount(u32 count)
+{
+    if (count < 2048)
+        return 2048;
+    if (count > 32767)
+        return 32768;
+    return 16384;
+}
 s32 sceAtaCheckPacketCmdCompleteIE(void) { return 0; }
 s32 sceAtaWaitBusBusyIE(void) { return 0; }
 s32 sceAtaCheckXferReady(void) { return 0; }
@@ -770,7 +784,28 @@ s32 sceAtaAccessDataPortIE(void) { return 0; }
 s32 sceAtaAccessDataPortTS(void) { return 0; }
 s32 sceAtaAccessDataPort(void) { return 0; }
 s32 sceAtaSetupAtaBlock(void) { return 0; }
-s32 sceAtaDoSoftResetBit(void) { return 0; }
+/**
+ * Pulse the ATA soft-reset (SRST) bit in the device-control register, then
+ * wait out the mandatory reset settling delays and for the bus to go idle.
+ */
+s32 sceAtaDoSoftResetBit(void)
+{
+    volatile s32 i;
+
+    sceSysregAtaBusClockEnable();
+
+    ATA_HW8(ATA_REG_ALT_STATUS) = ATA_DEVCTL_SRST;
+    pspSync();
+    for (i = 5999; i >= 0; i--)
+        ;
+
+    ATA_HW8(ATA_REG_ALT_STATUS) = 0;
+    pspSync();
+    for (i = 200000; i != 0; i--)
+        ;
+
+    return sceAtaWaitBusBusy1();
+}
 s32 sceAtaDisplayIPD(void) { return 0; }
 
 s32 module_start(SceSize args, void *argp);
