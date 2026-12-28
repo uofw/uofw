@@ -101,7 +101,7 @@ s32 sceIdStorageInit(void)
 
     if (sceSysregGetTachyonVersion() > 0x004FFFFF) {
         /* PSP Slim and greater */
-        g_idst.scramble = (digest[0] ^ digest[3]) + digest[1];
+        g_idst.scramble = (digest[0] ^ digest[3]) + digest[2];
     }
     else {
         /* PSP Fat */
@@ -574,7 +574,7 @@ s32 sceIdStorageReadLeaf(u16 id, void *buf)
 
             sceNandSetScramble(g_idst.scramble);
 
-            res = sceNandReadPagesRawExtra(pos, g_idst.pool + 512*idx, &extra, 1);
+            res = sceNandReadPagesRawExtra(1536 + pos, g_idst.pool + 512*idx, &extra, 1);
             sceNandUnlock();
             if (res >= 0) {
                 break;
@@ -1052,12 +1052,17 @@ s32 sceIdStorageCreateAtomicLeaves(u16 *ids, s32 size)
                 }
             }
         }
+
+        g_idst.dirty = 1;
+        sceKernelCpuResumeIntr(intr);
+
+        return SCE_ERROR_OK;
     }
 
-    g_idst.dirty = 1;
+    /* No suitable block found */
     sceKernelCpuResumeIntr(intr);
 
-    return SCE_ERROR_OK;
+    return SCE_ERROR_OUT_OF_MEMORY;
 }
 
 s32 sceIdStorageDeleteLeaf(u16 id)
@@ -1124,10 +1129,10 @@ s32 sceIdStorageLookup(u16 id, u32 offset, void *buf, u32 len)
     }
     else {
         /* Partial lookup */
-        res = sceIdStorageReadLeaf(id, &sbuf);
+        res = sceIdStorageReadLeaf(id, sbuf);
 
         if (res == SCE_ERROR_OK) {
-            memcpy(buf, &sbuf + offset, len);
+            memcpy(buf, sbuf + offset, len);
         }
     }
 
@@ -1172,12 +1177,12 @@ s32 sceIdStorageUpdate(u16 id, u32 offset, void *buf, u32 len)
     }
     else {
         /* Partial update */
-        res = sceIdStorageReadLeaf(id, &sbuf);
+        res = sceIdStorageReadLeaf(id, sbuf);
 
         if (res == SCE_ERROR_OK) {
-            memcpy(&sbuf + offset, buf, len);
+            memcpy(sbuf + offset, buf, len);
 
-            res = sceIdStorageWriteLeaf(id, &sbuf);
+            res = sceIdStorageWriteLeaf(id, sbuf);
         }
     }
 
