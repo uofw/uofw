@@ -17,7 +17,6 @@
 #include <sysmem_suspend_kernel.h>
 #include <threadman_kernel.h>
 #include <usersystemlib_kernel.h>
-#include <modulemgr.h>
 
 SCE_MODULE_INFO(
     "sceIdStorage_Service",
@@ -70,7 +69,8 @@ s32 sceIdStorageModuleStart(SceSize args __attribute__((unused)), void *argp __a
 }
 
 //0x00000020
-s32 sceIdStorageModuleRebootBefore(SceSize args __attribute__((unused)), void *argp __attribute__((unused)))
+s32 sceIdStorageModuleRebootBefore(void *arg0 __attribute__((unused)), s32 arg1 __attribute__((unused)),
+                                   s32 arg2 __attribute__((unused)), s32 arg3 __attribute__((unused)))
 {
     sceIdStorageEnd();
 
@@ -131,9 +131,13 @@ s32 sceIdStorageInit(void)
 
     /* Create mutex */
 
-    // TODO: proper flags
-    // 0x200 = SCE_KERNEL_MUTEX_RECURSIVE
-    res = sceKernelCreateMutex("SceIdStorage", 0x800 | 0x200 | 0x1, 0, 0);
+    /*
+     * Attribute value 0xA01: recursive locking (SCE_KERNEL_MUTEX_ATTR_RECURSIVE,
+     * 0x200) plus the kernel-internal attribute bits 0x800 and 0x1 (the same pair
+     * sceNand uses, see nand.c). FIFO waiting (0x100/SCE_KERNEL_AT_THPRI is not
+     * set). The value matches the 6.60 retail module.
+     */
+    res = sceKernelCreateMutex("SceIdStorage", 0x800 | SCE_KERNEL_MUTEX_ATTR_RECURSIVE | 0x1, 0, 0);
 
     if (res < 0) {
         sceKernelDeleteFpl(g_idst.fpl);
@@ -250,7 +254,8 @@ static s32 _sceIdStorageSysEventHandler(s32 id, char* name, void *param, s32 *re
 {
     (void)name, (void)param, (void)res;
 
-    if (id == 256) {
+    /* Veto suspend while there are unwritten leaves: reject the cancellable query. */
+    if (id == SCE_SYSTEM_SUSPEND_EVENT_QUERY) {
         if (sceIdStorageIsDirty()) {
             return SCE_ERROR_BUSY;
         }
@@ -683,7 +688,12 @@ static s32 _sceIdStorageFlushCB(void *arg)
             continue;
         }
 
-        /* TODO: explain this */
+        /*
+         * store[].keyId holds the leaf's slot in the index (0 - 511), which is
+         * also its page offset inside the ID storage NAND area. pagesPerBlock is
+         * a power of two, so masking with -pagesPerBlock rounds the offset down to
+         * the first page of the NAND block that contains this leaf.
+         */
         ppn = g_idst.store[i].keyId & -g_idst.pagesPerBlock;
 
         /* Read 32 pages of (512 + 16) bytes */
