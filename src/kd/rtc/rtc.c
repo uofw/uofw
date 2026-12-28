@@ -1965,52 +1965,514 @@ s32 sceRtcCompareTick(const u64 *tick1, const u64 *tick2)
     return 0;
 }
 
+/* A named entity for the parser lookups: a name with its explicit length (the
+   module keeps the lengths in a parallel table rather than calling strlen) and,
+   for a time zone, the UTC offset it stands for, in minutes east of UTC. */
+typedef struct {
+    const char *name;
+    s32 len;
+} RtcNamedToken;
+
+typedef struct {
+    const char *name;
+    s32 len;
+    s16 offset;
+} RtcTimeZone;
+
+/* Weekday names (Sunday first); the three-letter abbreviation is the prefix. */
+static const RtcNamedToken rtcDayTokens[7] = {
+    { "Sunday", 6 }, { "Monday", 6 }, { "Tuesday", 7 }, { "Wednesday", 9 },
+    { "Thursday", 8 }, { "Friday", 6 }, { "Saturday", 8 }
+};
+
+/* Month names (January first); the three-letter abbreviation is the prefix. */
+static const RtcNamedToken rtcMonthTokens[12] = {
+    { "January", 7 }, { "February", 8 }, { "March", 5 }, { "April", 5 },
+    { "May", 3 }, { "June", 4 }, { "July", 4 }, { "August", 6 },
+    { "September", 9 }, { "October", 7 }, { "November", 8 }, { "December", 8 }
+};
+
+/* RFC 2822 (and older RFC 822) time-zone abbreviations and their offsets. */
+static const RtcTimeZone rtcTimeZones[70] = {
+    { "GMT", 3, 0 },    { "EST", 3, -300 },  { "EDT", 3, -240 },  { "CST", 3, -360 },
+    { "CDT", 3, -300 }, { "MST", 3, -420 },  { "MDT", 3, -360 },  { "PST", 3, -480 },
+    { "PDT", 3, -420 }, { "NZDT", 4, 780 },  { "NZST", 4, 720 },  { "IDLE", 4, 720 },
+    { "NZT", 3, 720 },  { "AESST", 5, 660 }, { "ACSST", 5, 630 }, { "CADT", 4, 630 },
+    { "SADT", 4, 630 }, { "AEST", 4, 600 },  { "EAST", 4, 600 },  { "GST", 3, 600 },
+    { "LIGT", 4, 600 }, { "ACST", 4, 570 },  { "SAST", 4, 570 },  { "CAST", 4, 570 },
+    { "AWSST", 5, 540 },{ "JST", 3, 540 },   { "KST", 3, 540 },   { "WDT", 3, 540 },
+    { "MT", 2, 510 },   { "AWST", 4, 480 },  { "CCT", 3, 480 },   { "WADT", 4, 480 },
+    { "WST", 3, 480 },  { "JT", 2, 450 },    { "WAST", 4, 420 },  { "IT", 2, 210 },
+    { "BT", 2, 180 },   { "EETDST", 6, 180 },{ "EET", 3, 120 },   { "CETDST", 6, 120 },
+    { "FWT", 3, 120 },  { "IST", 3, 120 },   { "MEST", 4, 120 },  { "METDST", 6, 120 },
+    { "SST", 3, 120 },  { "BST", 3, 60 },    { "CET", 3, 60 },    { "DNT", 3, 60 },
+    { "FST", 3, 60 },   { "MET", 3, 60 },    { "MEWT", 4, 60 },   { "MEZ", 3, 60 },
+    { "NOR", 3, 60 },   { "SET", 3, 60 },    { "SWT", 3, 60 },    { "WETDST", 6, 60 },
+    { "WET", 3, 0 },    { "WAT", 3, -60 },   { "NDT", 3, -90 },   { "ADT", 3, -180 },
+    { "NFT", 3, -150 }, { "NST", 3, -150 },  { "AST", 3, -240 },  { "YDT", 3, -480 },
+    { "HDT", 3, -540 }, { "YST", 3, -540 },  { "AHST", 4, -600 }, { "CAT", 3, -600 },
+    { "NT", 2, -660 },  { "IDLW", 4, -720 }
+};
+
+/* Case-insensitive comparison of @p n bytes, folding case exactly as the retail
+   code does (mask with 0xDF so letters match regardless of case). */
+static int rtcCaseEqual(const char *a, const char *b, s32 n)
+{
+    while (n-- > 0) {
+        if (((u8)*a++ & 0xDF) != ((u8)*b++ & 0xDF))
+            return 0;
+    }
+    return 1;
+}
+
+// Subroutine sub_00003190 - Address 0x00003190
+// Match a time-zone abbreviation at @p s; store its offset (minutes) to *@p out
+// and return the position past the name, or NULL when none matches.
+static const char *rtcMatchTimeZone(const char *s, s32 *out)
+{
+    int i;
+
+    for (i = 0; i < 70; i++) {
+        if (rtcCaseEqual(s, rtcTimeZones[i].name, rtcTimeZones[i].len)) {
+            *out = rtcTimeZones[i].offset;
+            return s + rtcTimeZones[i].len;
+        }
+    }
+    return NULL;
+}
+
+// Subroutine sub_00003214 - Address 0x00003214
+// Match a weekday name (full name or three-letter abbreviation) at @p s; store
+// its index (0 = Sunday) to *@p out and return the position past it, or NULL.
+static const char *rtcMatchDayOfWeek(const char *s, s32 *out)
+{
+    int i;
+
+    for (i = 0; i < 7; i++) {
+        if (rtcCaseEqual(s, rtcDayTokens[i].name, rtcDayTokens[i].len)) {
+            *out = i;
+            return s + rtcDayTokens[i].len;
+        }
+        if (rtcCaseEqual(s, rtcDayTokens[i].name, 3)) {
+            *out = i;
+            return s + 3;
+        }
+    }
+    return NULL;
+}
+
+// Subroutine sub_000032CC - Address 0x000032CC
+// Match a month name (full name or three-letter abbreviation) at @p s; store
+// its number (1 = January) to *@p out and return the position past it, or NULL.
+static const char *rtcMatchMonth(const char *s, s32 *out)
+{
+    int i;
+
+    for (i = 0; i < 12; i++) {
+        if (rtcCaseEqual(s, rtcMonthTokens[i].name, rtcMonthTokens[i].len)) {
+            *out = i + 1;
+            return s + rtcMonthTokens[i].len;
+        }
+        if (rtcCaseEqual(s, rtcMonthTokens[i].name, 3)) {
+            *out = i + 1;
+            return s + 3;
+        }
+    }
+    return NULL;
+}
+
+// Subroutine sub_00003390 - Address 0x00003390
+// Parse exactly two decimal digits at @p s, returning their value or -1.
+static s32 rtcParseTwoDigits(const char *s)
+{
+    if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9')
+        return -1;
+    return (s[0] - '0') * 10 + (s[1] - '0');
+}
+
+// Subroutine sub_000033D8 - Address 0x000033D8
+// Parse exactly four decimal digits at @p s, returning their value or -1.
+static s32 rtcParseFourDigits(const char *s)
+{
+    if (s[0] < '0' || s[0] > '9' || s[1] < '0' || s[1] > '9' ||
+        s[2] < '0' || s[2] > '9' || s[3] < '0' || s[3] > '9')
+        return -1;
+    return (s[0] - '0') * 1000 + (s[1] - '0') * 100 +
+           (s[2] - '0') * 10 + (s[3] - '0');
+}
+
+// Subroutine sub_00003478 - Address 0x00003478
+// Parse one or two decimal digits at @p s, store the value to *@p out and
+// return the position past them, or NULL (with *@p out = -1) when @p s is no
+// digit.
+static const char *rtcParseNumber(const char *s, s32 *out)
+{
+    if (s[0] < '0' || s[0] > '9') {
+        *out = -1;
+        return NULL;
+    }
+    if (s[1] >= '0' && s[1] <= '9') {
+        *out = (s[0] - '0') * 10 + (s[1] - '0');
+        return s + 2;
+    }
+    *out = s[0] - '0';
+    return s + 1;
+}
+
+/**
+ * Parse an RFC 3339 (ISO 8601) date-time string into a UTC tick.
+ *
+ * Accepts "YYYY-MM-DDThh:mm:ss", an optional fractional "."-part (read as
+ * microseconds), and a trailing "Z"/"z" or "+hh:mm" / "-hh:mm" zone; the zone
+ * offset is removed so the resulting tick is UTC.
+ *
+ * @param destTick   Receives the parsed tick.
+ * @param dateString The string to parse.
+ *
+ * @return SCE_ERROR_OK, -1 on a malformed string, or SCE_ERROR_PRIV_REQUIRED
+ *         on a bad pointer.
+ */
+// Subroutine sceRtc_28E1E988 - Address 0x00002F24 - Aliases: sceRtc_driver_BDA60897
+// Exported in sceRtc
+// Exported in sceRtc_driver
+s32 sceRtcParseRFC3339(u64 *destTick, const char *dateString)
+{
+    s32 oldK1 = pspShiftK1();
+    const char *s = dateString;
+    pspTime date;
+    s32 tz;
+
+    if (!pspK1PtrOk(destTick) || !pspK1PtrOk(dateString)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    date.year = (u16)rtcParseFourDigits(s);
+    if (s[4] != '-') {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    date.month = (u16)rtcParseTwoDigits(s + 5);
+    if (s[7] != '-') {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    date.day = (u16)rtcParseTwoDigits(s + 8);
+    if (s[10] != 'T' && s[10] != 't') {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    date.hour = (u16)rtcParseTwoDigits(s + 11);
+    if (s[13] != ':') {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    date.minutes = (u16)rtcParseTwoDigits(s + 14);
+    if (s[16] != ':') {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    date.seconds = (u16)rtcParseTwoDigits(s + 17);
+
+    s += 19;
+    date.microseconds = 0;
+    if (*s == '.') {
+        /* Fractional seconds: each digit weighs ten times less, starting at
+           100000 us; digits past the sixth (weight 0) are ignored. */
+        u32 us = 0;
+        s32 weight = 100000;
+        s++;
+        while (*s >= '0' && *s <= '9') {
+            us += (u32)(*s - '0') * (u32)weight;
+            if (weight == 100000)      weight = 10000;
+            else if (weight == 10000)  weight = 1000;
+            else if (weight == 1000)   weight = 100;
+            else if (weight == 100)    weight = 10;
+            else if (weight == 10)     weight = 1;
+            else                       weight = 0;
+            s++;
+        }
+        date.microseconds = us;
+    }
+
+    if (*s == 'Z' || *s == 'z') {
+        tz = 0;
+    } else if (*s == '+' || *s == '-') {
+        char sign = *s;
+        s32 hh = rtcParseTwoDigits(s + 1);
+        s32 mm = rtcParseTwoDigits(s + 4);
+        if (hh < 0 || mm < 0 || s[3] != ':') {
+            pspSetK1(oldK1);
+            return -1;
+        }
+        tz = hh * 60 + mm;
+        if (sign == '-')
+            tz = -tz;
+    } else {
+        pspSetK1(oldK1);
+        return -1;
+    }
+
+    sceRtcGetTick(&date, destTick);
+    sceRtcTickAddMinutes(destTick, destTick, (u64)(s32)-tz);
+
+    pspSetK1(oldK1);
+    return SCE_ERROR_OK;
+}
+
+/**
+ * Parse an RFC 2822 or asctime date-time string into a UTC tick.
+ *
+ * A string that begins with a four-digit year is handed to
+ * ::sceRtcParseRFC3339. Otherwise a weekday name is expected, followed by
+ * either "Mon DD hh:mm:ss YYYY" (asctime order) or "DD Mon YYYY hh:mm[:ss]"
+ * with an optional trailing zone (a numeric "+hhmm"/"-hhmm", a named zone such
+ * as "GMT" or "EST", a single military-zone letter, or "UT"/"Z"). The zone is
+ * removed so the resulting tick is UTC.
+ *
+ * @param destTick   Receives the parsed tick.
+ * @param dateString The string to parse.
+ *
+ * @return SCE_ERROR_OK, -1 on a malformed string, or SCE_ERROR_PRIV_REQUIRED
+ *         on a bad pointer.
+ */
 // Subroutine sceRtc_DFBC5F16 - Address 0x000029D4 - Aliases: sceRtc_driver_C3A806EE
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcParseDateTime(u64 *destTick, const char *dateString)
 {
-    (void)destTick;
-    (void)dateString;
-    return SCE_ERROR_OK;
-}
+    s32 oldK1 = pspShiftK1();
+    const char *s = dateString;
+    pspTime date;
+    s32 tz = 0;
+    s32 tmp;
 
-// Subroutine sceRtc_28E1E988 - Address 0x00002F24 - Aliases: sceRtc_driver_BDA60897
-// Exported in sceRtc
-// Exported in sceRtc_driver
-s32 sceRtc_28E1E988()
-{
-    return SCE_ERROR_OK;
+    if (!pspK1PtrOk(destTick) || !pspK1PtrOk(dateString)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
 
-}
+    while (*s == '\t' || *s == ' ')
+        s++;
 
-// Subroutine sceRtc_28E1E988 - Address 0x00002F24 - Aliases: sceRtc_driver_BDA60897
-s32 sub_00003190()
-{
-    return SCE_ERROR_OK;
-}
+    if (rtcParseFourDigits(s) != -1) {
+        s32 res = sceRtcParseRFC3339(destTick, s);
+        pspSetK1(oldK1);
+        return res;
+    }
 
-// Subroutine sub_00003214 - Address 0x00003214
-s32 sub_00003214()
-{
-    return SCE_ERROR_OK;
-}
+    s = rtcMatchDayOfWeek(s, &tmp);
+    if (s == NULL) {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    if (*s == ',')
+        s++;
+    while (*s == '\t' || *s == ' ')
+        s++;
 
-// Subroutine sub_00003390 - Address 0x00003390
-s32 sub_00003390()
-{
-    return SCE_ERROR_OK;
-}
+    date.microseconds = 0;
 
-// Subroutine sub_000033D8 - Address 0x000033D8
-s32 sub_000033D8()
-{
-    return SCE_ERROR_OK;
-}
+    {
+        const char *q = rtcMatchMonth(s, &tmp);
+        if (q != NULL) {
+            /* asctime order: "Mon DD hh:mm:ss YYYY". */
+            date.month = (u16)tmp;
+            s = q;
+            if (*s != ' ') {
+                pspSetK1(oldK1);
+                return -1;
+            }
+            s++;
+            if (*s == ' ') {
+                /* Space-padded single-digit day. */
+                s32 d = s[1] - '0';
+                s += 2;
+                if (d < 0 || d >= 10) {
+                    pspSetK1(oldK1);
+                    return -1;
+                }
+                date.day = (u16)d;
+            } else {
+                s = rtcParseNumber(s, &tmp);
+                if (s == NULL) {
+                    pspSetK1(oldK1);
+                    return -1;
+                }
+                date.day = (u16)tmp;
+            }
+            if (*s != ' ') {
+                pspSetK1(oldK1);
+                return -1;
+            }
+            s++;
+            s = rtcParseNumber(s, &tmp);
+            if (s == NULL) {
+                pspSetK1(oldK1);
+                return -1;
+            }
+            date.hour = (u16)tmp;
+            if (*s != ':') {
+                pspSetK1(oldK1);
+                return -1;
+            }
+            s++;
+            s = rtcParseNumber(s, &tmp);
+            if (s == NULL) {
+                pspSetK1(oldK1);
+                return -1;
+            }
+            date.minutes = (u16)tmp;
+            if (*s != ':') {
+                pspSetK1(oldK1);
+                return -1;
+            }
+            s++;
+            s = rtcParseNumber(s, &tmp);
+            if (s == NULL) {
+                pspSetK1(oldK1);
+                return -1;
+            }
+            date.seconds = (u16)tmp;
+            if (*s != ' ') {
+                pspSetK1(oldK1);
+                return -1;
+            }
+            s++;
+            tmp = rtcParseFourDigits(s);
+            if (tmp < 0) {
+                pspSetK1(oldK1);
+                return -1;
+            }
+            date.year = (u16)tmp;
 
-// Subroutine sub_00003478 - Address 0x00003478
-s32 sub_00003478()
-{
+            sceRtcGetTick(&date, destTick);
+            sceRtcTickAddMinutes(destTick, destTick, (u64)(s32)-tz);
+            pspSetK1(oldK1);
+            return SCE_ERROR_OK;
+        }
+    }
+
+    /* RFC 2822 order: "DD Mon YYYY hh:mm[:ss] [zone]". */
+    s = rtcParseNumber(s, &tmp);
+    if (s == NULL) {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    date.day = (u16)tmp;
+    if (*s != '-' && *s != ' ') {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    s++;
+    s = rtcMatchMonth(s, &tmp);
+    if (s == NULL) {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    date.month = (u16)tmp;
+    if (*s != '-' && *s != ' ') {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    s++;
+
+    tmp = rtcParseFourDigits(s);
+    if (tmp < 0) {
+        /* Two-digit year: <50 is 2000-based, otherwise 1900-based. */
+        tmp = rtcParseTwoDigits(s);
+        if (tmp < 0) {
+            pspSetK1(oldK1);
+            return -1;
+        }
+        tmp += (tmp < 50) ? 2000 : 1900;
+        s += 2;
+    } else {
+        s += 4;
+    }
+    date.year = (u16)tmp;
+
+    if (*s != ' ') {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    s++;
+    s = rtcParseNumber(s, &tmp);
+    if (s == NULL) {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    if (tmp >= 26) {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    date.hour = (u16)tmp;
+    if (*s != ':') {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    s++;
+    s = rtcParseNumber(s, &tmp);
+    if (s == NULL) {
+        pspSetK1(oldK1);
+        return -1;
+    }
+    date.minutes = (u16)tmp;
+
+    if (*s == ' ') {
+        /* No seconds field. */
+        date.seconds = 0;
+    } else if (*s == ':') {
+        s++;
+        s = rtcParseNumber(s, &tmp);
+        if (s == NULL) {
+            pspSetK1(oldK1);
+            return -1;
+        }
+        date.seconds = (u16)tmp;
+    } else {
+        pspSetK1(oldK1);
+        return -1;
+    }
+
+    /* Optional whitespace then the zone. */
+    if (*s == ' ') {
+        s++;
+        if (*s == '+' || *s == '-') {
+            char sign = *s;
+            s32 hhmm = rtcParseFourDigits(s + 1);
+            tz = (hhmm / 100) * 60 + hhmm % 100;
+            if (sign == '-')
+                tz = -tz;
+        } else if (*s == 'U') {
+            tz = 0;
+        } else if (s[1] == 'T') {
+            tz = 0;
+        } else {
+            const char *z = rtcMatchTimeZone(s, &tmp);
+            if (z != NULL) {
+                tz = tmp;
+            } else {
+                /* Single military-zone letter. */
+                char c = *s;
+                if ((c >= 'A' && c <= 'I') || (c >= 'K' && c <= 'M'))
+                    tz = (c - 'A') * 60;
+                else if (c >= 'N' && c <= 'Y')
+                    tz = -(c - 'N') * 60;
+                else if (c == 'Z')
+                    tz = 0;
+                else {
+                    pspSetK1(oldK1);
+                    return -1;
+                }
+            }
+        }
+    }
+
+    sceRtcGetTick(&date, destTick);
+    sceRtcTickAddMinutes(destTick, destTick, (u64)(s32)-tz);
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
