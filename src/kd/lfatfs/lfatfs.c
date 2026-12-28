@@ -115,6 +115,23 @@ typedef struct {
     SceUID sema;            /* +0x264 : "SceLFlash" access semaphore */
 } LflashDev;
 
+/*
+ * Per-open handle for the lflash block device (retail, 0x20 bytes). The handles
+ * live in a 16-slot table inside LflashDev and are handed to IoFileMgr through
+ * SceIoIob::i_private by lflashDrvOpen. Only the mapped size (+0x0c, in 512-byte
+ * sectors) is needed before the open path is reversed; the rest is mapped there.
+ */
+typedef struct {
+    u32 unk00;              /* +0x00 */
+    u32 unk04;              /* +0x04 */
+    u32 unk08;              /* +0x08 */
+    u32 sectorCount;        /* +0x0c : mapped region size, in 512-byte sectors */
+    u32 unk10;              /* +0x10 */
+    u32 unk14;              /* +0x14 */
+    u32 unk18;              /* +0x18 */
+    u32 unk1c;              /* +0x1c */
+} LflashHandle;
+
 /* lflash (logical block device) operations */
 static int   lflashDrvInit(SceIoDeviceEntry *dev);
 static int   lflashDrvExit(SceIoDeviceEntry *dev);
@@ -153,6 +170,7 @@ static int   lflashProbeModel(u32 dipswHigh, u32 dipswLow);           /* 0xab48 
 static int   lflashResolveModel(u32 bootType, int totalBlocks,
                                 u32 dipswHigh, u32 dipswLow);         /* 0xa6f4 */
 static int   lflashInitGeometry(LflashDev *dev);                      /* 0x9ca0 */
+static int   lflashIobPermCheck(SceIoIob *iob);                       /* 0x7b7c */
 int          lfatfsAuthorize(void);                       /* 0xacec / export BED8D616 */
 
 /*
@@ -595,6 +613,24 @@ static int lflashInitGeometry(LflashDev *dev)
 }
 
 /*
+ * 0x7b7c : permission gate shared by the lflash open/close/read/write/lseek/ioctl
+ * leaves. A user-mode caller below VSH privilege is rejected outright; otherwise
+ * the request is allowed only for an IOB opened at VSH or kernel privilege.
+ */
+static int lflashIobPermCheck(SceIoIob *iob)
+{
+    int level;
+
+    if (pspK1IsUserMode() && sceKernelGetUserLevel() < SCE_USER_LEVEL_VSH)
+        return SCE_ERROR_ERRNO_NO_PERM;
+
+    level = sceIoGetIobUserLevel(iob);
+    if (level == SCE_USER_LEVEL_VSH || level == 8 /* kernel */)
+        return 0;
+    return SCE_ERROR_ERRNO_NO_PERM;
+}
+
+/*
  * 0x84a8 : initialize the lflash block device. VSH-level permission is required
  * from user mode; the NAND geometry is read and an access semaphore created.
  */
@@ -629,7 +665,52 @@ static int lflashDrvOpen(SceIoIob *iob, char *path, int flags, SceMode mode) { (
 static int lflashDrvClose(SceIoIob *iob) { (void)iob; return 0; }
 static SceSSize lflashDrvRead(SceIoIob *iob, void *data, SceSize size) { (void)iob; (void)data; (void)size; return 0; }
 static SceSSize lflashDrvWrite(SceIoIob *iob, const void *data, SceSize size) { (void)iob; (void)data; (void)size; return 0; }
-static SceOff lflashDrvLseek(SceIoIob *iob, SceOff offset, int whence) { (void)iob; (void)offset; (void)whence; return 0; }
+/*
+ * 0x8af4 : seek within an open lflash handle. Only SEEK_SET and SEEK_CUR are
+ * supported; the resulting position must stay inside the handle's sector range
+ * (rounded up to whole 512-byte sectors). The position lives in the IOB.
+ */
+static SceOff lflashDrvLseek(SceIoIob *iob, SceOff offset, int whence)
+{
+    LflashHandle *h = (LflashHandle *)iob->i_private;
+    SceOff newpos;
+    SceOff result;
+    s32 ret;
+
+    if (lflashIobPermCheck(iob) != 0)
+        return (s32)SCE_ERROR_ERRNO_NO_PERM;
+
+    ret = sceKernelWaitSema(g_lflashDev.sema, 1, NULL);
+    if (ret < 0)
+        return ret;
+
+    switch (whence) {
+    case 0: /* SEEK_SET */
+        newpos = offset;
+        break;
+    case 1: /* SEEK_CUR */
+        newpos = iob->i_fpos + offset;
+        break;
+    default:
+        result = (s32)SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        goto out;
+    }
+
+    if (newpos < 0 ||
+        ((newpos >> 9) + ((newpos & 0x1FF) != 0)) >= h->sectorCount) {
+        result = (s32)SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        goto out;
+    }
+
+    iob->i_fpos = newpos;
+    result = newpos;
+
+out:
+    ret = sceKernelSignalSema(g_lflashDev.sema, 1);
+    if (ret < 0)
+        return ret;
+    return result;
+}
 static int lflashDrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
 /* 0x919c */
 static int lflashDrvRemove(SceIoIob *iob, char *path) { (void)iob; (void)path; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
