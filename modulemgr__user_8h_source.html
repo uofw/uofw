@@ -90,60 +90,76 @@ $(function() {
 <div class="line"><a id="l00009" name="l00009"></a><span class="lineno">    9</span><span class="preprocessor">#include &quot;modulemgr_moduleInfo.h&quot;</span></div>
 <div class="line"><a id="l00010" name="l00010"></a><span class="lineno">   10</span><span class="preprocessor">#include &quot;modulemgr_options.h&quot;</span></div>
 <div class="line"><a id="l00011" name="l00011"></a><span class="lineno">   11</span><span class="preprocessor">#include &quot;sysmem_user.h&quot;</span></div>
-<div class="line"><a id="l00012" name="l00012"></a><span class="lineno">   12</span> </div>
-<div class="line"><a id="l00013" name="l00013"></a><span class="lineno">   13</span><span class="preprocessor">#define SCE_SECURE_INSTALL_ID_LEN       (16)</span></div>
-<div class="line"><a id="l00014" name="l00014"></a><span class="lineno">   14</span> </div>
-<div class="line"><a id="l00015" name="l00015"></a><span class="lineno">   15</span><span class="comment">/* load module */</span></div>
-<div class="line"><a id="l00016" name="l00016"></a><span class="lineno">   16</span>SceUID sceKernelLoadModule(<span class="keyword">const</span> <span class="keywordtype">char</span> *path, s32 flag, <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
-<div class="line"><a id="l00017" name="l00017"></a><span class="lineno">   17</span>SceUID sceKernelLoadModuleByID(SceUID inputId, s32 flag, <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
-<div class="line"><a id="l00018" name="l00018"></a><span class="lineno">   18</span> </div>
-<div class="line"><a id="l00019" name="l00019"></a><span class="lineno">   19</span>SceUID sceKernelLoadModuleWithBlockOffset(<span class="keyword">const</span> <span class="keywordtype">char</span> *path, SceUID blockId, SceOff offset);</div>
-<div class="line"><a id="l00020" name="l00020"></a><span class="lineno">   20</span>SceUID sceKernelLoadModuleByIDWithBlockOffset(SceUID inputId, SceUID blockId, SceOff offset);</div>
-<div class="line"><a id="l00021" name="l00021"></a><span class="lineno">   21</span> </div>
-<div class="line"><a id="l00022" name="l00022"></a><span class="lineno">   22</span>SceUID sceKernelLoadModuleNpDrm(<span class="keyword">const</span> <span class="keywordtype">char</span> *path, s32 flag, <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
-<div class="line"><a id="l00023" name="l00023"></a><span class="lineno">   23</span>SceUID sceKernelLoadModuleDNAS(<span class="keyword">const</span> <span class="keywordtype">char</span> *path, <span class="keyword">const</span> <span class="keywordtype">char</span> *secureInstallId, s32 flag, </div>
-<div class="line"><a id="l00024" name="l00024"></a><span class="lineno">   24</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
-<div class="line"><a id="l00025" name="l00025"></a><span class="lineno">   25</span>SceUID sceKernelLoadModuleMs(<span class="keyword">const</span> <span class="keywordtype">char</span> *path, s32 flag, <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
-<div class="line"><a id="l00026" name="l00026"></a><span class="lineno">   26</span> </div>
-<div class="line"><a id="l00027" name="l00027"></a><span class="lineno">   27</span><span class="comment">/* load module buffer */</span></div>
-<div class="line"><a id="l00028" name="l00028"></a><span class="lineno">   28</span>SceUID sceKernelLoadModuleBufferUsbWlan(SceSize size, <span class="keywordtype">void</span> *base, s32 flag, </div>
-<div class="line"><a id="l00029" name="l00029"></a><span class="lineno">   29</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
-<div class="line"><a id="l00030" name="l00030"></a><span class="lineno">   30</span>SceUID sceKernelLoadModuleBufferMs(SceSize bufSize, <span class="keywordtype">void</span> *base, s32 flag, </div>
-<div class="line"><a id="l00031" name="l00031"></a><span class="lineno">   31</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
-<div class="line"><a id="l00032" name="l00032"></a><span class="lineno">   32</span>SceUID sceKernelLoadModuleBufferApp(SceSize size, <span class="keywordtype">void</span> *base, s32 flag, </div>
-<div class="line"><a id="l00033" name="l00033"></a><span class="lineno">   33</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
-<div class="line"><a id="l00034" name="l00034"></a><span class="lineno">   34</span> </div>
-<div class="line"><a id="l00035" name="l00035"></a><span class="lineno">   35</span><span class="comment">/* start module */</span></div>
-<div class="line"><a id="l00036" name="l00036"></a><span class="lineno">   36</span>s32 sceKernelStartModule(SceUID modId, SceSize args, <span class="keyword">const</span> <span class="keywordtype">void</span> *argp, s32 *pModResult,</div>
-<div class="line"><a id="l00037" name="l00037"></a><span class="lineno">   37</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelSMOption.html">SceKernelSMOption</a> *pOption);</div>
-<div class="line"><a id="l00038" name="l00038"></a><span class="lineno">   38</span> </div>
-<div class="line"><a id="l00039" name="l00039"></a><span class="lineno">   39</span><span class="comment">/* stop module */</span></div>
-<div class="line"><a id="l00040" name="l00040"></a><span class="lineno">   40</span>s32 sceKernelStopModule(SceUID modId, SceSize args, <span class="keyword">const</span> <span class="keywordtype">void</span> *argp, s32 *pModResult, </div>
-<div class="line"><a id="l00041" name="l00041"></a><span class="lineno">   41</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelSMOption.html">SceKernelSMOption</a> *pOption);</div>
-<div class="line"><a id="l00042" name="l00042"></a><span class="lineno">   42</span> </div>
-<div class="line"><a id="l00043" name="l00043"></a><span class="lineno">   43</span><span class="comment">/* unload module */</span></div>
-<div class="line"><a id="l00044" name="l00044"></a><span class="lineno">   44</span>SceUID sceKernelUnloadModule(SceUID modId);</div>
-<div class="line"><a id="l00045" name="l00045"></a><span class="lineno">   45</span> </div>
-<div class="line"><a id="l00046" name="l00046"></a><span class="lineno">   46</span>s32 sceKernelStopUnloadSelfModuleWithStatus(s32 exitStatus, SceSize args, <span class="keywordtype">void</span> *argp, </div>
-<div class="line"><a id="l00047" name="l00047"></a><span class="lineno">   47</span>    s32 *pModResult, <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelSMOption.html">SceKernelSMOption</a> *pOption);</div>
-<div class="line"><a id="l00048" name="l00048"></a><span class="lineno">   48</span>s32 sceKernelStopUnloadSelfModule(SceSize args, <span class="keywordtype">void</span> *argp, s32 *pModResult, </div>
-<div class="line"><a id="l00049" name="l00049"></a><span class="lineno">   49</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelSMOption.html">SceKernelSMOption</a> *pOption);</div>
-<div class="line"><a id="l00050" name="l00050"></a><span class="lineno">   50</span> </div>
-<div class="line"><a id="l00051" name="l00051"></a><span class="lineno">   51</span>s32 sceKernelSelfStopUnloadModule(s32 exitStatus, SceSize args, <span class="keywordtype">void</span> *argp); <span class="comment">/* backward compatibility. */</span></div>
-<div class="line"><a id="l00052" name="l00052"></a><span class="lineno">   52</span> </div>
-<div class="line"><a id="l00053" name="l00053"></a><span class="lineno">   53</span><span class="comment">/* obtain module information */</span></div>
-<div class="line"><a id="l00054" name="l00054"></a><span class="lineno">   54</span>s32 sceKernelQueryModuleInfo(SceUID modId, <a class="code hl_struct" href="structSceKernelModuleInfo.html">SceKernelModuleInfo</a> *pModInfo);</div>
-<div class="line"><a id="l00055" name="l00055"></a><span class="lineno">   55</span> </div>
-<div class="line"><a id="l00056" name="l00056"></a><span class="lineno">   56</span>SceUID sceKernelGetModuleId(<span class="keywordtype">void</span>);</div>
-<div class="line"><a id="l00057" name="l00057"></a><span class="lineno">   57</span>SceUID sceKernelGetModuleIdByAddress(<span class="keyword">const</span> <span class="keywordtype">void</span> *addr);</div>
-<div class="line"><a id="l00058" name="l00058"></a><span class="lineno">   58</span>s32 sceKernelGetModuleGPByAddress(<span class="keyword">const</span> <span class="keywordtype">void</span> *addr, u32 *pGP);</div>
-<div class="line"><a id="l00059" name="l00059"></a><span class="lineno">   59</span>s32 sceKernelGetModuleIdList(SceUID *pModIdList, SceSize size, u32 *pIdCount);</div>
-<div class="line"><a id="l00060" name="l00060"></a><span class="lineno">   60</span> </div>
-<div class="line"><a id="l00061" name="l00061"></a><span class="lineno">   61</span><span class="comment">/* Misc */</span></div>
-<div class="line"><a id="l00062" name="l00062"></a><span class="lineno">   62</span>SceBool sceKernelCheckTextSegment(<span class="keywordtype">void</span>);</div>
-<div class="line"><a id="l00063" name="l00063"></a><span class="lineno">   63</span> </div>
-<div class="line"><a id="l00064" name="l00064"></a><span class="lineno">   64</span><span class="preprocessor">#endif  </span><span class="comment">/* MODULEMGR_USER_H */</span><span class="preprocessor"></span></div>
-<div class="line"><a id="l00065" name="l00065"></a><span class="lineno">   65</span> </div>
+<div class="line"><a id="l00012" name="l00012"></a><span class="lineno">   12</span></div>
+<div class="line"><a id="l00014" name="l00014"></a><span class="lineno">   14</span><span class="preprocessor">#define SCE_SECURE_INSTALL_ID_LEN       (16)</span></div>
+<div class="line"><a id="l00015" name="l00015"></a><span class="lineno">   15</span> </div>
+<div class="line"><a id="l00016" name="l00016"></a><span class="lineno">   16</span><span class="comment">/* load module */</span></div>
+<div class="line"><a id="l00017" name="l00017"></a><span class="lineno">   17</span></div>
+<div class="line"><a id="l00038" name="l00038"></a><span class="lineno">   38</span>SceUID sceKernelLoadModule(<span class="keyword">const</span> <span class="keywordtype">char</span> *path, s32 flag, <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
+<div class="line"><a id="l00039" name="l00039"></a><span class="lineno">   39</span></div>
+<div class="line"><a id="l00056" name="l00056"></a><span class="lineno">   56</span>SceUID sceKernelLoadModuleByID(SceUID inputId, s32 flag, <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
+<div class="line"><a id="l00057" name="l00057"></a><span class="lineno">   57</span></div>
+<div class="line"><a id="l00074" name="l00074"></a><span class="lineno">   74</span>SceUID sceKernelLoadModuleWithBlockOffset(<span class="keyword">const</span> <span class="keywordtype">char</span> *path, SceUID blockId, SceOff offset);</div>
+<div class="line"><a id="l00075" name="l00075"></a><span class="lineno">   75</span></div>
+<div class="line"><a id="l00091" name="l00091"></a><span class="lineno">   91</span>SceUID sceKernelLoadModuleByIDWithBlockOffset(SceUID inputId, SceUID blockId, SceOff offset);</div>
+<div class="line"><a id="l00092" name="l00092"></a><span class="lineno">   92</span></div>
+<div class="line"><a id="l00115" name="l00115"></a><span class="lineno">  115</span>SceUID sceKernelLoadModuleNpDrm(<span class="keyword">const</span> <span class="keywordtype">char</span> *path, s32 flag, <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
+<div class="line"><a id="l00116" name="l00116"></a><span class="lineno">  116</span></div>
+<div class="line"><a id="l00136" name="l00136"></a><span class="lineno">  136</span>SceUID sceKernelLoadModuleDNAS(<span class="keyword">const</span> <span class="keywordtype">char</span> *path, <span class="keyword">const</span> <span class="keywordtype">char</span> *secureInstallId, s32 flag,</div>
+<div class="line"><a id="l00137" name="l00137"></a><span class="lineno">  137</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
+<div class="line"><a id="l00138" name="l00138"></a><span class="lineno">  138</span></div>
+<div class="line"><a id="l00158" name="l00158"></a><span class="lineno">  158</span>SceUID sceKernelLoadModuleMs(<span class="keyword">const</span> <span class="keywordtype">char</span> *path, s32 flag, <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
+<div class="line"><a id="l00159" name="l00159"></a><span class="lineno">  159</span> </div>
+<div class="line"><a id="l00160" name="l00160"></a><span class="lineno">  160</span><span class="comment">/* load module buffer */</span></div>
+<div class="line"><a id="l00161" name="l00161"></a><span class="lineno">  161</span></div>
+<div class="line"><a id="l00181" name="l00181"></a><span class="lineno">  181</span>SceUID sceKernelLoadModuleBufferUsbWlan(SceSize size, <span class="keywordtype">void</span> *base, s32 flag,</div>
+<div class="line"><a id="l00182" name="l00182"></a><span class="lineno">  182</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
+<div class="line"><a id="l00183" name="l00183"></a><span class="lineno">  183</span></div>
+<div class="line"><a id="l00202" name="l00202"></a><span class="lineno">  202</span>SceUID sceKernelLoadModuleBufferMs(SceSize bufSize, <span class="keywordtype">void</span> *base, s32 flag,</div>
+<div class="line"><a id="l00203" name="l00203"></a><span class="lineno">  203</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
+<div class="line"><a id="l00204" name="l00204"></a><span class="lineno">  204</span></div>
+<div class="line"><a id="l00222" name="l00222"></a><span class="lineno">  222</span>SceUID sceKernelLoadModuleBufferApp(SceSize size, <span class="keywordtype">void</span> *base, s32 flag,</div>
+<div class="line"><a id="l00223" name="l00223"></a><span class="lineno">  223</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelLMOption.html">SceKernelLMOption</a> *pOption);</div>
+<div class="line"><a id="l00224" name="l00224"></a><span class="lineno">  224</span> </div>
+<div class="line"><a id="l00225" name="l00225"></a><span class="lineno">  225</span><span class="comment">/* start module */</span></div>
+<div class="line"><a id="l00226" name="l00226"></a><span class="lineno">  226</span></div>
+<div class="line"><a id="l00246" name="l00246"></a><span class="lineno">  246</span>s32 sceKernelStartModule(SceUID modId, SceSize args, <span class="keyword">const</span> <span class="keywordtype">void</span> *argp, s32 *pModResult,</div>
+<div class="line"><a id="l00247" name="l00247"></a><span class="lineno">  247</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelSMOption.html">SceKernelSMOption</a> *pOption);</div>
+<div class="line"><a id="l00248" name="l00248"></a><span class="lineno">  248</span> </div>
+<div class="line"><a id="l00249" name="l00249"></a><span class="lineno">  249</span><span class="comment">/* stop module */</span></div>
+<div class="line"><a id="l00250" name="l00250"></a><span class="lineno">  250</span></div>
+<div class="line"><a id="l00271" name="l00271"></a><span class="lineno">  271</span>s32 sceKernelStopModule(SceUID modId, SceSize args, <span class="keyword">const</span> <span class="keywordtype">void</span> *argp, s32 *pModResult,</div>
+<div class="line"><a id="l00272" name="l00272"></a><span class="lineno">  272</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelSMOption.html">SceKernelSMOption</a> *pOption);</div>
+<div class="line"><a id="l00273" name="l00273"></a><span class="lineno">  273</span> </div>
+<div class="line"><a id="l00274" name="l00274"></a><span class="lineno">  274</span><span class="comment">/* unload module */</span></div>
+<div class="line"><a id="l00275" name="l00275"></a><span class="lineno">  275</span></div>
+<div class="line"><a id="l00286" name="l00286"></a><span class="lineno">  286</span>SceUID sceKernelUnloadModule(SceUID modId);</div>
+<div class="line"><a id="l00287" name="l00287"></a><span class="lineno">  287</span></div>
+<div class="line"><a id="l00308" name="l00308"></a><span class="lineno">  308</span>s32 sceKernelStopUnloadSelfModuleWithStatus(s32 exitStatus, SceSize args, <span class="keywordtype">void</span> *argp,</div>
+<div class="line"><a id="l00309" name="l00309"></a><span class="lineno">  309</span>    s32 *pModResult, <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelSMOption.html">SceKernelSMOption</a> *pOption);</div>
+<div class="line"><a id="l00310" name="l00310"></a><span class="lineno">  310</span></div>
+<div class="line"><a id="l00330" name="l00330"></a><span class="lineno">  330</span>s32 sceKernelStopUnloadSelfModule(SceSize args, <span class="keywordtype">void</span> *argp, s32 *pModResult,</div>
+<div class="line"><a id="l00331" name="l00331"></a><span class="lineno">  331</span>    <span class="keyword">const</span> <a class="code hl_struct" href="structSceKernelSMOption.html">SceKernelSMOption</a> *pOption);</div>
+<div class="line"><a id="l00332" name="l00332"></a><span class="lineno">  332</span></div>
+<div class="line"><a id="l00347" name="l00347"></a><span class="lineno">  347</span>s32 sceKernelSelfStopUnloadModule(s32 exitStatus, SceSize args, <span class="keywordtype">void</span> *argp); <span class="comment">/* backward compatibility. */</span></div>
+<div class="line"><a id="l00348" name="l00348"></a><span class="lineno">  348</span> </div>
+<div class="line"><a id="l00349" name="l00349"></a><span class="lineno">  349</span><span class="comment">/* obtain module information */</span></div>
+<div class="line"><a id="l00350" name="l00350"></a><span class="lineno">  350</span></div>
+<div class="line"><a id="l00369" name="l00369"></a><span class="lineno">  369</span>s32 sceKernelQueryModuleInfo(SceUID modId, <a class="code hl_struct" href="structSceKernelModuleInfo.html">SceKernelModuleInfo</a> *pModInfo);</div>
+<div class="line"><a id="l00370" name="l00370"></a><span class="lineno">  370</span></div>
+<div class="line"><a id="l00379" name="l00379"></a><span class="lineno">  379</span>SceUID sceKernelGetModuleId(<span class="keywordtype">void</span>);</div>
+<div class="line"><a id="l00380" name="l00380"></a><span class="lineno">  380</span></div>
+<div class="line"><a id="l00391" name="l00391"></a><span class="lineno">  391</span>SceUID sceKernelGetModuleIdByAddress(<span class="keyword">const</span> <span class="keywordtype">void</span> *addr);</div>
+<div class="line"><a id="l00392" name="l00392"></a><span class="lineno">  392</span></div>
+<div class="line"><a id="l00403" name="l00403"></a><span class="lineno">  403</span>s32 sceKernelGetModuleGPByAddress(<span class="keyword">const</span> <span class="keywordtype">void</span> *addr, u32 *pGP);</div>
+<div class="line"><a id="l00404" name="l00404"></a><span class="lineno">  404</span></div>
+<div class="line"><a id="l00418" name="l00418"></a><span class="lineno">  418</span>s32 sceKernelGetModuleIdList(SceUID *pModIdList, SceSize size, u32 *pIdCount);</div>
+<div class="line"><a id="l00419" name="l00419"></a><span class="lineno">  419</span> </div>
+<div class="line"><a id="l00420" name="l00420"></a><span class="lineno">  420</span><span class="comment">/* Misc */</span></div>
+<div class="line"><a id="l00421" name="l00421"></a><span class="lineno">  421</span></div>
+<div class="line"><a id="l00430" name="l00430"></a><span class="lineno">  430</span>SceBool sceKernelCheckTextSegment(<span class="keywordtype">void</span>);</div>
+<div class="line"><a id="l00431" name="l00431"></a><span class="lineno">  431</span> </div>
+<div class="line"><a id="l00432" name="l00432"></a><span class="lineno">  432</span><span class="preprocessor">#endif  </span><span class="comment">/* MODULEMGR_USER_H */</span><span class="preprocessor"></span></div>
 <div class="ttc" id="astructSceKernelLMOption_html"><div class="ttname"><a href="structSceKernelLMOption.html">SceKernelLMOption</a></div><div class="ttdef"><b>Definition</b> modulemgr_options.h:20</div></div>
 <div class="ttc" id="astructSceKernelModuleInfo_html"><div class="ttname"><a href="structSceKernelModuleInfo.html">SceKernelModuleInfo</a></div><div class="ttdef"><b>Definition</b> modulemgr_moduleInfo.h:12</div></div>
 <div class="ttc" id="astructSceKernelSMOption_html"><div class="ttname"><a href="structSceKernelSMOption.html">SceKernelSMOption</a></div><div class="ttdef"><b>Definition</b> modulemgr_options.h:38</div></div>
