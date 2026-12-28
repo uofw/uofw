@@ -33,7 +33,7 @@ SCE_MODULE_BOOTSTART("ThreadManInit");
 SCE_MODULE_REBOOT_BEFORE("ThreadManRebootBefore");
 SCE_SDK_VERSION(SDK_VERSION);
 
-// 0x00019F40 (exported as ThreadManForKernel_921B7ACD)
+// 0x00019F40 (exported as a ThreadManForKernel variable)
 /* Aligned on a data cache line (64 bytes), as in the original module (it follows g_sysTimerSavedCounter). */
 SceThreadman g_threadman __attribute__((aligned(64)));
 
@@ -1953,9 +1953,8 @@ s32 ThreadManForUser_28BFD974(SceUID blockId, s32 (*func)(void *), void *argp)
     pspSetK1(oldK1);
     {
         /*
-         * The original also loads 0xDEADBEEF into $v1, the second return register of the syscall, which this
-         * function never reads: a dead register write C cannot express, so the original source must have set it with a
-         * register variable / asm. Hand-written register effect.
+         * The original also returns 0xDEADBEEF in $v1, the second return register of the syscall; C cannot express
+         * that write.
          */
         asm volatile("li $v1, 0xDEADBEEF" : : : "$3");
     }
@@ -2011,9 +2010,8 @@ s32 sceKernelExtendThreadStack(SceSize size, s32 (*func)(void *), void *argp)
     pspSetK1(oldK1);
     {
         /*
-         * The original also loads 0xDEADBEEF into $v1, the second return register of the syscall, which this
-         * function never reads: a dead register write C cannot express, so the original source must have set it with a
-         * register variable / asm. Hand-written register effect.
+         * The original also returns 0xDEADBEEF in $v1, the second return register of the syscall; C cannot express
+         * that write.
          */
         asm volatile("li $v1, 0xDEADBEEF" : : : "$3");
     }

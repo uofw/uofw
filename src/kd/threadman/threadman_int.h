@@ -56,7 +56,7 @@ typedef struct SceThreadmanListEntry {
 /*
  * COP0 control register write that can take $zero directly: a constant 0 is written as "ctc0 $zero, $n" (operand
  * constraint "dJ" + %z), as everywhere in the original module (7 sites) and in other kernel modules (sysmem,
- * interruptman, exceptionman; survey33/ctc0zero.py). common/cop0.h's pspCop0CtrlSet() only takes a register ("r"),
+ * interruptman, exceptionman). common/cop0.h's pspCop0CtrlSet() only takes a register ("r"),
  * which makes the compiler materialize 0 in a register (often a callee-saved one) first.
  */
 static inline void threadmanCop0CtrlSet(int reg, int val)

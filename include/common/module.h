@@ -16,7 +16,6 @@
 #define MODULE_VERSION_MAJOR                    (1)
 #define MODULE_VERSION_NUMBER_CATEGORY_SIZE     (2) /* current number category size */
 
-/** Module Info section data. */
 /* Marks a char array that need not be NUL-terminated (GCC >= 8 warns otherwise when a string fills it). */
 #if defined(__GNUC__) && __GNUC__ >= 8
 #define SCE_NONSTRING __attribute__((nonstring))
@@ -24,6 +23,7 @@
 #define SCE_NONSTRING
 #endif
 
+/** Module Info section data. */
 typedef struct  {
     /** 
      * The attributes of a module. Bitwise OR'ed values from ::SceModuleAttribute 
