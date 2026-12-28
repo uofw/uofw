@@ -31,6 +31,7 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define ATA_AHB_BASE            0xBD600000
 
 #define ATA_REG_ERROR           0x01    /* error register (read)                 */
+#define ATA_REG_INT_REASON      0x02    /* ATAPI interrupt reason (sector count) */
 #define ATA_REG_DEVICE          0x06    /* device / head select                  */
 #define ATA_REG_STATUS          0x07    /* primary command / status register     */
 #define ATA_REG_ALT_STATUS      0x0E    /* alternate status / device control     */
@@ -56,7 +57,13 @@ SCE_SDK_VERSION(SDK_VERSION);
 
 /* ATA status register bits. */
 #define ATA_STATUS_ERR          0x01    /* error                                 */
+#define ATA_STATUS_DRQ          0x08    /* data request                          */
 #define ATA_STATUS_BSY          0x80    /* busy                                  */
+
+/* ATAPI interrupt-reason register bits. */
+#define ATA_INT_REASON_CD       0x01    /* command / data                        */
+#define ATA_INT_REASON_IO       0x02    /* input / output                        */
+#define ATA_INT_REASON_REL      0x04    /* release                               */
 
 /* Device-control register bits (written to ATA_REG_ALT_STATUS). */
 #define ATA_DEVCTL_SRST         0x04    /* software reset                        */
@@ -166,6 +173,51 @@ static void ataStopTimeout(SceUID alarmId)
 static s32 ataTimedOut(void)
 {
     return g_ata.timeoutFired;
+}
+
+void *sceAtaGetAtaDrive(s32 device);
+s32 sceAtaIsUmdDrive(void);
+
+/**
+ * Called from the command wait loops: if this is a UMD drive and an event is
+ * pending, run the registered handler (with its own gp). Returns 0 to keep
+ * waiting, otherwise an ATA error describing why the wait should stop.
+ */
+static s32 ataServiceDrive(s32 device)
+{
+    SceAtaDrive *drive;
+    s32 stat;
+
+    if (!sceAtaIsUmdDrive())
+        return 0;
+
+    drive = (SceAtaDrive *)sceAtaGetAtaDrive(device);
+    stat = (drive == NULL) ? (s32)SCE_ATA_ERROR_NO_DEVICE : (s32)drive->stat;
+
+    if (stat == (s32)SCE_ATA_ERROR_NO_DEVICE || (stat & 0x10)) {
+        if (g_ata.intrStateFlag & 0xF)
+            return 0x80211020;
+        return 0;
+    }
+
+    if ((g_ata.unkC4 & 2) == 0)
+        return 0;
+    if (g_ata.intrStateFlag & 0xD)
+        return 0x80210003;
+
+    if (g_ata.handlerFunc != NULL) {
+        /* volatile: force the caller's gp to be spilled before the swap so it
+         * survives the cross-module handler call and is restored afterwards. */
+        volatile s32 oldGp = pspSetGp(g_ata.handlerGp);
+        s32 handled;
+
+        handled = ((s32 (*)(void *))g_ata.handlerFunc)(&g_ata.handlerFunc);
+        pspSetGp(oldGp);
+
+        if (handled != 0)
+            return 0;
+    }
+    return 0x80210003;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -836,7 +888,118 @@ s32 sceAtaWaitBusBusyIE(void)
         sceKernelDelayThread(100);
     }
 }
-s32 sceAtaCheckXferReady(void) { return 0; }
+/**
+ * Wait for the drive to become ready for the next transfer phase, servicing the
+ * registered handler on every poll. waitMode 1 waits up to 1 s for DRQ;
+ * waitMode 2 waits up to 5 s for the ATAPI data-in interrupt-reason/status
+ * combination, polling tightly for the small transfer kinds (2 or 8) and with
+ * a 50 us back-off otherwise. Any other waitMode returns immediately.
+ */
+s32 sceAtaCheckXferReady(s32 device, s32 waitMode, s32 xferKind)
+{
+    SceUID alarmId;
+    s32 r;
+
+    sceAtaWaitBusBusy1();
+
+    if (waitMode == 1) {
+        s32 backoff = 0;
+
+        alarmId = ataStartTimeout(1000000);
+        if (alarmId < 0)
+            return alarmId;
+
+        for (;;) {
+            s8 st = (s8)ATA_HW8(ATA_REG_ALT_STATUS);
+
+            r = ataServiceDrive(device);
+            if (r != 0) {
+                ataStopTimeout(alarmId);
+                return r;
+            }
+            if (ATA_HW8(ATA_REG_ALT_STATUS) & ATA_STATUS_ERR) {
+                ataStopTimeout(alarmId);
+                return 0x8021100D;
+            }
+            if (backoff)
+                sceKernelDelayThread(50);
+            backoff = 1;
+            if (st & ATA_STATUS_DRQ)
+                break;
+        }
+        ataStopTimeout(alarmId);
+        return 0;
+    }
+
+    if (waitMode == 2) {
+        alarmId = ataStartTimeout(5000000);
+        if (alarmId < 0)
+            return alarmId;
+
+        if (xferKind == 2 || xferKind == 8) {
+            /* Tight poll (no back-off); recognises the command-complete phase. */
+            for (;;) {
+                u8 reason = ATA_HW8(ATA_REG_INT_REASON);
+                s8 st = (s8)ATA_HW8(ATA_REG_ALT_STATUS);
+
+                if (st & ATA_STATUS_ERR) {
+                    ataStopTimeout(alarmId);
+                    return 0x8021100F;
+                }
+                if (reason == (ATA_INT_REASON_CD | ATA_INT_REASON_IO) &&
+                    (u8)st == 0x40) {
+                    ataStopTimeout(alarmId);
+                    return 0x80211017;
+                }
+                if (ataTimedOut())
+                    return 0xC0212004;
+                r = ataServiceDrive(device);
+                if (r != 0) {
+                    ataStopTimeout(alarmId);
+                    return r;
+                }
+                if ((reason & ATA_INT_REASON_IO) && !(reason & ATA_INT_REASON_CD) &&
+                    !(reason & ATA_INT_REASON_REL) && st >= 0 && (st & ATA_STATUS_DRQ))
+                    break;
+            }
+        } else {
+            s32 backoff = 0;
+
+            /* Re-arm (matches retail; the first alarm id above is discarded). */
+            alarmId = ataStartTimeout(5000000);
+            if (alarmId < 0)
+                return alarmId;
+
+            for (;;) {
+                u8 reason = ATA_HW8(ATA_REG_INT_REASON);
+                s8 st = (s8)ATA_HW8(ATA_REG_ALT_STATUS);
+
+                if (st & ATA_STATUS_ERR) {
+                    ataStopTimeout(alarmId);
+                    return 0x8021100F;
+                }
+                if (ataTimedOut())
+                    return 0xC0212004;
+                r = ataServiceDrive(device);
+                if (r != 0) {
+                    ataStopTimeout(alarmId);
+                    return r;
+                }
+                if (backoff)
+                    sceKernelDelayThread(50);
+                backoff = 1;
+                if ((reason & ATA_INT_REASON_IO) && !(reason & ATA_INT_REASON_CD) &&
+                    !(reason & ATA_INT_REASON_REL) && st >= 0 && (st & ATA_STATUS_DRQ))
+                    break;
+            }
+        }
+        ataStopTimeout(alarmId);
+        return 0;
+    }
+
+    ataStopTimeout(0);
+    return 0;
+}
 s32 sceAtaCheckPacketCmdComplete(void) { return 0; }
 s32 sceAtaExecPacketCmdIE(void) { return 0; }
 s32 sceAtaCheckDeviceReady(void) { return 0; }
