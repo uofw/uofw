@@ -1176,55 +1176,221 @@ s32 sceRtcGetTime64_t(void)
 //    return SCE_ERROR_OK;
 //}
 
+/**
+ * Convert a tick to a broken-down date.
+ *
+ * The tick counts microseconds since 0001-01-01 00:00:00 in the proleptic
+ * Gregorian calendar. The day count is split off and resolved to a calendar
+ * date with 400/100/4-year chunking followed by a per-year and a per-month
+ * walk; the microsecond remainder becomes the time of day.
+ *
+ * @param date Receives the date.
+ * @param tick The tick to convert.
+ *
+ * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED if a user-mode caller
+ *         passed a kernel pointer.
+ */
 // Subroutine sceRtc_7ED29E40 - Address 0x00001D74 - Aliases: sceRtc_driver_7ED29E40, sceRtc_driver_E7B3ABF4
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcSetTick(pspTime *date, const u64 *tick)
 {
-    (void)date;
-    (void)tick;
+    s32 oldK1 = pspShiftK1();
+    u64 t;
+    u64 rem;
+    s32 days;
+    s32 secOfDay;
+    const s8 *row;
+    int year;
+    int m;
+
+    if (!pspK1PtrOk(date) || !pspK1PtrOk(tick)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    t = *tick;
+    days = (s32)(t / TICKS_PER_DAY);
+    rem = t - (u64)days * TICKS_PER_DAY;          /* microseconds into the day */
+
+    secOfDay = (s32)(rem / TICKS_PER_SECOND);
+    date->microseconds = (u32)(rem - (u64)secOfDay * TICKS_PER_SECOND);
+    date->seconds = secOfDay % 60;
+    date->minutes = (secOfDay / 60) % 60;
+    date->hour = secOfDay / 3600;
+
+    /* Resolve the day count (from 0001-01-01) to a year. */
+    year = 1;
+    if (days > 146096) {                          /* whole 400-year cycles */
+        s32 n = days / 146097;
+        year += n * 400;
+        days -= n * 146097;
+    }
+    if (days > 36523) {                           /* whole centuries */
+        s32 n = days / 36524;
+        year += n * 100;
+        days -= n * 36524;
+        if (days == 0) {                          /* last day of a non-leap century */
+            days = 365;
+            year -= 1;
+        }
+    }
+    if (days >= 1461) {                           /* whole 4-year cycles */
+        s32 n = days / 1461;
+        year += n * 4;
+        days -= n * 1461;
+    }
+    for (;;) {                                    /* remaining whole years */
+        s32 daysInYear = sceRtcIsLeapYear(year) ? 366 : 365;
+        if (days < daysInYear)
+            break;
+        days -= daysInYear;
+        year += 1;
+    }
+    date->year = year;
+
+    /* `days` is now the zero-based day of the year; walk the month lengths. */
+    row = sceRtcIsLeapYear(year) ? &g_daysInMonth[12] : &g_daysInMonth[0];
+    for (m = 0; days >= row[m]; m++)
+        days -= row[m];
+
+    date->month = m + 1;
+    date->day = days + 1;
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
-// TODO: Finish/Fix.
+/**
+ * Convert a broken-down date to a tick.
+ *
+ * The year must be 1-9999; the month is clamped to 1-12 and the other fields
+ * are taken as given. The result counts microseconds since 0001-01-01
+ * 00:00:00 (proleptic Gregorian).
+ *
+ * @param date The date to convert.
+ * @param tick Receives the tick; may be NULL to validate @p date only.
+ *
+ * @return SCE_ERROR_OK, SCE_ERROR_PRIV_REQUIRED if a user-mode caller passed a
+ *         kernel pointer, or SCE_ERROR_INVALID_VALUE if the year is out of range.
+ */
 // Subroutine sceRtc_6FF40ACC - Address 0x000020B0 - Aliases: sceRtc_driver_6FF40ACC
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetTick(const pspTime *date, u64 *tick)
 {
-    //s32 s0, s1;
-    //u64 *oldTick = tick;    //s2/s3
     s32 oldK1 = pspShiftK1();
-    (void)date;
+    u64 days;
+    const s8 *row;
+    int year;
+    int month;
+    int m;
 
-    /* Validate address of tick */
-    if ((pspGetK1() & (int)tick) < 0) {
+    if (!pspK1PtrOk(date) || !pspK1PtrOk(tick)) {
+        pspSetK1(oldK1);
         return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    year = date->year;
+    if (year < 1 || year > 9999) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_VALUE;
+    }
+
+    /* Days from 0001-01-01 to the first of January of `year`. */
+    days = (u64)(s32)(year * 365 + (year + 3) / 4 - (year + 99) / 100
+                      + (year + 399) / 400 - 366);
+
+    month = date->month;
+    if (month == 0)
+        month = 1;
+    else if (month > 12)
+        month = 12;
+
+    row = sceRtcIsLeapYear(year) ? &g_daysInMonth[12] : &g_daysInMonth[0];
+    for (m = 0; m < month - 1; m++)
+        days += row[m];
+
+    days += date->day - 1;
+
+    if (tick != NULL) {
+        *tick = ((((days * 24 + date->hour) * 60 + date->minutes) * 60
+                  + date->seconds) * TICKS_PER_SECOND) + date->microseconds;
     }
 
     pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
+/**
+ * Add a (signed) number of months to a tick.
+ *
+ * The month and year are advanced with calendar arithmetic; if the resulting
+ * day would overflow the new month (e.g. the 31st rolled into February) it is
+ * clamped to the last day of that month.
+ */
 // Subroutine sceRtc_DBF74F1B - Address 0x00002354 - Aliases: sceRtc_driver_E45726F6
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddMonths(u64 *destTick, const u64 *srcTick, int numMonths)
 {
-    (void)destTick;
-    (void)srcTick;
-    (void)numMonths;
+    s32 oldK1 = pspShiftK1();
+    pspTime date;
+    int totalMonths;
+    int days;
+
+    if (!pspK1PtrOk(destTick) || !pspK1PtrOk(srcTick)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    sceRtcSetTick(&date, srcTick);
+
+    totalMonths = date.year * 12 + date.month + numMonths;
+    date.year = (totalMonths - 1) / 12;
+    date.month = ((totalMonths - 1) % 12) + 1;
+
+    days = sceRtcGetDaysInMonth(date.year, date.month);
+    if ((s32)date.day > days)
+        date.day = days;
+
+    sceRtcGetTick(&date, destTick);
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
+/**
+ * Add a (signed) number of years to a tick.
+ *
+ * Only the year changes; a February 29th that lands in a common year is
+ * clamped to the 28th.
+ */
 // Subroutine sceRtc_42842C77 - Address 0x00002450 - Aliases: sceRtc_driver_AAAE90FF
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddYears(u64 *destTick, const u64 *srcTick, int numYears)
 {
-    (void)destTick;
-    (void)srcTick;
-    (void)numYears;
+    s32 oldK1 = pspShiftK1();
+    pspTime date;
+    int days;
+
+    if (!pspK1PtrOk(destTick) || !pspK1PtrOk(srcTick)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    sceRtcSetTick(&date, srcTick);
+
+    date.year += numYears;
+
+    days = sceRtcGetDaysInMonth(date.year, date.month);
+    if ((s32)date.day > days)
+        date.day = days;
+
+    sceRtcGetTick(&date, destTick);
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
