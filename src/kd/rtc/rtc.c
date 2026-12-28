@@ -2690,39 +2690,78 @@ s32 sceRtcFormatRFC3339LocalTime(char *pszDateTime, const u64 *pUtc)
     return res;
 }
 
-// TODO: Finish
-// Address - 0x00003B40
-void getTimeOfDayHandler (u32 *a0, int arg2)
-{
-    (void)a0;
-    (void)arg2;
-    //u32 *s0 = a0;
-    //u32 s1 = 1;
+/* Register the kernel's libc time-function hooks (SysclibForKernel export). */
+extern s32 sceKernelRegisterRtcFunc(void *clockFunc, void *timeFunc,
+                                    void *getTimeOfDayFunc, void *secureTickFunc);
 
-    //return s1;
+u32 clockHandler(void);
+void timeHandler(u32 *out);
+
+/**
+ * gettimeofday() backend: break the current tick into a time of day.
+ *
+ * @param tv Receives {seconds since midnight, microseconds}, when not NULL.
+ * @param tz Receives a zeroed {minuteswest, dsttime} pair, when not NULL.
+ *
+ * @return SCE_ERROR_OK.
+ */
+// Address - 0x00003B40
+int getTimeOfDayHandler(u32 *tv, u32 *tz)
+{
+    pspTime date;
+    u64 tick;
+
+    sceRtcGetCurrentTick(&tick);
+    sceRtcSetTick(&date, &tick);
+
+    if (tv != NULL) {
+        tv[0] = date.hour * 3600 + date.minutes * 60 + date.seconds;
+        tv[1] = date.microseconds;
+    }
+    if (tz != NULL) {
+        tz[0] = 0;
+        tz[1] = 0;
+    }
+    return SCE_ERROR_OK;
 }
 
-// DONE!
 // Subroutine sub_00003BCC - Address 0x00003BCC
 void registerFunctions(void)
 {
-    //sceKernelRegisterRtcFunc(clockHandler, timeHandler, getTimeOfDayHandler, sceRtcGetCurrentSecureTick());
+    sceKernelRegisterRtcFunc((void *)clockHandler, (void *)timeHandler,
+                             (void *)getTimeOfDayHandler,
+                             (void *)sceRtcGetCurrentSecureTick);
 }
 
-// DONE! ASM OK!
-// Size for "tick" is wrong on purpose. It'll still run properly though.
+/**
+ * clock() backend: the low 32 bits of the current tick.
+ *
+ * @return The current tick's low word (microseconds).
+ */
 // Address 0x00003C04
-u32 clockHandler (void)
+u32 clockHandler(void)
 {
-    u32 tick[2];    // upper + lower
-    sceRtcGetCurrentTick((u64 *)tick);
-    return tick[0];
+    u64 tick;
+
+    sceRtcGetCurrentTick(&tick);
+    return ((u32 *)&tick)[0];
 }
 
-// TODO: Finish.
+/**
+ * time() backend: the current time in Unix seconds.
+ *
+ * @param out Receives the current time_t value, when not NULL.
+ */
 // Address 0x00003C24
-void timeHandler (int arg1)
+void timeHandler(u32 *out)
 {
-    (void)arg1;
-    //u32 s0[8] = (u32)arg1;
+    pspTime date;
+    u64 tick;
+    u32 t;
+
+    sceRtcGetCurrentTick(&tick);
+    sceRtcSetTick(&date, &tick);
+    sceRtcGetTime_t(&date, &t);
+    if (out != NULL)
+        *out = t;
 }
