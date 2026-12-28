@@ -2569,7 +2569,8 @@ s32 sceRtcFormatRFC2822(char *pszDateTime, const u64 *pUtc, int iTimeZoneMinutes
  *
  * Produces "YYYY-MM-DDTHH:MM:SS.ffZ" when @p iTimeZoneMinutes is zero, or
  * "...+HH:MM" / "...-HH:MM" otherwise (fractional part is hundredths of a
- * second). The caller's buffer must hold at least 26 bytes.
+ * second). The caller's buffer must hold at least 24 bytes for the "Z" form
+ * and 29 bytes when a non-zero offset adds "+HH:MM" / "-HH:MM".
  *
  * @param pszDateTime     Receives the formatted, NUL-terminated string.
  * @param pUtc            The tick to format, or NULL for the current tick.
