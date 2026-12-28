@@ -16,8 +16,10 @@
  */
 
 #include <common_header.h>
+#include <common_imp.h>
 #include <interruptman.h>
 #include <threadman_kernel.h>
+#include <mediaman_kernel.h>
 #include <syscon.h>
 #include <clockgen.h>
 #include <lowio_gpio.h>
@@ -40,7 +42,33 @@ static s32    g_driveStatus;            /* v0xA580 - UMD drive status flags */
 static s32   *g_umdDev;                 /* v0xA4A0 - device object pointer */
 static s32    g_alarmFired;             /* v0xA3A4 - alarm "fired" flag */
 
-s32 sceUmdMan_driver_ED53D164(s32 apitype);
+/*
+ * Insert/eject UMD callback registry - retail table at v0xA3A8, two 16-byte
+ * slots. Each registrant saves its own gp so the dispatcher can invoke the
+ * callback with the registrant module's gp active (see umdManDispatchInsEject).
+ */
+typedef s32 (*UmdManInsEjectCbFn)(s32 event, void *cbArg, s32 arg2);
+
+typedef struct {
+    s32                id;      /* +0  event mask the callback listens for */
+    s32                gp;      /* +4  registrant's gp register value */
+    void              *cbArg;   /* +8  user argument passed to the callback */
+    UmdManInsEjectCbFn cb;      /* +12 callback entry point */
+} UmdManInsEjectCb;
+
+static UmdManInsEjectCb g_insEjectCb[2];   /* v0xA3A8 */
+static s32    g_notifyState;               /* v0xA3C8 - gates detect-callback notify masking */
+static SceUID g_driveStatEvf;              /* v0x91C0 - drive-status change event flag */
+static s32    g_cachedPresence;            /* v0xA45C - cached media-presence flag */
+
+s32   sceUmdMan_driver_ED53D164(s32 apitype);
+void *sceUmdMan_driver_47E2B6D8(s32 arg);
+
+/* sceUmd export used by the notify path, not declared in mediaman_kernel.h */
+extern SceUID sceUmdGetDetectUMDCallBackId(void);
+
+static s32 umdManNotifyDriveStatus(s32 status);
+static s32 umdManDispatchInsEject(s32 event, s32 arg2);
 
 /* ======================================================================== */
 /* Alarm handler - retail 0x9a44                                            */
@@ -146,6 +174,106 @@ s32 sceUmdMan_driver_D29D7FF4(void)
 }
 
 /* ======================================================================== */
+/* Insert/eject callback registry and drive-status notification             */
+/* ======================================================================== */
+
+/* 0x9a18 - read the detect-callback notify-mode flag (kept out-of-line to
+ * match the retail call site) */
+static __attribute__((noinline)) s32 umdManGetNotifyState(void)
+{
+    return g_notifyState;
+}
+
+/* 0xa6e4 - cache the media-presence flag under an interrupt guard */
+static void umdManSetCachedPresence(s32 present)
+{
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    g_cachedPresence = present;
+    sceKernelCpuResumeIntr(intr);
+}
+
+/*
+ * 0x94d0 - react to a disc swap by comparing the freshly read disc id against
+ * the cached one.
+ * TODO: reverse (ATA-dependent; needs the libsceAta_driver stub). Currently a
+ * documented stub, reached only from the insert path tail below.
+ */
+static s32 umdManHandleMediaSwap(void *discId, s32 arg2)
+{
+    (void)discId;
+    (void)arg2;
+    return 0;
+}
+
+/* 0x31ac - notify the registered detect-UMD callback of a drive-status change */
+static s32 umdManNotifyDriveStatus(s32 status)
+{
+    SceUID cbId;
+
+    cbId = sceUmdGetDetectUMDCallBackId();
+
+    if ((status & 0x30) != 0) {
+        umdManSetCachedPresence(1);
+        sceKernelSetEventFlag(g_driveStatEvf, 1);
+    } else if ((status & 0x9) != 0) {
+        umdManSetCachedPresence(0);
+        sceKernelSetEventFlag(g_driveStatEvf, 1);
+    }
+
+    if (sceKernelGetThreadmanIdType(cbId) == SCE_KERNEL_TMID_Callback) {
+        if (umdManGetNotifyState() == 1) {
+            if ((status & 0x20) != 0)
+                sceKernelNotifyCallback(cbId, status | 0x10);
+            else if ((status & 0x10) == 0)
+                sceKernelNotifyCallback(cbId, status);
+        } else {
+            sceKernelNotifyCallback(cbId, status);
+        }
+    }
+    sceUmdSetDriveStatus(status);
+    return 0;
+}
+
+/* 0x940c - dispatch an insert/eject event to the first matching callback */
+static s32 umdManDispatchInsEject(s32 event, s32 arg2)
+{
+    s32 ret;
+    int i;
+
+    ret = 0;
+    for (i = 0; i < 2; i++) {
+        if ((g_insEjectCb[i].id & event) != 0) {
+            s32 savedGp;
+
+            /*
+             * Run the callback with the registrant module's gp active. The
+             * save must be a volatile read: pspGetGp()'s plain-asm read is
+             * eliminated by CSE when the save and restore wrap a single call,
+             * which would leave gp pointing at the registrant on return.
+             */
+            __asm__ __volatile__ ("move %0, $gp" : "=r" (savedGp));
+            pspSetGp(g_insEjectCb[i].gp);
+            ret = g_insEjectCb[i].cb(event, g_insEjectCb[i].cbArg, arg2);
+            pspSetGp(savedGp);
+            if (ret < 0)
+                return ret;
+            /*
+             * Insert events (bit 0x10) finish by reconciling the swapped disc.
+             * sceUmdMan_driver_47E2B6D8 / umdManHandleMediaSwap are ATA-pending,
+             * so this tail is inert until the libsceAta_driver stub lands.
+             */
+            if ((event & 0x10) != 0)
+                ret = umdManHandleMediaSwap(
+                    *(void **)((u8 *)sceUmdMan_driver_47E2B6D8(0) + 64), arg2);
+            return ret;
+        }
+    }
+    return ret;
+}
+
+/* ======================================================================== */
 /* Stubs pending reverse engineering                                        */
 /* ======================================================================== */
 
@@ -243,10 +371,15 @@ s32 sceUmdMan_driver_266580BB(void)
     return 0;
 }
 
-// 0x37a8  0x47e2b6d8  TODO: reverse
-s32 sceUmdMan_driver_47E2B6D8(void)
+/*
+ * 0x37a8  0x47E2B6D8 - fetch (lazily initialising) the cached ATA device
+ * context. Returns a pointer to the context, or NULL.
+ * TODO: reverse (ATA-dependent; needs the libsceAta_driver stub).
+ */
+void *sceUmdMan_driver_47E2B6D8(s32 arg)
 {
-    return 0;
+    (void)arg;
+    return NULL;
 }
 
 // 0x3810  0xd372d6f3  TODO: reverse
@@ -483,18 +616,61 @@ s32 sceUmdMan_driver_BE985DA1(void)
     return 0;
 }
 
-// 0x9278  0x3c8c523d  TODO: reverse (insert/eject callback registry; needs gp-swap dispatch)
+/* 0x9278  0x3C8C523D - register an insert/eject UMD callback */
 s32 sceUmdManRegisterInsertEjectUMDCallBack(s32 id, void *cb, void *cbArg)
 {
-    (void)id; (void)cb; (void)cbArg;
-    return 0;
+    s32 intr;
+    s32 err;
+    int i;
+
+    intr = sceKernelCpuSuspendIntr();
+    err = (s32)SCE_ERROR_ERRNO_NO_MEMORY;       /* no free slot */
+    for (i = 0; i < 2; i++) {
+        if (g_insEjectCb[i].id == 0) {
+            g_insEjectCb[i].id = id;
+            g_insEjectCb[i].gp = pspGetGp();
+            g_insEjectCb[i].cb = (UmdManInsEjectCbFn)cb;
+            g_insEjectCb[i].cbArg = cbArg;
+            err = 0;
+            break;
+        }
+    }
+    sceKernelCpuResumeIntr(intr);
+    if (err != 0)
+        return err;
+
+    /* if the matching drive-status bits are already set, fire the callback now */
+    if ((sceUmdGetDriveStatus() & id) != 0) {
+        err = umdManDispatchInsEject(id, 1);
+        if (err < 0) {
+            sceUmdClearDriveStatus(0x30);
+            umdManNotifyDriveStatus(8);
+        }
+    }
+    return err;
 }
 
-// 0x935c  0xa7536109  TODO: reverse
+/* 0x935c  0xA7536109 - unregister an insert/eject UMD callback */
 s32 sceUmdManUnRegisterInsertEjectUMDCallBack(s32 id)
 {
-    (void)id;
-    return 0;
+    s32 intr;
+    s32 err;
+    int i;
+
+    intr = sceKernelCpuSuspendIntr();
+    err = (s32)SCE_ERROR_ERRNO_FILE_NOT_FOUND;  /* id not registered */
+    for (i = 0; i < 2; i++) {
+        if (g_insEjectCb[i].id == id) {
+            g_insEjectCb[i].cbArg = NULL;
+            g_insEjectCb[i].id = 0;
+            g_insEjectCb[i].cb = NULL;
+            g_insEjectCb[i].gp = 0;
+            err = 0;
+            break;
+        }
+    }
+    sceKernelCpuResumeIntr(intr);
+    return err;
 }
 
 // 0x96d8  0x4fb913a3  TODO: reverse
