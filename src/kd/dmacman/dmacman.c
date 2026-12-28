@@ -1,1031 +1,1052 @@
-#include <dmacman.h>
+/* Copyright (C) 2026 The uOFW team
+   See the file COPYING for copying permission.
+*/
+
+/* DMA manager: hands out DMA operations and schedules them on the 16 channels of the two PL080 DMA controllers. */
+
 #include <common_imp.h>
-
+#include <common/hardware.h>
+#include <dmacman.h>
 #include <interruptman.h>
+#include <sysmem_kdebug.h>
+#include <sysmem_suspend_kernel.h>
 #include <sysmem_sysclib.h>
+#include <threadman_kernel.h>
 
-#define DMACMAN_VERSION_MAJOR   (1)
-#define DMACMAN_VERSION_MINOR   (18)
-
-
-typedef struct {
-    u32 unk0[16];     //0 first 8 are mode1, second 8 are mode 2... whatever that means.
-    sceKernelDmaOperation ops[32]; //64
-    u32 unk2112;      // excluded channels?
-    u32 unk2116;      // reserved channels?
-    u32 unk2120;      // inUse? bit-vector where 1 means ops[bit] is in use
-    sceKernelDmaOperation *op2124; // Free list
-    sceKernelDmaOperation *op2128; // Likely first/head
-    sceKernelDmaOperation *op2132; // Likely last/tail
-    u32 unk2136;      // ddr flush func
-    u32 unk2140;      // evid passed to sceKernelWaitEventFlag
-} SceDmacMan;
-
-SceDmacMan g_dmacman; //8192
-
-void *g_8256;
-
-SCE_MODULE_INFO("sceDMAManager", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_EXCLUSIVE_START |
-                                 SCE_MODULE_ATTR_EXCLUSIVE_LOAD | SCE_MODULE_ATTR_CANT_STOP, 
-                                 DMACMAN_VERSION_MAJOR, DMACMAN_VERSION_MINOR);
+SCE_MODULE_INFO("sceDMAManager", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP | SCE_MODULE_ATTR_EXCLUSIVE_LOAD
+    | SCE_MODULE_ATTR_EXCLUSIVE_START, 1, 8);
 SCE_MODULE_BOOTSTART("_sceDmacManModuleStart");
 SCE_MODULE_REBOOT_BEFORE("_sceDmacManModuleRebootBefore");
 SCE_SDK_VERSION(SDK_VERSION);
 
-inline static s32 pspBitrev(s32 a) {
-    s32 ret;
-    asm __volatile__ ("bitrev %0, %1;" : "=r" (ret) : "r"(a));
-    return ret;
-}
+int sceKernelDmaExit(void *arg0, s32 arg1, s32 arg2, s32 arg3)
+    __attribute__((alias("_sceDmacManModuleRebootBefore")));
 
-inline static s32 pspClz(s32 a) {
-    s32 ret;
-    asm __volatile__ ("clz %0, %1" : "=r"(ret) : "r" (a));
-    return ret;
-}
+/* DMA controller register blocks (PL080_REGS) and their channel registers (PL080_CHREGS). */
+#define DMAC0_BASE              (0xBC900000)
+#define DMAC1_BASE              (0xBCA00000)
+/* System controller: bus clock enable; bit 5 = DMAC0, bit 6 = DMAC1. */
+#define SYSREG_BUS_CLOCK_ADDR   (0xBC100050)
 
-inline static s32 lsbPosition(s32 a) {
-    return pspClz(pspBitrev(a));
-}
+/* sceKernelDmaOperation.uiFlag */
+#define DMA_OP_QUEUED           (0x0001)
+#define DMA_OP_RUNNING          (0x0002)
+#define DMA_OP_ERROR            (0x0010)
+#define DMA_OP_ABORTED          (0x0020)
+#define DMA_OP_DONE             (0x0040)
+#define DMA_OP_ASSIGNED         (0x0100)
+#define DMA_OP_FREE             (0x1000)
 
-s32 _sceDmacManModuleStart(SceSize args __attribute__((unused)), void *argp __attribute__((unused)))
+typedef struct {
+    sceKernelDmaOperation *chOp[16];    // 0x000: operation running on each channel
+    sceKernelDmaOperation ops[32];      // 0x040
+    u32 excludeMask;                    // 0x840
+    u32 reserveMask;                    // 0x844
+    u32 usedMask;                       // 0x848
+    sceKernelDmaOperation *freeList;    // 0x84C
+    sceKernelDmaOperation *queueHead;   // 0x850
+    sceKernelDmaOperation *queueTail;   // 0x854
+    s32 (*ddrFlush)(s32);               // 0x858
+    SceUID evFlag;                      // 0x85C
+} __attribute__((aligned(64))) SceDmacMan;
+
+SceDmacMan g_dmacman; // 0x00002000
+
+static void dmaOpAbort(sceKernelDmaOperation *op);
+static s32 dmaIntrHandler(s32 intrNum, void *arg);
+static s32 dmaOpSchedule(void);
+static s32 dmaSuspendHandler(s32 unk, void *param);
+static s32 dmaResumeHandler(s32 unk, void *param);
+static s32 dmaDummyDdrFlush(s32 arg);
+static void dmacClkEnable(s32 dmac);
+
+static inline void dmacClkDisable(s32 dmac)
 {
-    u32 intr;
-    s32 err = SCE_ERROR_OK;
+    s32 intr = sceKernelCpuSuspendIntr();
+
+    HW(SYSREG_BUS_CLOCK_ADDR) &= ~(0x20 << dmac);
+    sceKernelCpuResumeIntr(intr);
+}
+
+/* Reverses the bit order of 'value' (the 'bitrev' instruction). */
+static inline u32 dmacBitrev(u32 value)
+{
+    u32 ret;
+
+    __asm__ ("bitrev %0, %1" : "=r" (ret) : "r" (value));
+    return ret;
+}
+
+/* Enables the clock of a DMA controller, and resets the controller if the clock was off. */
+static inline void dmacClkEnableInline(s32 dmac)
+{
+    u32 bit = 0x20 << dmac;
+    u32 clk = HW(SYSREG_BUS_CLOCK_ADDR);
+    u32 base;
+    s32 i;
+
+    if ((clk & bit) == 0) {
+        HW(SYSREG_BUS_CLOCK_ADDR) = clk | bit;
+        base = dmac != 0 ? DMAC1_BASE : DMAC0_BASE;
+        HW(base + 0x30) |= 1;
+        HW(base + 0x34) = 0;
+        for (i = 0; i < 8; i++) {
+            HW(base + 0x100 + i * 0x20) = 0;
+            HW(base + 0x104 + i * 0x20) = 0;
+            HW(base + 0x108 + i * 0x20) = 0;
+            HW(base + 0x10C + i * 0x20) = 0;
+            HW(base + 0x110 + i * 0x20) = 0;
+        }
+        HW(base + 8) = 0xFF;
+        HW(base + 0x10) = 0xFF;
+    }
+}
+
+/* Subroutine module_bootstart - Address 0x00000000 */
+int _sceDmacManModuleStart(SceSize argSize __attribute__((unused)), const void *argBlock __attribute__((unused)))
+{
+    s32 intr;
+    s32 err;
+    s32 i;
 
     intr = sceKernelCpuSuspendIntr();
-    memset(&g_dmacman.ops, 0, 2048);
-
-    g_dmacman.op2124 = &g_dmacman.ops[0];
-    for (int i = 0; i < 31; i++) {
-        g_dmacman.ops[i].pNext = &g_dmacman.ops[i+1];
-        g_dmacman.ops[i+1].pPrev = &g_dmacman.ops[i];
-        g_dmacman.ops[i].uiFlag = 0x1000;
+    memset(g_dmacman.ops, 0, sizeof(g_dmacman.ops));
+    g_dmacman.ops[0].pNext = &g_dmacman.ops[1];
+    g_dmacman.freeList = &g_dmacman.ops[0];
+    for (i = 1; i < 32; i++) {
+        g_dmacman.ops[i].pNext = &g_dmacman.ops[i + 1];
         g_dmacman.ops[i].evpat = 1 << i;
+        g_dmacman.ops[i].pPrev = &g_dmacman.ops[i - 1];
+        g_dmacman.ops[i - 1].uiFlag = DMA_OP_FREE;
     }
-    g_dmacman.ops[31].uiFlag = 0x1000;
-    g_dmacman.ops[31].evpat = 1 << i;
+    g_dmacman.ops[0].evpat = 1;
+    g_dmacman.ops[31].uiFlag = DMA_OP_FREE;
+    g_dmacman.ops[31].pNext = NULL;
+    g_dmacman.queueHead = NULL;
+    g_dmacman.queueTail = NULL;
+    sceKernelRegisterSuspendHandler(0x14, dmaSuspendHandler, NULL);
+    sceKernelRegisterResumeHandler(0x14, dmaResumeHandler, NULL);
 
-    g_dmacman.unk2128 = NULL;
-    g_dmacman.unk2132 = NULL;
-    g_dmacman.unk2140 = 0;
-
-    sceKernelRegisterSuspendHandler(20, suspendHandler, NULL);
-    sceKernelRegisterResumeHandler(20, resumeHandler, NULL);
-
-    err |= sceKernelRegisterIntrHandler(22, 2, interruptHandler, 0, NULL);
-    err |= sceKernelEnableIntr(22);
-    err |= sceKernelRegisterIntrHandler(23, 2, interruptHandler, 1, NULL);
-    err |= sceKernelEnableIntr(23);
-
-    if (err) {
-        sceKernelReleaseIntrHandler(22);
-        sceKernelReleaseIntrHandler(23);
-        err = 0x800202BC;
+    err = 0;
+    for (i = 0; i < 2; i++) {
+        err |= sceKernelRegisterIntrHandler(22 + i, 2, dmaIntrHandler, (void *)i, NULL);
+        err |= sceKernelEnableIntr(22 + i);
     }
-
-    sceKernelDmaRegisterDdrFlush(_dummyDdrFlush);
-
+    if (err < 0) {
+        for (i = 0; i < 2; i++)
+            sceKernelReleaseIntrHandler(22 + i);
+        err = SCE_ERROR_KERNEL_DMAC_REQUEST_FAILED;
+    }
+    sceKernelDmaRegisterDdrFlush(dmaDummyDdrFlush);
     sceKernelCpuResumeIntr(intr);
-
-    g_dmacman.unk2140 = sceKernelCreateEventFlag("SceDmacmanEvflag", 0x200, 0, 0);
-
+    g_dmacman.evFlag = sceKernelCreateEventFlag("SceDmacmanEvflag", 0x200, 0, NULL);
     return err;
 }
 
-s32 _sceDmacManModuleRebootBefore(SceSize args __attribute__((unused)), void *argp __attribute__((unused)))
+/* Subroutine module_reboot_before - Address 0x0000019C */
+int _sceDmacManModuleRebootBefore(void *arg0 __attribute__((unused)), s32 arg1 __attribute__((unused)),
+    s32 arg2 __attribute__((unused)), s32 arg3 __attribute__((unused)))
 {
-    u32 intr, intr2;
-    s32 err = SCE_ERROR_OK;
+    s32 intr;
+    s32 err;
+    s32 i;
+    s32 j;
+    u32 base;
 
     intr = sceKernelCpuSuspendIntr();
-
-    for (int j = 0; j < 8; j++) {
-        HW(0xBC900100 + j*32) |= 4;
-        while (!(HW(0xBC900100 + j*32) & 0x2));
+    for (i = 0; i < 2; i++) {
+        for (j = 0; j < 8; j++) {
+            base = (i != 0 ? DMAC1_BASE + 0x100 : DMAC0_BASE + 0x100) + j * 0x20;
+            HW(base + 0x10) |= 0x40000;
+            while (HW(base + 0x10) & 0x20000)
+                ;
+            HW(base + 0x10) &= 0xFFFF3FFE;
+        }
     }
-
-    for (int j = 0; j < 8; j++) {
-        HW(0xBCA00100 + j*32) |= 4;
-        while (!(HW(0xBCA00100 + j*32) & 0x2));
-    }
-
     sceKernelDmaOpAllCancel();
 
-    HW(0xBC900100 + 48) &= ~0x1;
-    HW(0xBC900100 + 8) = 0xFF;
-    HW(0xBC900100 + 16) = 0xFF;
-    err |= sceKernelReleaseIntrHandler(22);
-    intr2 = sceKernelCpuSuspendIntr();
-    HW(0xBC100000) &= ~0x20;
-    sceKernelCpuResumeIntr(intr2);
-
-    HW(0xBCA00100 + 48) &= ~0x1;
-    HW(0xBCA00100 + 8) = 0xFF;
-    HW(0xBCA00100 + 16) = 0xFF;
-    err |= sceKernelReleaseIntrHandler(23);
-    intr2 = sceKernelCpuSuspendIntr();
-    HW(0xBC100000) &= ~0x40;
-    sceKernelCpuResumeIntr(intr2);
-
+    err = 0;
+    for (i = 0; i < 2; i++) {
+        base = i != 0 ? DMAC1_BASE : DMAC0_BASE;
+        HW(base + 0x30) &= ~1;
+        HW(base + 8) = 0xFF;
+        HW(base + 0x10) = 0xFF;
+        err |= sceKernelReleaseIntrHandler(22 + i);
+        dmacClkDisable(i);
+    }
     sceKernelCpuResumeIntr(intr);
-
-    if (err) {
-        return 0x800202BC;
-    }
-
-    sceKernelDeleteEventFlag(g_dmacman.unk40);
-    return SCE_ERROR_OK;
-}
-s32 sceKernelDmaExit(SceSize args, void *argp) __attribute__((alias ("_sceDmacManModuleRebootBefore")));
-
-
-//0x300
-s32 sceKernelDmaRegisterDdrFlush(void *ddrFlushFunc)
-{
-    g_dmacman.unk2136 = ddrFlushFunc ? ddrFlushFunc : _dummyDdrFlush;
-    return SCE_ERROR_OK;
+    if (err < 0)
+        return SCE_ERROR_KERNEL_DMAC_REQUEST_FAILED;
+    sceKernelDeleteEventFlag(g_dmacman.evFlag);
+    return 0;
 }
 
-//0x328
-void sceKernelDmaSoftRequest(u32 arg0, u32 arg1, u32 arg2, u32 arg3)
+/* Subroutine sceKernelDmaRegisterDdrFlush - Address 0x00000300 */
+s32 sceKernelDmaRegisterDdrFlush(s32 (*func)(s32))
 {
-    u32 baseaddr = arg0? 0xBCA00000 : 0xBC900000;
+    if (func != NULL)
+        g_dmacman.ddrFlush = func;
+    else
+        g_dmacman.ddrFlush = dmaDummyDdrFlush;
+    return 0;
+}
 
-    // TODO: make cleaner
-    if (arg3) {
-        if (arg2) {
-            HW(baseaddr + 44) = (1 << arg1);
-        } else {
-            HW(baseaddr + 40) = (1 << arg1);
-        }
-    } else if (arg2) {
-        HW(baseaddr + 32) = (arg2 << arg1);
+/* Subroutine sceKernelDmaSoftRequest - Address 0x00000328 */
+s32 sceKernelDmaSoftRequest(s32 dmac, s32 line, s32 burst, s32 last)
+{
+    vu32 *regs = (vu32 *)(dmac == 0 ? DMAC0_BASE : DMAC1_BASE);
+
+    if (last == 0) {
+        if (burst != 0)
+            regs[0x20 / 4] = 1 << line;
+        else
+            regs[0x24 / 4] = 1 << line;
     } else {
-        HW(baseaddr + 34) = (1 << arg1); // XXX
+        if (burst != 0)
+            regs[0x28 / 4] = 1 << line;
+        else
+            regs[0x2C / 4] = 1 << line;
     }
-
-    return SCE_ERROR_OK;
+    pspSync();
+    return 0;
 }
 
-//0x388
+/* Subroutine sceKernelDmaOpFree - Address 0x00000388 */
 s32 sceKernelDmaOpFree(sceKernelDmaOperation *op)
 {
-    s32 ret;
-    u32 intr;
+    s32 intr;
 
     intr = sceKernelCpuSuspendIntr();
-
-    if (op) {
-        if (op->unk28 & 0x1000) {
-            ret = 0x800202C3;
-        } else if (arg0->unk28 & 0x1) {
-            ret = 0x800202BE;
-        } else if (arg0->unk28 & 0x2) {
-            ret = 0x800202C0;
-        } else {
-            sceKernelDmaOperation *unk = g_dmacman.unk2124;
-            op->unk0 = unk;
-            op->unk4 = 0;
-            op->unk16 = 0;
-            op->unk28 = 0x1000;
-            op->unk30 = 0xFFFF;
-            op->unk32 = 0;
-            op->unk36 = 0;
-            op->unk40 = 0;
-            op->unk44 = 0;
-            op->unk48 = 0;
-            op->unk56 = 0;
-            if (unk) 
-                unk->unk4 = op;
-            g_dmacman.unk2124 = op;
-            sceKernelClearEventFlag(g_dmacman->unk2140, op->unk24);
-            ret = SCE_ERROR_OK;
-        }
-
-    } else {
-        ret = 0x800202CF;
+    if (op == NULL) {
+        sceKernelCpuResumeIntr(intr);
+        return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
     }
-
+    if (op->uiFlag & DMA_OP_FREE) {
+        sceKernelCpuResumeIntr(intr);
+        return SCE_ERROR_KERNEL_DMAC_OP_FREED;
+    }
+    if (op->uiFlag & DMA_OP_QUEUED) {
+        sceKernelCpuResumeIntr(intr);
+        return SCE_ERROR_KERNEL_DMAC_OP_QUEUED;
+    }
+    if (op->uiFlag & DMA_OP_RUNNING) {
+        sceKernelCpuResumeIntr(intr);
+        return SCE_ERROR_KERNEL_DMAC_OP_RUNNING;
+    }
+    op->pPrev = NULL;
+    op->pNext = g_dmacman.freeList;
+    op->dmaCh = -1;
+    op->HeadLLI = NULL;
+    op->uiSrcAddr = 0;
+    op->cbfunc = NULL;
+    op->uiDestAddr = 0;
+    op->uiLLI = 0;
+    op->uiControl = 0;
+    op->uiConfiguration = 0;
+    if (g_dmacman.freeList != NULL)
+        g_dmacman.freeList->pPrev = op;
+    op->uiFlag = DMA_OP_FREE;
+    g_dmacman.freeList = op;
+    sceKernelClearEventFlag(g_dmacman.evFlag, ~op->evpat);
     sceKernelCpuResumeIntr(intr);
-    return ret;
+    return 0;
 }
 
-//0x488
-s32 sceKernelDmaOpEnQueue(sceKernelDmaOperation *op)
+/* Subroutine sceKernelDmaOpEnQueue - Address 0x00000488 */
+int sceKernelDmaOpEnQueue(sceKernelDmaOperation *op)
 {
-    u32 intr;
-    s32 ret;
-    sceKernelDmaOperation *cur = op;
-    sceKernelDmaOperation *tail = op;
+    sceKernelDmaOperation *cur;
+    s32 intr;
+    s32 err = 0;
 
-    if (!op)
-        return 0x800202CF;
-    if (op->unk8)
-        return 0x800202CD;
-
+    if (op == NULL)
+        return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
+    if (op->pParent != NULL)
+        return SCE_ERROR_KERNEL_DMAC_CHILD_OPERATION;
     intr = sceKernelCpuSuspendIntr();
-    for (; cur; cur = cur->next) {
-        if (cur->unk28 & 0x1) {
-            ret = 0x800202BE;
-            goto cleanup;
-        } else if (cur->unk28 & 0x1000) {
-            ret =  0x800202C3;
-            goto cleanup;
-        } else if (!(cur->unk28 & 0x100)) {
-            ret = 0x800202C1;
-            goto cleanup;
-        } else if (cur->unk28 & 0x2) {
-            ret = 0x800202C0;
-            goto cleanup;
-        } else if (cur->unk28 & 0x70) {
-            ret = 0x800202C4;
-            goto cleanup;
-        }
-        prev = cur;
-    }
-
-    // This seems redundant
-    if (!g_dmacman.unk2128)
-        g_dmacman.unk2128 = op;
-
-    op->unk0 = 0;
-    op->unk4 = g_dmacman.unk2132;
-    if (g_dmacman.unk2132) {
-        g_dmacman.unk2132->unk0 = op;
-    }
-
-    g_dmacman.unk2128 = op;
-    op->unk28 |= 1;
-    _sceKernelDmaSchedule();
-    ret = SCE_ERROR_OK;
-
-cleanup:
-    sceKernelCpuResumeIntr(intr);
-    return ret;
-}
-
-//0x5D4
-s32 sceKernelDmaOpDeQueue(sceKernelDmaOperation *op)
-{
-    u32 intr;
-    s32 ret;
-
-    intr = sceKernelCpuSuspendIntr();
-    if (!op) {
-        ret = 0x800202CF
-    } else if (op->unk28 & 0x1000) {
-        ret = 0x800202C3;
-    } else if (!(op->unk28 & 0x100)) {
-        ret = 0x800202C1;
-    } else if (op->unk28 & 0x2) {
-        ret = 0x800202C0;
-    } else if (!(op->unk28) & 0x1) {
-        ret = 0x800202BF;
-    } else {
-
-        // I'm not sure which is next and which is prev.
-
-        // if op->next
-        //    op->next->prev = op->prev
-        if (op->unk4) {
-            op->unk4->unk0 = op->unk0;
-        }
-
-        // if op->prev
-        //    op->prev->next = op->next
-        if (op->unk0) {
-            op->unk0->unk4 = op->unk4;
-        }
-
-        // if op == head
-        //    head = op->next
-        if (g_dmacman.unk2132 == op) {
-            g_dmacman.unk2132 = op->unk4;
-        }
-
-        // if op == tail
-        //    tail = op->prev;
-        if (g_dmacman.unk2128 == op) {
-            g_dmacman.unk2128 = op->unk0;
-        }
-
-        op->unk0 = NULL;
-        op->unk28 &= ~0x1;
-        ret = SCE_ERROR_OK;
-    }
-
-    sceKernelCpuResumeIntr(intr);
-    return ret;
-}
-
-//0x6DC
-s32 sceKernelDmaOpAllCancel()
-{
-    u32 intr;
-    s32 ret;
-    sceKernelDmaOperation *op = g_dmacman.unk2128;
-    if (!op) {
-        return 0x800202BF;
-    }
-
-    intr = sceKernelCpuSuspendIntr();
-    for (int i = 0; i < 16; i++) {
-        if (*(g_8192 + i*4)) {
+    cur = op;
+    do {
+        if (cur->uiFlag & DMA_OP_QUEUED) {
             sceKernelCpuResumeIntr(intr);
-            return 0x800202C0;
+            return SCE_ERROR_KERNEL_DMAC_OP_QUEUED;
         }
-    }
+        if (cur->uiFlag & DMA_OP_FREE) {
+            sceKernelCpuResumeIntr(intr);
+            return SCE_ERROR_KERNEL_DMAC_OP_FREED;
+        }
+        if (!(cur->uiFlag & DMA_OP_ASSIGNED)) {
+            sceKernelCpuResumeIntr(intr);
+            return SCE_ERROR_KERNEL_DMAC_OP_NOT_ASSIGNED;
+        }
+        if (cur->uiFlag & DMA_OP_RUNNING) {
+            sceKernelCpuResumeIntr(intr);
+            return SCE_ERROR_KERNEL_DMAC_OP_RUNNING;
+        }
+        if (cur->uiFlag & (DMA_OP_ERROR | DMA_OP_ABORTED | DMA_OP_DONE))
+            err = SCE_ERROR_KERNEL_DMAC_OP_USED;
+        if (err < 0) {
+            sceKernelCpuResumeIntr(intr);
+            return err;
+        }
+        cur = cur->pChild;
+    } while (cur != NULL);
 
-    op = g_dmacman.unk2128;
-    while (op) {
-        sceKernelDmaOperation *tmp = op->unk0;
-        op->unk0 = NULL;
-        op->unk4 = NULL;
-        op = tmp;
-    }
-
-    g_dmacman.unk2128 = NULL; // head, I think.
-    g_dmacman.unk2132 = NULL; // tail, I think.
+    if (g_dmacman.queueHead == NULL)
+        g_dmacman.queueHead = op;
+    op->pNext = NULL;
+    op->pPrev = g_dmacman.queueTail;
+    if (g_dmacman.queueTail != NULL)
+        g_dmacman.queueTail->pNext = op;
+    g_dmacman.queueTail = op;
+    op->uiFlag |= DMA_OP_QUEUED;
+    dmaOpSchedule();
     sceKernelCpuResumeIntr(intr);
-    return SCE_ERROR_OK;
+    return 0;
 }
 
-//0x798
-int sceKernelDmaOpSetCallback(sceKernelDmaOperation *op, int (*)(int, int) func, int arg2)
+/* Subroutine sceKernelDmaOpDeQueue - Address 0x000005D4 */
+int sceKernelDmaOpDeQueue(sceKernelDmaOperation *op)
 {
-    if (!op) 
-        return 0x800202CF;
-    if (op->unk28 & 0x1000)
-        return 0x800202C3;
-    if (!(op->unk28 & 0x800))
-        return 0x800202C1;
-    if (op->unk28 & 0x2)
-        return 0x800202C0;
-    if (op->unk28 & 0x70)
-        return 0x800202C4;
+    s32 intr;
 
-    op->unk20 = arg2;
-    op->callback = func;
-    return SCE_ERROR_OK;
-
+    intr = sceKernelCpuSuspendIntr();
+    if (op == NULL) {
+        sceKernelCpuResumeIntr(intr);
+        return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
+    }
+    if (op->uiFlag & DMA_OP_FREE) {
+        sceKernelCpuResumeIntr(intr);
+        return SCE_ERROR_KERNEL_DMAC_OP_FREED;
+    }
+    if (!(op->uiFlag & DMA_OP_ASSIGNED)) {
+        sceKernelCpuResumeIntr(intr);
+        return SCE_ERROR_KERNEL_DMAC_OP_NOT_ASSIGNED;
+    }
+    if (op->uiFlag & DMA_OP_RUNNING) {
+        sceKernelCpuResumeIntr(intr);
+        return SCE_ERROR_KERNEL_DMAC_OP_RUNNING;
+    }
+    if (!(op->uiFlag & DMA_OP_QUEUED)) {
+        sceKernelCpuResumeIntr(intr);
+        return SCE_ERROR_KERNEL_DMAC_OP_NOT_QUEUED;
+    }
+    if (op->pPrev != NULL)
+        op->pPrev->pNext = op->pNext;
+    if (op->pNext != NULL)
+        op->pNext->pPrev = op->pPrev;
+    if (g_dmacman.queueTail == op)
+        g_dmacman.queueTail = op->pPrev;
+    if (g_dmacman.queueHead == op)
+        g_dmacman.queueHead = op->pNext;
+    op->pPrev = NULL;
+    op->uiFlag &= ~DMA_OP_QUEUED;
+    op->pNext = NULL;
+    sceKernelCpuResumeIntr(intr);
+    return 0;
 }
 
-//0x808
-s32 sceKernelDmaOpSetupMemcpy(sceKernelDmaOperation *op, s32 arg1, s32 arg2, s32 arg3)
+/* Subroutine sceKernelDmaOpAllCancel - Address 0x000006DC */
+s32 sceKernelDmaOpAllCancel(void)
 {
-    if (!op)
-        return 0x800202CF;
-    if (op->unk28 & 0x1000)
-        return 0x800202C3;
-    if (!(op->unk28 & 0x100))
-        return 0x800202C1;
-    if (op->unk28 & 0x2)
-        return 0x800202C0;
-    if (op->unk28 & 0x70)
-        return 0x800202C4;
-    if (arg3 < 0x1000) {
-        op->unk32 = arg2;
-        op->unk36 = arg1;
-        op->unk40 = 0;
-        op->unk44 = arg3 & 0x8C4BF000;
-        op->unk48 |= 0xC001;
-    }
+    sceKernelDmaOperation *op;
+    sceKernelDmaOperation *next;
+    s32 intr;
+    s32 i;
 
-    return SCE_ERROR_OK;
-}
-
-//0x8A8
-s32 sceKernelDmaOpSetupNormal(sceKernelDmaOperation *op, s32 arg1, s32 arg2, s32 arg3, s32 arg4)
-{
-    if (!op)
-        return 0x800202CF;
-    if (op->unk28 & 0x1000)
-        return 0x800202C3;
-    if (!(op->unk28 & 0x100))
-        return 0x800202C1;
-    if (op->unk28 & 0x2)
-        return 0x800202C0;
-    if (op->unk28 & 0x70)
-        return 0x800202C4;
-
-    op->unk32 = arg3;
-    op->unk36 = arg2;
-    op->unk40 = 0;
-    op->unk44 = arg4 | 0x80000000;
-    op->unk48 |= (arg1 | 0xC001);
-
-
-    return SCE_ERROR_OK;
-}
-
-//0x938
-u32 sceKernelDmaOpSetupLink(sceKernelDmaOperation *op, arg1 command, void *arg2)
-{
-    void *unk0;
-    void *unk1;
-
-    if (!op)
-        return 0x800202CF;
-    if (op->unk28 & 0x1172 != 0x100) {
-        if (op->unk28 & 0x1000)
-            return 0x800202C3;
-        if (op->unk28 & 0x1172 != 0)
-            return 0x800202C1;
-        if (op->unk28 & 0x2)
-            return 0x800202C0; // unreachable?
-        return 0x800202C4;
-    }
-
-    op->unk48 |= (arg1 | 0xC001);
-    if (!(arg2 & 0x3)) {
-        for (unk0 = KUNCACHED(arg2); unk0->unk8; unk0 = KUNCACHED(unk->unk8));
-        op->unk60 = unk;
-        unk0->unk12 |= 0x80000000
-        unk1 = KUNCACHED(arg2);
-    } else {
-        unk1 = KCACHED(arg2 & 0xFFFFFFF8);
-    }
-
-    op->unk56 = unk1;
-    op->unk32 = unk1->unk0;
-    op->unk36 = unk1->unk4;
-    op->unk40 = unk1->unk8;
-    op->unk44 = unk1->unk12;
-    if (!(arg2 & 0x3)) {
-        g_dmacman.unk2136(4);
-    }
-
-    return SCE_ERROR_OK;
-}
-
-//0xA64
-s32 sceKernelDmaOpSync(sceKernelDmaOperation *op, s32 command, u32 *timeout)
-{
-    s32 err;
-
-    if (!op)
-        return 0x800202CF;
-    if (op->unk28 & 0x1000)
-        return 0x800202C3;
-    if (!(op->unk28 & 0x100))
-        return 0x800202C1;
-    if (op->unk28 & 0x20)
-        return 0x800202C6;
-
-    switch (command) {
-    case 0: {
-        if (op->unk28 & 0x40)
-            return SCE_ERROR_OK;
-        if (op->unk28 & 0x10)
-            return 0x800202C7;
-        if (op->unk28 & 0x1)
-            return 0x800202BE;
-        if (op->unk28 & 0x2)
-            return 0x800202C0;
-        return 0x800202BF
-    }
-    case 1:
-        return sceKernelWaitEventFlag(g_dmacman.unk2140, op1->unk24, 33, NULL, NULL) ?
-            SCE_ERROR_KERNEL_ERROR : SCE_ERROR_OK;
-    case 2:
-        err = sceKernelWaitEventFlag(g_dmacman.unk2140, op1->unk24, 33, NULL, timeout);
-        if (err == SCE_ERROR_OK)
-            return SCE_ERROR_OK;
-        if (err == SCE_ERROR_KERNEL_WAIT_TIMEOUT) {
-            sub_BCC(op1);
-            return 0x800202C2;
+    if (g_dmacman.queueHead == NULL)
+        return SCE_ERROR_KERNEL_DMAC_OP_NOT_QUEUED;
+    intr = sceKernelCpuSuspendIntr();
+    for (i = 0; i < 16; i++) {
+        if (g_dmacman.chOp[i] != NULL) {
+            sceKernelCpuResumeIntr(intr);
+            return SCE_ERROR_KERNEL_DMAC_OP_RUNNING;
         }
-        // intentional fall through
+    }
+    op = g_dmacman.queueHead;
+    while (op != NULL) {
+        next = op->pNext;
+        op->pPrev = NULL;
+        op->pNext = NULL;
+        op = next;
+    }
+    g_dmacman.queueTail = NULL;
+    g_dmacman.queueHead = NULL;
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/* Subroutine sceKernelDmaOpSetCallback - Address 0x00000798 */
+int sceKernelDmaOpSetCallback(sceKernelDmaOperation *op, int (*func)(int, int), int cookie)
+{
+    if (op == NULL)
+        return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
+    if (op->uiFlag & DMA_OP_FREE)
+        return SCE_ERROR_KERNEL_DMAC_OP_FREED;
+    if (!(op->uiFlag & DMA_OP_ASSIGNED))
+        return SCE_ERROR_KERNEL_DMAC_OP_NOT_ASSIGNED;
+    if (op->uiFlag & DMA_OP_RUNNING)
+        return SCE_ERROR_KERNEL_DMAC_OP_RUNNING;
+    if (op->uiFlag & (DMA_OP_ERROR | DMA_OP_ABORTED | DMA_OP_DONE))
+        return SCE_ERROR_KERNEL_DMAC_OP_USED;
+    op->pCookie = (void *)cookie;
+    op->cbfunc = (void *)func;
+    return 0;
+}
+
+/* Subroutine sceKernelDmaOpSetupMemcpy - Address 0x00000808 */
+s32 sceKernelDmaOpSetupMemcpy(sceKernelDmaOperation *op, s32 dst, s32 src, s32 size)
+{
+    if (op == NULL)
+        return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
+    if (op->uiFlag & DMA_OP_FREE)
+        return SCE_ERROR_KERNEL_DMAC_OP_FREED;
+    if (!(op->uiFlag & DMA_OP_ASSIGNED))
+        return SCE_ERROR_KERNEL_DMAC_OP_NOT_ASSIGNED;
+    if (op->uiFlag & DMA_OP_RUNNING)
+        return SCE_ERROR_KERNEL_DMAC_OP_RUNNING;
+    if (op->uiFlag & (DMA_OP_ERROR | DMA_OP_ABORTED | DMA_OP_DONE))
+        return SCE_ERROR_KERNEL_DMAC_OP_USED;
+    if ((u32)size >= 0x1000)
+        return SCE_ERROR_KERNEL_DMAC_TOO_MUCH_SIZE;
+    op->uiSrcAddr = src;
+    op->uiDestAddr = dst;
+    op->uiLLI = 0;
+    op->uiControl = size | 0x8C4BF000;
+    op->uiConfiguration |= 0xC001;
+    return 0;
+}
+
+/* Subroutine sceKernelDmaOpSetupNormal - Address 0x000008A8 */
+s32 sceKernelDmaOpSetupNormal(sceKernelDmaOperation *op, s32 config, u32 dst, u32 src, u32 control)
+{
+    if (op == NULL)
+        return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
+    if (op->uiFlag & DMA_OP_FREE)
+        return SCE_ERROR_KERNEL_DMAC_OP_FREED;
+    if (!(op->uiFlag & DMA_OP_ASSIGNED))
+        return SCE_ERROR_KERNEL_DMAC_OP_NOT_ASSIGNED;
+    if (op->uiFlag & DMA_OP_RUNNING)
+        return SCE_ERROR_KERNEL_DMAC_OP_RUNNING;
+    if (op->uiFlag & (DMA_OP_ERROR | DMA_OP_ABORTED | DMA_OP_DONE))
+        return SCE_ERROR_KERNEL_DMAC_OP_USED;
+    op->uiSrcAddr = src;
+    op->uiDestAddr = dst;
+    op->uiLLI = 0;
+    op->uiControl = control | 0x80000000;
+    op->uiConfiguration |= config | 0xC001;
+    return 0;
+}
+
+/* Subroutine sceKernelDmaOpSetupLink - Address 0x00000938 */
+int sceKernelDmaOpSetupLink(sceKernelDmaOperation *op, int config, u32 *lli)
+{
+    PL080_LLI *head;
+    PL080_LLI *end;
+    u32 align;
+    u32 flags;
+
+    if (op == NULL)
+        return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
+    flags = op->uiFlag & (DMA_OP_FREE | DMA_OP_ASSIGNED | DMA_OP_ERROR | DMA_OP_ABORTED | DMA_OP_DONE | DMA_OP_RUNNING);
+    if (flags != DMA_OP_ASSIGNED) {
+        if (op->uiFlag & DMA_OP_FREE)
+            return SCE_ERROR_KERNEL_DMAC_OP_FREED;
+        /* The firmware tests the whole mask here, not only DMA_OP_ASSIGNED. */
+        if (flags != 0)
+            return SCE_ERROR_KERNEL_DMAC_OP_NOT_ASSIGNED;
+        if (op->uiFlag & DMA_OP_RUNNING)
+            return SCE_ERROR_KERNEL_DMAC_OP_RUNNING;
+        return SCE_ERROR_KERNEL_DMAC_OP_USED;
+    }
+
+    op->uiConfiguration |= config | 0xC001;
+    align = (u32)lli & 3;
+    if (align == 0) {
+        end = KUNCACHED(lli);
+        while (end->LLI != 0)
+            end = KUNCACHED(end->LLI);
+        op->EndLLI = end;
+        end->Control |= 0x80000000;
+        head = KUNCACHED(lli);
+    } else {
+        lli = (u32 *)((u32)lli - align);
+        head = KCACHED(lli);
+    }
+    op->HeadLLI = head;
+    op->uiSrcAddr = head->SrcAddr;
+    op->uiDestAddr = head->DestAddr;
+    op->uiLLI = head->LLI;
+    op->uiControl = head->Control;
+    if (align == 0)
+        g_dmacman.ddrFlush(4);
+    return 0;
+}
+
+/* Subroutine sceKernelDmaOpSync - Address 0x00000A64 */
+s32 sceKernelDmaOpSync(sceKernelDmaOperation *op, s32 mode, u32 timeout)
+{
+    s32 ret;
+
+    if (op == NULL)
+        return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
+    if (op->uiFlag & DMA_OP_FREE)
+        return SCE_ERROR_KERNEL_DMAC_OP_FREED;
+    if (!(op->uiFlag & DMA_OP_ASSIGNED))
+        return SCE_ERROR_KERNEL_DMAC_OP_NOT_ASSIGNED;
+    if (op->uiFlag & DMA_OP_ABORTED)
+        return SCE_ERROR_KERNEL_DMAC_OP_ABORTED;
+
+    switch (mode) {
+    case 0:
+        if (op->uiFlag & DMA_OP_DONE)
+            return 0;
+        if (op->uiFlag & DMA_OP_ERROR)
+            return SCE_ERROR_KERNEL_DMAC_OP_ERROR;
+        if (op->uiFlag & DMA_OP_QUEUED)
+            return SCE_ERROR_KERNEL_DMAC_OP_QUEUED;
+        if (op->uiFlag & DMA_OP_RUNNING)
+            return SCE_ERROR_KERNEL_DMAC_OP_RUNNING;
+        return SCE_ERROR_KERNEL_DMAC_OP_NOT_QUEUED;
+    case 1:
+        ret = sceKernelWaitEventFlag(g_dmacman.evFlag, op->evpat, SCE_KERNEL_EW_OR | SCE_KERNEL_EW_CLEAR_PAT,
+            NULL, NULL);
+        if (ret == 0)
+            return 0;
+        return SCE_ERROR_KERNEL_ERROR;
+    case 2:
+        ret = sceKernelWaitEventFlag(g_dmacman.evFlag, op->evpat, SCE_KERNEL_EW_OR | SCE_KERNEL_EW_CLEAR_PAT,
+            NULL, &timeout);
+        if (ret == 0)
+            return 0;
+        if (ret == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT) {
+            dmaOpAbort(op);
+            return SCE_ERROR_KERNEL_DMAC_OP_TIMEOUT;
+        }
+        return SCE_ERROR_KERNEL_ERROR;
     default:
         return SCE_ERROR_KERNEL_ERROR;
     }
 }
 
-//0xBCC doDmaOpQuit?
-static void sub_BCC(sceKernelDmaOperation *op)
+/* Subroutine dmaOpAbort - Address 0x00000BCC */
+static void dmaOpAbort(sceKernelDmaOperation *op)
 {
-    s32 unk = op->unk30;
-    s32 unk1 = (unk & 7) << 5;
-    s32 base = (unk >> 3 == 0) ? 0xBCA00000 : 0xBC900000;
-    s32 address = unk1 + base + 0x100;
+    u32 ch = op->dmaCh;
+    u32 regs = ((ch >> 3) != 0 ? DMAC1_BASE + 0x100 : DMAC0_BASE + 0x100) + (ch & 7) * 0x20;
+    u32 base;
 
-    HW(address) &= ~0x1;
-
-    // Wait for the write to go through
-    while (HW(address) & 0x1);
-
-    op->unk28 = 0x20;
-    op->unk30 = 0xFFFF;
-    g_dmacman.unk2120 &= ~(1 << unk);
-    *(g_8192 + unk1 * 4) = 0;
-
-    HW(base + 8) = 1 << unk1;
-    HW(base + 16) = 1 << unk1;
-
+    HW(regs + 0x10) &= ~1;
+    while (HW(regs + 0x10) & 1)
+        ;
+    base = (ch >> 3) != 0 ? DMAC1_BASE : DMAC0_BASE;
+    g_dmacman.usedMask &= ~(1 << ch);
+    op->uiFlag = DMA_OP_ABORTED;
+    op->dmaCh = -1;
+    g_dmacman.chOp[ch] = NULL;
+    HW(base + 8) = 1 << (ch & 7);
+    HW(base + 0x10) = 1 << (ch & 7);
 }
 
-//0xC70
-s32 sceKernelDmaOpQuit(sceKernelDmaOperation *op)
+/* Subroutine sceKernelDmaOpQuit - Address 0x00000C70 */
+int sceKernelDmaOpQuit(sceKernelDmaOperation *op)
 {
-    u32 intr;
-    s32 ret = SCE_ERROR_OK;
+    s32 intr;
+    int ret = 0;
 
     intr = sceKernelCpuSuspendIntr();
-    if (!op)
-        ret = 0x800202CF;
-    else if (op->unk28 & 0x1000)
-        ret = 0x800202C3;
-    else if (!(op->unk28 & 0x100))
-        ret = 0x800202C1;
-    else if (op->unk28 & 0x40)
-        ret = 0x800202BF;
-    else if (op->unk28 & 0x1)
-        ret = 0x800202BE;
-    else if (op->unk28 & 0x10)
-        ret = 0x800202C7;
-    else if (op->unk28 & 0x20)
-        ret = 0x800202C6;
-    else if (!(op->unk28 & 0x2))
+    if (op == NULL)
+        ret = SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
+    else if (op->uiFlag & DMA_OP_FREE)
+        ret = SCE_ERROR_KERNEL_DMAC_OP_FREED;
+    else if (!(op->uiFlag & DMA_OP_ASSIGNED))
+        ret = SCE_ERROR_KERNEL_DMAC_OP_NOT_ASSIGNED;
+    else if (op->uiFlag & DMA_OP_DONE)
+        ret = SCE_ERROR_KERNEL_DMAC_OP_NOT_QUEUED;
+    else if (op->uiFlag & DMA_OP_QUEUED)
+        ret = SCE_ERROR_KERNEL_DMAC_OP_QUEUED;
+    else if (op->uiFlag & DMA_OP_ERROR)
+        ret = SCE_ERROR_KERNEL_DMAC_OP_ERROR;
+    else if (op->uiFlag & DMA_OP_ABORTED)
+        ret = SCE_ERROR_KERNEL_DMAC_OP_ABORTED;
+    else if (!(op->uiFlag & DMA_OP_RUNNING))
         ret = SCE_ERROR_KERNEL_ERROR;
     else
-        sub_BCC(op);
-
+        dmaOpAbort(op);
+    sceKernelCpuResumeIntrWithSync(intr);
     return ret;
 }
 
-//0xD80
-s32 sceKernelDmaOpConcatenate(sceKernelDmaOperation *op, void *arg1)
+/* Subroutine sceKernelDmaOpConcatenate - Address 0x00000D80 */
+int sceKernelDmaOpConcatenate(sceKernelDmaOperation *op, void *lli)
 {
-    void *unk;
-    u32 intr;
-    s32 ret;
-    s32 addr;
+    PL080_LLI *end;
+    PL080_LLI *prevEnd;
+    s32 intr;
+    u32 flags;
+    u32 regs;
+    u32 cfg;
+    u32 mode;
+    int ret;
 
-    u32 addr16;
-
-    // s1 = op
-    // s2 = arg1
-    if (!op)
-        return 0x800202CF;
-
-    for (unk = KUNCACHED(arg1); unk->unk8; unk = KUNCACHED(unk->unk8));
-    unk->unk12 |= 0x80000000; // unk->unk12 = KCACHED(unk->unk12)?
+    if (op == NULL)
+        return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
+    end = KUNCACHED(lli);
+    while (end->LLI != 0)
+        end = KUNCACHED(end->LLI);
+    end->Control |= 0x80000000;
 
     intr = sceKernelCpuSuspendIntr();
-
-    if (op->unk28 & 0x1170 != 0x100) {
-        if (op->unk28 & 0x1000)
-            ret = 0x800202C3;
-        else if (!(op->unk28 & 0x100))
-            ret = 0x800202C1;
-        else
-            ret = 0x800202C4;
-        goto cleanup;
+    flags = op->uiFlag;
+    if ((flags & (DMA_OP_FREE | DMA_OP_ASSIGNED | DMA_OP_ERROR | DMA_OP_ABORTED | DMA_OP_DONE)) != DMA_OP_ASSIGNED) {
+        ret = SCE_ERROR_KERNEL_DMAC_OP_USED;
+        if (flags & DMA_OP_FREE)
+            ret = SCE_ERROR_KERNEL_DMAC_OP_FREED;
+        if (!(flags & DMA_OP_ASSIGNED))
+            ret = SCE_ERROR_KERNEL_DMAC_OP_NOT_ASSIGNED;
+        sceKernelCpuResumeIntr(intr);
+        return ret;
     }
 
-    if (!(op->unk28 & 0x2)) {
-        if (op->unk28 & 0x1) {
-            op->unk60->unk8 = arg1;
-            op->unk60 = unk;
-            ret = SCE_ERROR_OK;
-        } else
-            ret = SCE_ERROR_KERNEL_ERROR;
-        goto cleanup;
-    }
-
-    addr = (op->unk30 / 8) ? 0xBCA00100 : 0xBC900100;
-    addr16 = HW(addr + 16) | 4;
-    HW(addr + 16) = addr 16;
-    if (!HW(addr + 8)) {
-        s32 mask = addr16 & 0x1003800;
-        if (mask ^ 0x1000000 || mask ^ 0x1001000 || mask == 0x1003000) {
-            ret = 0x800202BC;
-            goto cleanup;
-        }
-
-        while (!(HW(addr + 16) & 0x2));
-
-        if (!(HW(addr + 12) & 0xFFF)) {
-            ret = 0x800202C4;
-            goto cleanup;
-        }
-
-        HW(addr + 16) &= ~0x1;
-        while(HW(addr + 16) & 0x1);
-
-        HW(addr + 8) = arg1;
-        HW(addr + 16) |= 1;
-    } else {
-        op->unk60->unk8 = arg1;
-    }
-
-    op->unk60 = unk;
-    HW(addr + 16) &= 0xFFF00001;
-    g_dmacman->unk2136(4);
-    ret = SCE_ERROR_OK;
-
-cleanup:
-    sceKernelCpuSuspendIntr(intr);
-    return ret;
-}
-
-//0xFC0
-s32 sceKernelDmaOpAssignMultiple(sceKernelDmaOperation **ops, s32 size)
-{
-    u32 intr;
-    u32 unk0 = size;
-
-    if (size > 16)
-        return 0x800202BD;
-
-    for (int i = 0; i < 16; i++) {
-        if (ops[0]->unk52 >> i & 1)
-            unk0--;
-    }
-
-    if (unk0 < 0)
-        return 0x800202BD;
-
-    for (int i = size - 1; i; i--) {
-        sceKernelDmaOperation *op = ops[i];
-        if (!op)
-            return 0x800202CF;
-        if (op->unk28 & 0x1000)
-            return 0x800202C3;
-        if (!(op->unk28 & 0x100))
-            return 0x800202C1;
-        if (op->unk28 & 0x1)
-            return 0x800202BE;
-        if (op->unk28 & 0x2)
-            return 0x800202C0;
-        if (op->unk28 & 0x70)
-            return 0x800202C4;
-    }
-
-    intr = sceKernelCpuSuspendIntr();
-    for (int i = 0; i < size - 1; i++) {
-        ops[i]->unk12 = ops[i+1];
-        ops[i+1]->unk8 = ops[i];
-        ops[i]->unk0 = 0;
-        ops[i]->unk4 = 0;
-        ops[i+1]->unk52 = ops[i]->unk52;
-    }
-    ops[0]->unk54 = size;
-    sceKernelCpuResumeIntr(intr);
-    return SCE_ERROR_OK;
-}
-
-//0x1148
-static s32 interruptHandler(s32 arg0 __attribute__((unused)), s32 arg1)
-{
-    u32 intr = sceKernelCpuSuspendIntr();
-    u32 addr = arg1? 0xBCA00000 : 0xBC900000;
-
-    u32 unk0, unk1, unk3 = 0, unk4;
-
-    unk0 = HW(addr + 4);
-    unk1 = HW(addr + 12);
-    unk2 = (unk1 | unk2) & 0xFF;
-    HW(addr + 8) = 0;
-
-    for (int i = 0; unk2 > (1 << i); i++) {
-        if (unk2 & (i << i)) {
-            if (!g_dmacman.unk0[i + 8*arg1]) {
-                // 14CC
-                if (g_dmacman.unk2132 & (1 << i))
-                    Kprintf("Fatal error: Stray interrupt occurred\n");
+    ret = 0;
+    if (flags & DMA_OP_RUNNING) {
+        regs = (((u32)op->dmaCh >> 3) != 0 ? DMAC1_BASE + 0x100 : DMAC0_BASE + 0x100) + (op->dmaCh & 7) * 0x20;
+        /* Halt the channel while its chain is modified. */
+        cfg = HW(regs + 0x10);
+        HW(regs + 0x10) = cfg | 0x40000;
+        if (HW(regs + 8) != 0) {
+            prevEnd = op->EndLLI;
+            op->EndLLI = end;
+            prevEnd->LLI = (u32)lli;
+        } else {
+            mode = cfg & 0x1003800;
+            if (mode == 0x1000000 || mode == 0x1001000 || mode == 0x1003000) {
+                ret = SCE_ERROR_KERNEL_DMAC_REQUEST_FAILED;
             } else {
-                sceKernelDmaOperation *op = g_dmacman.unk0[i + 8*arg1];
-                op->unk32 = HW(addr + 0x100);
-                op->unk36 = HW(addr + 0x100 + 4);
-                op->unk40 = HW(addr + 0x100 + 8);
-                op->unk44 = HW(addr + 0x100 + 12);
-                op->unk48 = HW(addr + 0x100 + 16);
-                if (unk0 & 1 << i) {
-                    if (!HW(addr + 0x100 + 8) && ! (HW(addr + 0x100 + 16) & 0x1)) {
-                        g_dmacman.unk2120 &= ~(1 << i);
-                        unk3 |= op->unk24;
-                        op->unk28 |= 0x40;
-                        op->unk28 &= ~0x2;
-                        op->unk30 = 0xFFFF;
-                        g_dmacman.unk0[i + 8*arg1] = NULL;
-                    }
-                    HW(addr + 16) = (1 << i);
-                    unk4 = 0;
+                while (HW(regs + 0x10) & 0x20000)
+                    ;
+                if ((HW(regs + 0xC) & 0xFFF) == 0) {
+                    ret = SCE_ERROR_KERNEL_DMAC_OP_USED;
                 } else {
-                    // 0x1438
-                    if (HW(addr + 0x100 + 8) && (HW(addr + 0x100 + 16) & 0x1)) {
-                        sub_BCC(op);
-                    }
-                    g_dmacman.unk2120 &= ~(1 << i);
-                    g_dmacman.unk0[i + 8*arg1] = NULL;
-                    unk3 |= op->unk24;
-                    op->unk28 |= 0x40;
-                    op->unk28 &= ~0x2;
-                    op->unk30 = 0xFFFF;
-                    HW(addr + 16) = (1 << i);
-                    unk4 = -1
-                }
-                // 0x139C
-                if (op->unk16 && op->unk16(op, unk4, i + 8*arg1, op->unk20) == 1) {
-                    if (op->unk56) {
-                        op->unk32 = op->unk56->unk0;
-                        op->unk36 = op->unk56->unk4;
-                        op->unk40 = op->unk56->unk8;
-                        op->unk46 = op->unk56->unk12;
-                    }
-                    if (!g_dmacman.unk2128)
-                        g_dmacman.unk2128 = op;
-                    op->unk0 = NULL;
-                    if (g_dmacman.unk2132) {
-                        g_dmacman.unk2132->unk0 = op;
-                    }
-                    op->unk4 = g_dmacman.unk2132;
-                    g_dmacman.unk2132 = op;
-                    op->unk28 |= 0x1;
+                    HW(regs + 0x10) &= ~1;
+                    while (HW(regs + 0x10) & 1)
+                        ;
+                    HW(regs + 8) = (u32)lli;
+                    cfg = HW(regs + 0x10);
+                    op->EndLLI = end;
+                    HW(regs + 0x10) = cfg | 1;
                 }
             }
         }
+        HW(regs + 0x10) &= ~0x40000;
+    } else if (flags & DMA_OP_QUEUED) {
+        prevEnd = op->EndLLI;
+        op->EndLLI = end;
+        prevEnd->LLI = (u32)lli;
+    } else {
+        ret = SCE_ERROR_KERNEL_ERROR;
     }
-    // 11D4
-    sceKernelSetEventFlag(g_dmacman.unk2140, unk3);
-    if (!g_dmacman.unk2128)
-        _sceKernelDmaSchedule();
-    if ((g_dmacman.unk2120 | g_dmacman.unk2112) & 0xFF) {
-        u32 intr2 = sceKernelCpuSuspendIntr();
-        HW(0xBC100000) &= ~(1 << 6);
-        sceKernelCpuResumeIntr(intr2);
+    g_dmacman.ddrFlush(4);
+    sceKernelCpuResumeIntrWithSync(intr);
+    return ret;
+}
+
+/* Subroutine sceKernelDmaOpAssignMultiple - Address 0x00000FC0 */
+s32 sceKernelDmaOpAssignMultiple(sceKernelDmaOperation **ops, s32 num)
+{
+    s32 intr;
+    s32 count;
+    u32 mask;
+    u32 i;
+
+    if ((u32)(num - 2) > 14)
+        return SCE_ERROR_KERNEL_DMAC_REQUEST_DENIED;
+    mask = ops[0]->uiChMask[0];
+    count = num;
+    for (i = 0; (s32)i < 16; i++)
+        count -= (mask >> i) & 1;
+    if (count < 0)
+        return SCE_ERROR_KERNEL_DMAC_REQUEST_DENIED;
+
+    /* The last operation is not checked. */
+    for (i = 0; i < (u32)(num - 1); i++) {
+        if (ops[i] == NULL)
+            return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
+        if (ops[i]->uiFlag & DMA_OP_FREE)
+            return SCE_ERROR_KERNEL_DMAC_OP_FREED;
+        if (!(ops[i]->uiFlag & DMA_OP_ASSIGNED))
+            return SCE_ERROR_KERNEL_DMAC_OP_NOT_ASSIGNED;
+        if (ops[i]->uiFlag & DMA_OP_QUEUED)
+            return SCE_ERROR_KERNEL_DMAC_OP_QUEUED;
+        if (ops[i]->uiFlag & DMA_OP_RUNNING)
+            return SCE_ERROR_KERNEL_DMAC_OP_RUNNING;
+        if (ops[i]->uiFlag & (DMA_OP_ERROR | DMA_OP_ABORTED | DMA_OP_DONE))
+            return SCE_ERROR_KERNEL_DMAC_OP_USED;
     }
-    if ((g_dmacman.unk2120 | g_dmacman.unk2112) & 0xFF00) {
-        u32 intr2 = sceKernelCpuSuspendIntr();
-        HW(0xBC100000) &= ~(1 << 5);
-        sceKernelCpuResumeIntr(intr2);
+
+    intr = sceKernelCpuSuspendIntr();
+    for (i = 0; i < (u32)(num - 1); i++) {
+        ops[i]->pChild = ops[i + 1];
+        ops[i + 1]->pParent = ops[i];
+        ops[i]->pNext = NULL;
+        ops[i]->pPrev = NULL;
+        ops[i + 1]->uiChMask[0] = ops[0]->uiChMask[0];
     }
+    ops[0]->uiChMask[1] = num;
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/* Subroutine dmaIntrHandler - Address 0x00001148 */
+static s32 dmaIntrHandler(s32 intrNum __attribute__((unused)), void *arg)
+{
+    sceKernelDmaOperation *op;
+    PL080_LLI *head;
+    s32 dmac = (s32)arg;
+    s32 intr;
+    s32 pending;
+    s32 status;
+    u32 tcStatus;
+    u32 errStatus;
+    u32 bits;
+    u32 regs;
+    u32 x;
+    s32 i;
+    s32 ch;
+
+    intr = sceKernelCpuSuspendIntr();
+    tcStatus = HW((dmac != 0 ? DMAC1_BASE : DMAC0_BASE) + 4);
+    errStatus = HW((dmac != 0 ? DMAC1_BASE : DMAC0_BASE) + 0xC);
+    bits = 0;
+    pending = (errStatus | tcStatus) & 0xFF;
+
+    for (i = 0; ; i++) {
+        if (!(pending & (1 << i))) {
+            if (pending < (1 << i))
+                break;
+            continue;
+        }
+        ch = dmac * 8 + i;
+        op = g_dmacman.chOp[ch];
+        if (op == NULL) {
+            if (!(g_dmacman.excludeMask & (1 << ch)))
+                Kprintf("Fatal error: Stray interrupt occurred\n");
+            continue;
+        }
+
+        regs = (dmac != 0 ? DMAC1_BASE + 0x100 : DMAC0_BASE + 0x100) + i * 0x20;
+        op->uiSrcAddr = HW(regs);
+        op->uiDestAddr = HW(regs + 4);
+        op->uiLLI = HW(regs + 8);
+        op->uiControl = HW(regs + 0xC);
+        op->uiConfiguration = HW(regs + 0x10);
+
+        if (tcStatus & (1 << i)) {
+            if (HW(regs + 8) == 0 && !(HW(regs + 0x10) & 1)) {
+                g_dmacman.usedMask &= ~(1 << ch);
+                bits |= op->evpat;
+                op->uiFlag = (op->uiFlag | DMA_OP_DONE) & ~DMA_OP_RUNNING;
+                op->dmaCh = -1;
+                g_dmacman.chOp[ch] = NULL;
+            }
+            HW((dmac != 0 ? DMAC1_BASE : DMAC0_BASE) + 8) = 1 << i;
+            status = 0;
+        } else {
+            if (HW(regs + 8) != 0 && (HW(regs + 0x10) & 1))
+                dmaOpAbort(op);
+            g_dmacman.usedMask &= ~(1 << ch);
+            bits |= op->evpat;
+            op->uiFlag = (op->uiFlag | DMA_OP_DONE) & ~DMA_OP_RUNNING;
+            op->dmaCh = -1;
+            g_dmacman.chOp[ch] = NULL;
+            HW((dmac != 0 ? DMAC1_BASE : DMAC0_BASE) + 0x10) = 1 << i;
+            status = -1;
+        }
+
+        if (op->cbfunc != NULL && op->cbfunc(op, status, ch, op->pCookie) == 1) {
+            /* The callback asks to run the operation again. */
+            head = op->HeadLLI;
+            if (head != NULL) {
+                op->uiLLI = head->LLI;
+                op->uiSrcAddr = head->SrcAddr;
+                op->uiDestAddr = head->DestAddr;
+                op->uiControl = head->Control;
+            }
+            if (g_dmacman.queueHead == NULL)
+                g_dmacman.queueHead = op;
+            op->pNext = NULL;
+            op->pPrev = g_dmacman.queueTail;
+            if (g_dmacman.queueTail != NULL)
+                g_dmacman.queueTail->pNext = op;
+            g_dmacman.queueTail = op;
+            op->uiFlag |= DMA_OP_QUEUED;
+        }
+    }
+
+    sceKernelSetEventFlag(g_dmacman.evFlag, bits);
+    if (g_dmacman.queueHead == NULL)
+        dmaOpSchedule();
+    x = g_dmacman.excludeMask | g_dmacman.usedMask;
+    if (!(x & 0xFF))
+        dmacClkDisable(0);
+    if (!(x & 0xFF00))
+        dmacClkDisable(1);
     sceKernelCpuResumeIntr(intr);
     return -1;
-
 }
 
-//0x14f4
-static void _sceKernelDmaSchedule()
+/* Subroutine dmaOpSchedule - Address 0x000014F4 */
+static s32 dmaOpSchedule(void)
 {
-    sceKernelDmaOperation *t1 = g_dmacman.unk2128;
-    u32 t2 = g_dmacman.unk2120 & g_dmacman.unk2112;
-    u32 a3 = t2 ^ 0xFFFF;
+    sceKernelDmaOperation *op;
+    sceKernelDmaOperation *cur;
+    sceKernelDmaOperation *next;
+    sceKernelDmaOperation *prev;
+    u32 busy;
+    u32 freeMask;
+    u32 regs;
+    s32 count;
+    s32 ch;
+    s32 i;
 
-    for (; t1 && a3; t1 = t1->unk0) {
-        if (t1->unk12 && !t1->unk8) {
-            u32 t0 = t1->unk52 & ~t2;
-            u32 a1 = t1->unk54;
-            for (int i = 0; i < 16; i++) {
-                a1 -= (t0 >> i) & 0x1;
-            }
-            if (a1 < 0) {
-                if (t1->unk0) {
-                    sceKernelDmaOperation *a0 = t1->unk0;
-                    a0->unk4 = t1->unk4;
-                    t1->unk4 = a0;
-                    t1->unk0 = a0->unk0;
-                    if (a0->unk4)
-                        a0->unk4->unk0 = a0;
-                    if (!a0->unk0)
-                        g_dmacman.unk2132 = t1;
-                    else
-                        t1->unk0->unk4 = t1;
-                    a0->unk0 = t0;
-                }
+    busy = g_dmacman.excludeMask | g_dmacman.usedMask;
+    op = g_dmacman.queueHead;
+    while (op != NULL && (busy ^ 0xFFFF) != 0) {
+        if (op->pChild != NULL && op->pParent == NULL) {
+            freeMask = op->uiChMask[0] & ~busy;
+            count = op->uiChMask[1];
+            for (i = 0; i < 16; i++)
+                count -= (freeMask >> i) & 1;
+            if (count < 0) {
+                /* Move the next operation in front of this one and try it instead. */
+                next = op->pNext;
+                if (next == NULL)
+                    break;
+                prev = op->pPrev;
+                cur = next->pNext;
+                next->pPrev = prev;
+                op->pPrev = next;
+                prev = next->pPrev;
+                op->pNext = cur;
+                if (prev != NULL)
+                    prev->pNext = next;
+                else
+                    g_dmacman.queueHead = next;
+                if (next->pNext != NULL)
+                    op->pNext->pPrev = op;
+                else
+                    g_dmacman.queueTail = op;
+                next->pNext = op;
+                op = next;
                 continue;
             }
-
-            // 1618
-            for (sceKernelDmaOperation *op = t1, int j = 0; op; j++) {
-                if (t0 & (1 << j)) {
-                    g_dmacman.unk0[j]->unk30 = j;
-                    op = op->unk12;
-                    t2 |= (1 << j);
+            /* Give the free channels to the operations of the chain, in order. */
+            cur = op;
+            ch = 0;
+            do {
+                if (freeMask & (1 << ch)) {
+                    g_dmacman.chOp[ch] = cur;
+                    busy |= 1 << ch;
+                    cur->dmaCh = ch;
+                    cur = cur->pChild;
                 }
-            }
+                ch++;
+            } while (cur != NULL);
         }
 
-        for (sceKernelDmaOperation *a2 = t1; a2; a2 = a2->unk12)
-            // 1644
-            if (a2->unk30 < 0) {
-                u32 pos = lsbPosition(~t2 & a2->unk52);
-                if (pos >= 16) {
+        cur = op;
+        do {
+            ch = cur->dmaCh;
+            if (ch < 0) {
+                ch = pspClz(dmacBitrev(cur->uiChMask[0] & ~busy));
+                if (ch >= 16)
                     break;
-                }
-                g_dmacman.unk0[pos] = t1;
-                t1->unk30 = pos;
-                t2 |= pos;
+                g_dmacman.chOp[ch] = cur;
+                busy |= 1 << ch;
+                cur->dmaCh = ch;
             }
-
-            // 1674
-            if (!HW(0xBC100080) & 0x20 << (t1->unk30 / 8)) {
-                HW(0xBC100080) |= 0x20 << (t1->unk30 / 8);
-                u32 base = t1->unk30/8 ? 0xBCA00000 : 0xBC900000;
-                HW(base + 48) |= 1;
-                HW(base + 52) = 0;
-
-                for (int i = 8; i > 0; i--) {
-                    HW(base + 0x100 + 32*i) = 0;
-                    HW(base + 0x104 + 32*i) = 0;
-                    HW(base + 0x108 + 32*i) = 0;
-                    HW(base + 0x10C + 32*i) = 0;
-                    HW(base + 0x110 + 32*i) = 0;
+            dmacClkEnableInline((u32)ch >> 3);
+            regs = (((u32)ch >> 3) != 0 ? DMAC1_BASE + 0x100 : DMAC0_BASE + 0x100) + (ch & 7) * 0x20;
+            HW(regs) = cur->uiSrcAddr;
+            HW(regs + 4) = cur->uiDestAddr;
+            HW(regs + 8) = cur->uiLLI;
+            HW(regs + 0xC) = cur->uiControl;
+            cur->uiFlag |= DMA_OP_RUNNING;
+            HW(regs + 0x10) = cur->uiConfiguration;
+            if (cur->pParent == NULL) {
+                cur->uiFlag &= ~DMA_OP_QUEUED;
+                if (g_dmacman.queueTail == cur)
+                    g_dmacman.queueTail = cur->pPrev;
+                if (g_dmacman.queueHead == cur)
+                    g_dmacman.queueHead = cur->pNext;
+                prev = cur->pPrev;
+                if (prev != NULL) {
+                    cur->pPrev = NULL;
+                    prev->pNext = cur->pNext;
                 }
-
-                HW(base + 8) = 0xFF;
-                HW(base + 16) = 0xFF;
-            }
-            // 16EC
-            HW(base + 0x100 + (a2->unk30 & 7) * 32) = t1->unk32;
-            HW(base + 0x104 + (a2->unk30 & 7) * 32) = t1->unk36;
-            HW(base + 0x108 + (a2->unk30 & 7) * 32) = t1->unk40;
-            HW(base + 0x10C + (a2->unk30 & 7) * 32) = t1->unk44;
-            HW(base + 0x110 + (a2->unk30 & 7) * 32) = t1->unk48;
-            a2->unk28 |= 2;
-            if (a2->unk8 && !a2->unk12) {
-                break;
-            } else {
-                a2->unk28 &= ~0x1;
-                if (a2 == g_dmacman.unk2132)
-                    g_dmacman.unk2132 = a2->unk4;
-                if (a2 == g_dmacman.unk2128)
-                    g_dmacman.unk2128 = a2->unk0;
-                if (a2->unk4) {
-                    a2->unk4->unk0 = a2->unk0;
-                    a2->unk4 = NULL;
-                }
-                if (a2->unk0) {
-                    a2->unk0->unk4 = a2->unk4;
-                    a2->unk0 = NULL;
+                /* pPrev was cleared above: the next operation gets a NULL pPrev. */
+                next = cur->pNext;
+                if (next != NULL) {
+                    prev = cur->pPrev;
+                    cur->pNext = NULL;
+                    next->pPrev = prev;
                 }
             }
-        }
+            cur = cur->pChild;
+        } while (cur != NULL);
+        op = op->pNext;
     }
-
-    // 15E8
-    g_dmacman.unk2120 = ~g_dmacman.unk2112 & t2;
-    return;
+    g_dmacman.usedMask = busy & ~g_dmacman.excludeMask;
+    return 0;
 }
 
-//0x1804
-s32 sceKernelDmaChExclude(u32 ch, u32 arg1)
+/* Subroutine sceKernelDmaChExclude - Address 0x00001804 */
+s32 sceKernelDmaChExclude(u32 ch, s32 exclude)
 {
-    u32 intr;
-    u32 ret;
+    s32 intr;
+    u32 bit = 1 << ch;
 
-    if (ch > 16)
-        return 0x800202CF;
-
+    if (ch >= 16)
+        return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
     intr = sceKernelCpuSuspendIntr();
-    if (g_dmacman.unk2116 & (1 << ch)) {
-        ret = 0x800202C8;
+    if (g_dmacman.reserveMask & bit) {
+        sceKernelCpuResumeIntr(intr);
+        return SCE_ERROR_KERNEL_DMAC_CHANNEL_RESERVED;
+    }
+    if (!exclude) {
+        g_dmacman.excludeMask &= ~bit;
     } else {
-        if (!arg2) {
-            g_dmacman.unk2112 &= ~(1 << ch);
-        } else {
-            g_dmacman.unk2112 |= (1 << ch);
-            _sceKernelDmacClkEnable(ch / 8);
-        }
-        ret = SCE_ERROR_OK;
+        g_dmacman.excludeMask |= bit;
+        dmacClkEnable(ch >> 3);
     }
     sceKernelCpuResumeIntr(intr);
-    return ret;
+    return 0;
 }
 
-//0x18CC
-void sceKernelDmaChReserve(u32 ch, u32 arg1)
+/* Subroutine sceKernelDmaChReserve - Address 0x000018CC */
+s32 sceKernelDmaChReserve(u32 ch, s32 reserve)
 {
-    u32 intr;
-    u32 ret;
+    s32 intr;
+    u32 bit;
 
     intr = sceKernelCpuSuspendIntr();
-    if (g_dmacman.unk2112 & (1 << ch)) {
-        ret = 0x800202C9;
-    } else {
-        if (arg1 < 0) {
-            g_dmacman.unk2116 &= ~(1 << ch);
-        } else {
-            g_dmacman.unk2116 |= (1 << ch);
-        }
-        ret = SCE_ERROR_OK;
+    bit = 1 << ch;
+    if (g_dmacman.excludeMask & bit) {
+        sceKernelCpuResumeIntr(intr);
+        return SCE_ERROR_KERNEL_DMAC_CHANNEL_EXCLUDED;
     }
+    if (reserve >= 0)
+        g_dmacman.reserveMask |= bit;
+    else
+        g_dmacman.reserveMask &= ~bit;
     sceKernelCpuResumeIntr(intr);
-    return ret;
+    return 0;
 }
 
-//0x1964
-sceKernelDmaOperation *sceKernelDmaOpAlloc()
+/* Subroutine sceKernelDmaOpAlloc - Address 0x00001964 */
+sceKernelDmaOperation *sceKernelDmaOpAlloc(void)
 {
-    u32 intr = sceKernelCpuSuspendIntr();
-    sceKernelDmaOperation *op = g_dmacman.unk2124;
-    if (op) {
-        if (op->unk28 & 0x1000) {
-            g_dmacman.unk2124 = op->unk4;
-            op->unk52 = 0xFFFF;
-            op->unk16 = 0;
-            op->unk30 = 0xFFFF;
-            op->unk12 = NULL;
-            op->unk8 = NULL;
-        } else {
-            op = NULL;
-        }
+    sceKernelDmaOperation *op;
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    op = g_dmacman.freeList;
+    if (op == NULL || !(op->uiFlag & DMA_OP_FREE)) {
+        sceKernelCpuResumeIntr(intr);
+        return NULL;
     }
+    op->uiFlag = 0;
+    g_dmacman.freeList = op->pNext;
+    op->uiChMask[0] = 0xFFFF;
+    op->cbfunc = NULL;
+    op->dmaCh = -1;
+    op->pChild = NULL;
+    op->pParent = NULL;
     sceKernelCpuResumeIntr(intr);
     return op;
 }
 
-//0x19E8
-s32 sceKernelDmaOpAssign(sceKernelDmaOperation *op, int arg1, int arg2, int arg3, int arg4)
+/* Subroutine sceKernelDmaOpAssign - Address 0x000019E8 */
+int sceKernelDmaOpAssign(sceKernelDmaOperation *op, int mask0, int mask1, int config,
+    int unused __attribute__((unused)))
 {
-    if (!op)
-        return 0x800202CF;
-    if (op->unk28 & 0x1000)
-        return 0x800202C3;
-    if (op->unk28 & 0x1)
-        return 0x800202BE;
-    if (op->unk28 & 0x2)
-        return 0x800202C0;
-
-    op->unk48 = arg3;
-    op->unk52 = (arg1 & 0xFF) | (arg2 & 0xFF) << 8;
-    op->unk28 = 0x100;
-    return SCE_ERROR_OK;
+    if (op == NULL)
+        return SCE_ERROR_KERNEL_DMAC_INVALID_ARGUMENT;
+    if (op->uiFlag & DMA_OP_FREE)
+        return SCE_ERROR_KERNEL_DMAC_OP_FREED;
+    if (op->uiFlag & DMA_OP_QUEUED)
+        return SCE_ERROR_KERNEL_DMAC_OP_QUEUED;
+    if (op->uiFlag & DMA_OP_RUNNING)
+        return SCE_ERROR_KERNEL_DMAC_OP_RUNNING;
+    op->uiConfiguration = config;
+    op->uiChMask[0] = (mask0 & 0xFF) | ((mask1 & 0xFF) << 8);
+    op->uiFlag = DMA_OP_ASSIGNED;
+    return 0;
 }
 
-//0x1A60
-s32 sceKernelDmaOpLLIConcatenate(sceKernelDmaOperation *op1, sceKernelDmaOperation *op2)
+/* Subroutine sceKernelDmaOpLLIConcatenate - Address 0x00001A60 */
+s32 sceKernelDmaOpLLIConcatenate(sceKernelDmaOperation *op, PL080_LLI *lli)
 {
-    sceKernelDmaOperation *head;
+    PL080_LLI *end;
 
-    op1->unk60->unk8 = op2;
-    g_dmacman.unk2136(4);
-    for (*head = KUNCACHED(op2); head->unk8; head = KUNCACHED(head->unk8));
-    op1->unk60 = head;
-    return SCE_ERROR_OK;
+    op->EndLLI->LLI = (u32)lli;
+    g_dmacman.ddrFlush(4);
+    end = KUNCACHED(lli);
+    while (end->LLI != 0)
+        end = KUNCACHED(end->LLI);
+    op->EndLLI = end;
+    return 0;
 }
 
-//0x1ADC
-s32 sceKernelDmaOnDebugMode()
+/* Subroutine sceKernelDmaOnDebugMode - Address 0x00001ADC */
+s32 sceKernelDmaOnDebugMode(void)
 {
-    return SCE_ERROR_OK;
+    return 0;
 }
 
-//0x1AE4
-static s32 suspendHandler(s32 unk __attribute__((unused)), void *param __attribute__((unused)))
+/* Subroutine dmaSuspendHandler - Address 0x00001AE4 */
+static s32 dmaSuspendHandler(s32 unk __attribute__((unused)), void *param __attribute__((unused)))
 {
-    for (int i = 0; i < 16; i++) {
-        if (g_dmacman.unk0[i])
-            sub_BCC(g_dmacman.unk0[i]);
+    s32 i;
+
+    for (i = 0; i < 16; i++) {
+        if (g_dmacman.chOp[i] != NULL)
+            dmaOpAbort(g_dmacman.chOp[i]);
     }
-
-    g_dmacman.unk2120 = 0;
+    g_dmacman.usedMask = 0;
     sceKernelDmaOpAllCancel();
-    sceKernelDisableIntr(22);
-    sceKernelDisableIntr(23);
-    return SCE_ERROR_OK;
+    for (i = 0; i < 2; i++)
+        sceKernelDisableIntr(22 + i);
+    return 0;
 }
 
-//0x1B74
-static s32 resumeHandler(s32 unk __attribute__((unused)), void *param __attribute__((unused)));
+/* Subroutine dmaResumeHandler - Address 0x00001B74 */
+static s32 dmaResumeHandler(s32 unk __attribute__((unused)), void *param __attribute__((unused)))
 {
-    if (g_dmacman.unk2112 & 0xFF00) 
-        _sceKernelDmacClkEnable(1);
-    if (g_dmacman.unk2112 & 0xFF)
-        _sceKernelDmacClkEnable(0);
+    s32 i;
 
-    sceKernelEnableIntr(22);
-    sceKernelEnableIntr(23);
-    return SCE_ERROR_OK;
+    if (g_dmacman.excludeMask & 0xFF00)
+        dmacClkEnable(1);
+    if (g_dmacman.excludeMask & 0xFF)
+        dmacClkEnable(0);
+    for (i = 0; i < 2; i++)
+        sceKernelEnableIntr(22 + i);
+    return 0;
 }
 
-//0x1BF4 dummyFlush
-static s32 _dummyDdrFlush()
+/* Subroutine dmaDummyDdrFlush - Address 0x00001BF4 */
+static s32 dmaDummyDdrFlush(s32 arg __attribute__((unused)))
 {
+    s32 ra;
+
     pspSync();
-    u32 ra = pspGetRa();
-    *((ra >> 31 + 2) << 29); // Will this just get optimized out?
-    return SCE_ERROR_OK;
+    /* Uncached read of the caller's code. */
+    ra = pspGetRa();
+    HW(ra | (((ra >> 31) + 2) << 29));
+    return 0;
 }
 
-//0x1C14
-static void _sceKernelDmacClkEnable(s32 arg0)
+/* Subroutine dmacClkEnable - Address 0x00001C14 */
+static void dmacClkEnable(s32 dmac)
 {
-    u32 addr = arg0 ? 0xBCA00000 : 0xBC900000;
-    if (HW(0xBC100010) & (0x20 << arg0))
-        return;
-    HW(0xBC100010) |= (0x20 << arg0);
-    HW(addr + 48) |= 0x1;
-    HW(addr + 52) = 0;
-    for (int i = 0; i < 8; i++) {
-        HW(addr + 32*i + 256) = 0;
-        HW(addr + 32*i + 260) = 0;
-        HW(addr + 32*i + 264) = 0;
-        HW(addr + 32*i + 268) = 0;
-        HW(addr + 32*i + 272) = 0;
-    }
-    HW(addr + 8) = 0x100;
-    HW(addr + 16) = 0x100;
+    dmacClkEnableInline(dmac);
 }

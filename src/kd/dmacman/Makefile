@@ -4,4 +4,6 @@
 TARGET = dmacman
 OBJS = dmacman.o
 
+LIBS = -lInterruptManagerForKernel -lThreadManForKernel -lsceSuspendForKernel -lKDebugForKernel -lSysclibForKernel
+
 include $(ROOT_DIR)/lib/build.mak
