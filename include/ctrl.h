@@ -31,9 +31,15 @@ typedef struct {
     u8 aX;
     /** Analog Stick Y-axis offset (0 - 0xFF). Up = 0, Down = 0xFF. */
     u8 aY;
-    /** DS3 right analog x-axis. Filled with 0 if input source doesn't allow second analog input. */
+    /**
+     * Right analog stick X-axis offset (0 - 0xFF). Left = 0, Right = 0xFF.
+     * Always 0 here: the PSP's built-in controller has a single analog stick
+     * (aX/aY), and the internal update routine unconditionally clears rX/rY in
+     * this structure. Right-stick input from an external controller is provided
+     * only through ::SceCtrlData2.
+     */
     u8 rX;
-    /** DS3 right analog y-axis. Filled with 0 if input source doesn't allow second analog input. */
+    /** Right analog stick Y-axis offset (0 - 0xFF). Up = 0, Down = 0xFF. Always 0 here; see rX. */
     u8 rY;
     /** Reserved. */
     u8 rsrv[4];
