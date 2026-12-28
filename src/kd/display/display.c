@@ -60,6 +60,7 @@ static s32 readFrameClock(void);
 static s32 waitVblankStartCore(s32 count, s32 allowCallback);
 static s32 waitVblankCore(s32 allowCallback);
 static s32 setPseudoVsyncAlarm(s32 mode);
+static s32 teardownVblank(void);
 
 /* .data - the system-event handler, registered while the driver is resident. */
 SceSysEventHandler g_displaySysEvent = {
@@ -123,9 +124,34 @@ s32 sceDisplayInit(void)
     return SCE_ERROR_OK;
 }
 
-/* 0x00000AD0 - TODO: reverse (teardown). */
+/*
+ * 0x00000AD0
+ *
+ * Tear the driver down: drop the system-event handler and the VBLANK display
+ * sub-interrupt, then release the VBLANK interrupt subsystem.
+ */
 s32 sceDisplayEnd(void)
 {
+    sceKernelUnregisterSysEventHandler(&g_displaySysEvent);
+    sceKernelReleaseSubIntrHandler(SCE_VBLANK_INT, 0x12);
+    teardownVblank();
+    return SCE_ERROR_OK;
+}
+
+/*
+ * 0x000026A0
+ *
+ * Release everything vblankSetup() installed: stop the frame-sync APB timer,
+ * release the VBLANK and display interrupt handlers, and free the event flag
+ * and per-thread KTLS slice used by the WaitVblank* calls.
+ */
+static s32 teardownVblank(void)
+{
+    sceSysregApbTimerClkDisable(1);
+    sceKernelReleaseIntrHandler(SCE_VBLANK_INT);
+    sceKernelReleaseIntrHandler(50); /* display controller / pseudo-VSYNC field */
+    sceKernelDeleteEventFlag(g_vblank.eventFlagId);
+    sceKernelFreeKTLS(g_vblank.ktlsId);
     return SCE_ERROR_OK;
 }
 
