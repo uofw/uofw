@@ -27,6 +27,7 @@
 #include <sysmem_sysevent.h>
 #include <sysmem_utils_kernel.h>
 #include <threadman_kernel.h>
+#include <lowio_gpio.h>
 
 #include <display.h>
 
@@ -61,6 +62,12 @@ static s32 waitVblankStartCore(s32 count, s32 allowCallback);
 static s32 waitVblankCore(s32 allowCallback);
 static s32 setPseudoVsyncAlarm(s32 mode);
 static s32 teardownVblank(void);
+static s32 frameClockReset(s32 resumeOnly);
+static void resetApbTimer1(void);
+static s32 readLcdcTimings(void);
+static s32 suspendFrameClock(void);
+
+s32 sceDisplayGetFrameBuf(void **topAddr, s32 *bufferWidth, s32 *pixelFormat, s32 sync);
 
 /* .data - the system-event handler, registered while the driver is resident. */
 SceSysEventHandler g_displaySysEvent = {
@@ -101,15 +108,103 @@ s32 module_reboot_before(SceSize args, void *argp)
     return SCE_ERROR_OK;
 }
 
-/* System-event handler - TODO: reverse (DMACPLUS/EDRAM save & restore). */
+/*
+ * 0x00000BFC
+ *
+ * System-event handler. Services the power/suspend/resume events the power
+ * manager broadcasts: it parks or restores the frame-sync clock, drives the
+ * GPIO/PWM backlight and DMACPLUS, and stashes the framebuffer across suspend.
+ * `param` points at the broadcast argument block; its word at +0x14 is the
+ * save area the suspend/resume events read and write.
+ */
 static s32 displaySysEventHandler(s32 eventId, char *eventName, void *param, s32 *result)
 {
-    (void)eventId;
+    s32 *args = (s32 *)param;
+    u8 *save;
+
     (void)eventName;
-    (void)param;
     (void)result;
 
-    return SCE_ERROR_OK;
+    switch (eventId) {
+    case 0x400A: /* save framebuffer and park the panel before suspend */
+        save = (u8 *)args[5];
+        *(s32 *)(save + 0x5C) = g_display.modePayload;
+        sceDisplayGetFrameBuf((void **)(save + 0x38), (s32 *)(save + 0x3C),
+                              (s32 *)(save + 0x40), 1);
+        if (args[1] != 2) {
+            if (g_display.model == 0) {
+                scePwm_driver_B99A9B50(1);
+                scePwm_driver_B99A9B50(0);
+                sceGpioPortClear(1);
+            }
+            suspendFrameClock();
+        }
+        return SCE_ERROR_OK;
+
+    case 1024: /* entering suspend: remember the backlight level */
+        save = (u8 *)args[5];
+        *(s32 *)(save + 0x50) = g_display.lastBrightness;
+        g_display.switchDelay = 10;
+        return SCE_ERROR_OK;
+
+    case 1026: /* query: is a display transition still in flight? */
+        if (g_display.onState != g_display.enableResume)
+            return eventId;
+        if (g_display.switchDelay > 0)
+            return -1;
+        if (g_display.modeChangeFlags != 0)
+            return -1;
+        if (g_display.reserved0x118 != 0)
+            return -1;
+        return SCE_ERROR_OK;
+
+    case 0x1000A: /* resume: re-queue the current mode and restart the clock */
+        if (g_display.resumeMode != 0) {
+            g_display.fbCmd[2].flags = 1;
+            g_display.fbCmd[2].newFrameBuf = NULL;
+            if (g_display.apitype == 2)
+                g_display.apitype = -1;
+            else
+                g_display.fbCmd[2].curFrameBuf = NULL;
+        }
+        if (g_display.model == 0) {
+            sceGpioSetPortMode(0, 0);
+            g_display.onState = -1;
+        }
+        frameClockReset(0);
+        readLcdcTimings();
+        return SCE_ERROR_OK;
+
+    case 0x1000F: /* resume the display: wait a field boundary, power it back on */
+        while (sceDisplayIsVblank() == 1)
+            ;
+        while (sceDisplayIsVblank() == 0)
+            ;
+        if (g_display.model == 0) {
+            if (g_display.enableResume != 0) {
+                g_display.gpioPendingState = 0;
+                sceGpioPortSet(1);
+                sceDmacplus_driver_ED849260();
+            } else {
+                sceGpioPortClear(1);
+                sceDmacplus_driver_E9B746F9();
+            }
+            g_display.onState = g_display.enableResume;
+            if (g_display.hasPwmInfo)
+                scePwm_driver_94552DD4(0, g_display.pwmFreq, 25, 24);
+            else
+                scePwm_driver_94552DD4(0, g_display.pwmFreq, 25, 1);
+        }
+        g_display.lastBrightness = 0;
+        return SCE_ERROR_OK;
+
+    case 0x40000: /* resume the frame-sync clock only */
+        frameClockReset(1);
+        return SCE_ERROR_OK;
+
+    default:
+        return SCE_ERROR_OK;
+    }
 }
 
 /* ------------------------------------------------------------------------- */
@@ -152,6 +247,116 @@ static s32 teardownVblank(void)
     sceKernelReleaseIntrHandler(50); /* display controller / pseudo-VSYNC field */
     sceKernelDeleteEventFlag(g_vblank.eventFlagId);
     sceKernelFreeKTLS(g_vblank.ktlsId);
+    return SCE_ERROR_OK;
+}
+
+/*
+ * 0x00002018
+ *
+ * Re-initialise frame-sync APB timer 1. Each configuration register is written
+ * while its busy bit in the status word (+0x20) is clear: stop the timer, zero
+ * the counters, load the free-running reload (-1) and the compare registers,
+ * then latch the running configuration (0x00020201) and re-enable the clock.
+ */
+static void resetApbTimer1(void)
+{
+    s32 oldIntr = sceKernelCpuSuspendIntr();
+
+    sceSysregApbTimerClkDisable(1);
+    sceSysregApbTimerClkSelect(1, 4);
+    sceSysregApbTimerClkEnable(1);
+
+    while (HW(DISPLAY_SYNC_STATUS) & 0x4)
+        ;
+    HW(DISPLAY_SYNC_TIMER) = 0;
+    while (HW(DISPLAY_SYNC_STATUS) & 0x4)
+        ;
+    while (HW(DISPLAY_SYNC_STATUS) & 0x2)
+        ;
+    HW(DISPLAY_SYNC_HCOUNT) = 0;
+    while (HW(DISPLAY_SYNC_STATUS) & 0x8)
+        ;
+    HW(DISPLAY_SYNC_TIMER + 0x0C) = -1;
+    while (HW(DISPLAY_SYNC_STATUS) & 0x10)
+        ;
+    HW(DISPLAY_SYNC_TIMER + 0x10) = 0;
+    while (HW(DISPLAY_SYNC_STATUS) & 0x20)
+        ;
+    HW(DISPLAY_SYNC_TIMER + 0x14) = 0;
+    while (HW(DISPLAY_SYNC_STATUS) & 0x3A)
+        ;
+    HW(DISPLAY_SYNC_TIMER) = 0x00020201;
+    while (HW(DISPLAY_SYNC_STATUS) & 0x4)
+        ;
+
+    sceSysregApbTimerClkDisable(1);
+    sceSysregApbTimerClkSelect(1, 7);
+    sceSysregApbTimerClkEnable(1);
+    HW(DISPLAY_SYNC_TIMER + 0x24) = 1;
+
+    sceKernelCpuResumeIntrWithSync(oldIntr);
+}
+
+/*
+ * 0x00001EA4
+ *
+ * Restart the frame-sync clock. When resuming only, just re-enable the VBLANK
+ * interrupt. Otherwise toggle the SYSREG display reset, reprogram APB timer 1
+ * and spin until the free-running clock counter advances so callers return in
+ * step with the scan-out.
+ */
+static s32 frameClockReset(s32 resumeOnly)
+{
+    s32 clock;
+
+    if (resumeOnly != 0) {
+        sceKernelEnableIntr(SCE_VBLANK_INT);
+        return SCE_ERROR_OK;
+    }
+
+    sceSysreg_driver_4841B2D2(1);
+    resetApbTimer1();
+    clock = HW(DISPLAY_SYNC_CLOCK);
+    while (HW(DISPLAY_SYNC_CLOCK) == clock)
+        ;
+    return SCE_ERROR_OK;
+}
+
+/*
+ * 0x00002718
+ *
+ * Read the panel scan-out timings from the LCD controller and cache them in the
+ * VBLANK block: the hsync start, vsync height, free-running frame clock and the
+ * hcount-per-frame the WaitVblank and hcount maths rely on.
+ */
+static s32 readLcdcTimings(void)
+{
+    s32 oldIntr;
+    s32 hSyncStart;
+    s32 vSyncHeight;
+    s32 frameClock;
+    s32 hcountPerFrame;
+
+    oldIntr = sceKernelCpuSuspendIntr();
+    sceLcdc_driver_2D80BB2E(&hSyncStart, &vSyncHeight, 0, &frameClock, &hcountPerFrame);
+    g_vblank.frameClock = frameClock;
+    g_vblank.hSyncStart = hSyncStart;
+    g_vblank.vSyncHeight = vSyncHeight;
+    g_vblank.hcountPerFrame = hcountPerFrame;
+    sceKernelCpuResumeIntr(oldIntr);
+    return SCE_ERROR_OK;
+}
+
+/*
+ * 0x000026F0
+ *
+ * Park the frame-sync clock for suspend: stop APB timer 1 and mask the VBLANK
+ * interrupt. frameClockReset() undoes this on resume.
+ */
+static s32 suspendFrameClock(void)
+{
+    sceSysregApbTimerClkDisable(1);
+    sceKernelDisableIntr(SCE_VBLANK_INT);
     return SCE_ERROR_OK;
 }
 

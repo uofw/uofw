@@ -109,8 +109,12 @@ typedef struct {
  * Frame-sync counter block. Two free-running counters are sampled (with a
  * debounce read) to work out how far into the current frame the scan-out is.
  */
+#define DISPLAY_SYNC_TIMER      0xBE740000
 #define DISPLAY_SYNC_HCOUNT     0xBE740004
 #define DISPLAY_SYNC_CLOCK      0xBE740008
+/* +0x20 is the timer's busy/status word (polled bit-per-register while a
+ * programming write drains); +0x24 latches the new configuration. */
+#define DISPLAY_SYNC_STATUS     0xBE740020
 
 /*
  * APB timer 2. Programmed as the pseudo-VSYNC source: it raises interrupt 50
@@ -127,14 +131,18 @@ s32 scePwm_driver_14FB5CD9(s32 timer, s32 arg1, s32 arg2, s32 duty);
 s32 scePwm_driver_94552DD4(s32 timer, s32 freq, s32 arg2, s32 duty);
 s32 scePwm_driver_B99A9B50(s32 timer);
 
-/* sceLcdc_driver */
-s32 sceLcdc_driver_2D80BB2E(s32 *pHSyncStart, s32 *pVSyncHeight, s32 *pHcountPerFrame, s32 *pFrameClock);
+/* sceLcdc_driver. 2D80BB2E takes five register arguments in retail (the fifth
+ * in $t0 under the internal ABI); uOFW passes it on the stack per the standard
+ * ABI, an accepted calling-convention divergence. arg2 is always passed 0. */
+s32 sceLcdc_driver_2D80BB2E(s32 *pHSyncStart, s32 *pVSyncHeight, s32 arg2, s32 *pFrameClock, s32 *pHcountPerFrame);
 s32 sceLcdc_driver_9D4FB8B1(void);
 s32 sceLcdc_driver_E9DBD35F(s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
 
 /* sceDmacplus_driver */
 s32 sceDmacplus_driver_88ACB6F1(s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
 s32 sceDmacplus_driver_A3AA8D00(s32 arg0);
+s32 sceDmacplus_driver_E9B746F9(void);
+s32 sceDmacplus_driver_ED849260(void);
 
 /* sceSysreg_driver (NID-only exports). */
 s32 sceSysreg_driver_4841B2D2(s32 arg0);
