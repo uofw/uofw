@@ -2,6 +2,9 @@
    See the file COPYING for copying permission.
 */
 
+#ifndef LOWIO_DDR_H
+#define LOWIO_DDR_H
+
 #include "common_header.h"
 
 int sceDdrFlush(int);
@@ -13,3 +16,7 @@ int sceDdrSetPowerDownCounter(s32 counter);
 s32 sceDdr_driver_0BAAE4C5(void);
 
 s32 sceDdrChangePllClock(u32 pllOutSelect);
+
+s32 sceDdr_driver_95B9A692(void);
+
+#endif /* LOWIO_DDR_H */

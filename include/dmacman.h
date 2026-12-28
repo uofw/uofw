@@ -84,4 +84,5 @@ int sceKernelDmaOpDeQueue(sceKernelDmaOperation*);
 sceKernelDmaOperation *sceKernelDmaOpAlloc(void);
 s32 sceKernelDmaOpFree(sceKernelDmaOperation*);
 int sceKernelDmaOpConcatenate(sceKernelDmaOperation*, void*);
+s32 sceKernelDmaRegisterDdrFlush(s32 (*func)(s32));
 

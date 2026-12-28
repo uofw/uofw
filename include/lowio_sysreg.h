@@ -2,6 +2,9 @@
    See the file COPYING for copying permission.
 */
 
+#ifndef LOWIO_SYSREG_H
+#define LOWIO_SYSREG_H
+
 #include "common_header.h"
 
 s32 sceSysregTopResetEnable(void);
@@ -60,7 +63,15 @@ s32 sceSysregSpiClkEnable(s32);
 s32 sceSysregSpiIoEnable(s32);
 s32 sceSysregSpiIoDisable(s32);
 
+s32 sceSysregUartClkEnable(s32);
+s32 sceSysregUartClkDisable(s32);
+s32 sceSysregUartIoEnable(s32);
 s32 sceSysregUartIoDisable(s32);
+
+s32 sceSysregSircsClkEnable(void);
+s32 sceSysregSircsClkDisable(void);
+s32 sceSysregSircsIoEnable(void);
+s32 sceSysregSircsIoDisable(void);
 
 s32 sceSysregGpioIoDisable(s32);
 
@@ -75,6 +86,94 @@ s32 sceClkcSetCpuGear(u32 numerator, u32 denominator);
 
 s32 sceClkcGetBusGear(u32 *pNumerator, u32 *pDenominator);
 s32 sceClkcSetBusGear(u32 numerator, u32 denominator);
+
+s32 sceSysregGpioClkEnable(void);
+s32 sceSysregGpioIoEnable(s32);
+s32 sceSysregEmcsmBusClockEnable(void);
+s32 sceSysregEmcsmBusClockDisable(void);
+s32 sceSysregEmcsmIoEnable(void);
+s32 sceSysregUsbIoEnable(void);
+s32 sceSysregUsbIoDisable(void);
+s32 sceSysregApbTimerClkEnable(s32);
+s32 sceSysregApbTimerClkDisable(s32);
+s32 sceSysregApbTimerClkSelect(s32, s32);
+s32 sceSysregPllUpdateFrequency(void);
+s32 sceSysregIntrInit(void);
+s32 sceSysregSemaTryLock(void);
+s32 sceSysregSemaUnlock(void);
+s32 sceSysreg_driver_1E62714E(u32 *addr);
+s32 sceSysreg_driver_554E97F7(u32 *addr, u32 andMask, u32 orMask);
+s32 sceSysreg_driver_9746F3B2(s32, s32);
+
+s32 sceSysregKirkBusClockEnable(void);
+s32 sceSysregKirkBusClockDisable(void);
+s32 sceSysregAtaBusClockEnable(void);
+s32 sceSysregAtaBusClockDisable(void);
+s32 sceSysregUsbBusClockEnable(void);
+s32 sceSysregUsbBusClockDisable(void);
+s32 sceSysregMsifBusClockEnable(s32 no);
+s32 sceSysregMsifBusClockDisable(s32 no);
+s32 sceSysregEmcddrBusClockEnable(void);
+s32 sceSysregEmcddrBusClockDisable(void);
+s32 sceSysregApbBusClockEnable(void);
+s32 sceSysregApbBusClockDisable(void);
+s32 sceSysregAudioBusClockDisable(s32 no);
+s32 sceSysregAtahddBusClockEnable(void);
+s32 sceSysregAtahddBusClockDisable(void);
+s32 sceSysregUsbhostBusClockEnable(void);
+s32 sceSysregUsbhostBusClockDisable(void);
+s32 sceSysreg_driver_3BB0B2C8(s32 no);
+s32 sceSysreg_driver_76E57DC6(s32 no);
+
+s32 sceSysregAtaClkEnable(void);
+s32 sceSysregAtaClkDisable(void);
+s32 sceSysregAtahddClkEnable(void);
+s32 sceSysregAtahddClkDisable(void);
+s32 sceSysregUsbhostClkEnable(void);
+s32 sceSysregUsbhostClkDisable(void);
+s32 sceSysregMsifClkEnable(s32 no);
+s32 sceSysregMsifClkDisable(s32 no);
+s32 sceSysreg_driver_A7C82BDD(s32 no);
+s32 sceSysreg_driver_FF0E07B1(s32 no);
+s32 sceSysregSpiClkDisable(s32 no);
+s32 sceSysregAudioClkDisable(s32 no);
+s32 sceSysregGpioClkDisable(void);
+s32 sceSysreg_driver_F9C93DD4(void);
+s32 sceSysreg_driver_B6296512(void);
+
+s32 sceSysreg_driver_FC0131A7(void);
+s32 sceSysreg_driver_C9585F8E(void);
+s32 sceSysreg_driver_68AE6434(void);
+s32 sceSysreg_driver_14EB1393(void);
+s32 sceSysregUsbClkEnable(u32 mask);
+s32 sceSysregUsbClkDisable(u32 mask);
+s32 sceSysregEmcsmIoDisable(void);
+s32 sceSysregAtaIoEnable(void);
+s32 sceSysregAtaIoDisable(void);
+s32 sceSysregMsifIoEnable(s32 no);
+s32 sceSysregMsifIoDisable(s32 no);
+s32 sceSysregAtahddIoEnable(void);
+s32 sceSysregAtahddIoDisable(void);
+s32 sceSysreg_driver_19F4C92D(s32 no);
+s32 sceSysreg_driver_DA5B5ED9(s32 no);
+s32 sceSysreg_driver_0607A4C4(void);
+s32 sceSysreg_driver_803E5F37(void);
+s32 sceSysreg_driver_33EE43F0(s32 no);
+s32 sceSysreg_driver_6DA9347D(s32 no);
+s32 sceSysreg_driver_9E2F8FD5(s32 no);
+s32 sceSysreg_driver_4C0BED71(s32 no);
+s32 sceSysreg_driver_1561BCD2(void);
+s32 sceSysreg_driver_9275DD37(void);
+s32 sceSysreg_driver_84E0F197(s32 no, s32 set);
+
+s32 sceSysregUsbGetConnectStatus(void);
+s32 sceSysregUsbQueryIntr(void);
+s32 sceSysregUsbAcquireIntr(s32 mask);
+s32 sceSysregUsbhostQueryIntr(void);
+s32 sceSysregUsbhostAcquireIntr(s32 mask);
+s32 sceSysregMsifGetConnectStatus(s32 no);
+s32 sceSysregMsifQueryConnectIntr(s32 no);
+s32 sceSysregMsifAcquireConnectIntr(s32 no, s32 mask);
 
 
 
@@ -128,3 +227,4 @@ float sceSysregPllGetBaseFrequency(void);
 u64 sceSysregGetFuseId(void);
 u32 sceSysregGetFuseConfig(void);
 
+#endif /* LOWIO_SYSREG_H */

@@ -1,4 +1,6 @@
-# Export file automatically generated with prxtool
+# Copyright (C) 2026 The uOFW team
+# See the file COPYING for copying permission.
+
 PSP_BEGIN_EXPORTS
 
 PSP_EXPORT_START(syslib, 0x0000, 0x8000)
@@ -132,7 +134,6 @@ PSP_EXPORT_FUNC_NID(sceClkcGetBusFrequency, 0x96D74557)
 PSP_EXPORT_FUNC_NID(sceSysreg_driver_9746F3B2, 0x9746F3B2)
 PSP_EXPORT_FUNC_NID(sceSysregUsbQueryIntr, 0x9A6E7BB8)
 PSP_EXPORT_FUNC_NID(sceSysregUsbhostResetDisable, 0x9B710D3C)
-# TODO: where did I get that name from?
 PSP_EXPORT_FUNC_NID(sceSysregSetMasterPriv, 0x9CD29D6C)
 PSP_EXPORT_FUNC_NID(sceSysregEmcsmIoEnable, 0x9DD1F821)
 PSP_EXPORT_FUNC_NID(sceSysreg_driver_9E2F8FD5, 0x9E2F8FD5)
