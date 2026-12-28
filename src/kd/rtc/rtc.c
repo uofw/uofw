@@ -11,6 +11,7 @@
 
 #include <common_header.h>
 #include <sysmem_sysevent.h>
+#include <sysmem_suspend_kernel.h>
 #include <sysmem_sysclib.h>
 #include <modulemgr_init.h>
 #include <syscon.h>
@@ -23,13 +24,21 @@ SCE_SDK_VERSION(SDK_VERSION);
 
 #define TICKS_PER_SECOND  1000000
 
-// TODO: Finish struct.
+/* The default tick returned by sceRtcGetCurrentTick when no tick is set. */
+#define RTC_DEFAULT_TICK_LO  0xB3A14000
+#define RTC_DEFAULT_TICK_HI  0x00DDDEF8
+
+static s32 secondaryCallback(s32 eventId, char *eventName, void *param, s32 *result);
+s32 sceRtc_driver_852255B8(void);
+s32 sceRtcSetCurrentTick(const u64 *tick);
+s32 sceRtcSetCurrentSecureTick(const u64 *tick);
+
 // .data - 0x000046B0 - flags 0x0003
 SceSysEventHandler rtc_handler = {
     .size = sizeof(SceSysEventHandler),
     .name = "SceRtc",
     .typeMask = 0x00FFFF00,
-    .handler = 0,
+    .handler = secondaryCallback,
     .gp = 0,
     .busy = 0,
     .next = NULL,
@@ -69,75 +78,83 @@ typedef struct rtcContext {
 
 rtcContext ctx;
 
-// TODO: Fix/pointers.
+/**
+ * System-event handler (registered as "SceRtc").
+ *
+ * Handles the three suspend/resume phases the RTC cares about: it snapshots the
+ * clock into the resume data block on freeze, blocks alarm-callback delivery
+ * during the suspend window, and rebuilds the clock from hardware on resume.
+ */
 // Address 0x00000000
-// arg1 - chunk/byte size
-// arg2 - struct for RTC
-s32 secondaryCallback (int size, u32 *unk, u32 *arg)
+static s32 secondaryCallback(s32 eventId, char *eventName, void *param, s32 *result)
 {
-    (void)unk;
-    u32 s0 = arg[5];
-    u32 *s1 = arg;
+    (void)eventName;
+    (void)result;
 
-    // ASM OK!
-    if (size == 4 * 1024) {
-        // ASM OK!
-        sceRtcGetCurrentTick((u64*)(s0 + 16));
-        // ASM OK!
-        sceRtcGetAlarmTick((u64*)(s0 + 24));
+    // 0xC0 - freeze: stash the current tick and alarm for the resume side
+    if (eventId == SCE_SYSTEM_SUSPEND_EVENT_FREEZE) {
+        SceSysEventSuspendPayload *pl = (SceSysEventSuspendPayload *)param;
+        SceSysEventSuspendPayloadResumeData *rd = pl->pResumeData;
 
-        // status/enum type?
-        // ASM OK!
-        if (s1[1] == 0) {
+        sceRtcGetCurrentTick((u64 *)&rd->unk16);
+        sceRtcGetAlarmTick((u64 *)&rd->unk24);
+
+        // 0xD8 - nothing more unless we are heading into standby / reboot
+        if (pl->isStandbyOrRebootRequested == 0)
             return SCE_ERROR_OK;
-        }
-        // ASM OK! - BRANCH PROPER.
+        // 0xE4 - games keep their alarm across standby: stash and disarm it
         if (sceKernelApplicationType() == SCE_INIT_APPLICATION_GAME) {
             sceRtcGetAlarmTick(&ctx.internalTick);
-            sceRtcSetAlarmTick(0);
-            return SCE_ERROR_OK;
-        } else {
-            return SCE_ERROR_OK;
+            sceRtcSetAlarmTick(NULL);
         }
+        return SCE_ERROR_OK;
     }
 
-    if ((size < (4 * 1024) + 1) == 0) {
-        if (size != 1024 * 1024) {
-            return SCE_ERROR_OK;
-        } else {
-            //sceRtc_driver_852255B8();
-            //u32 *t5 = *s1[1];
-            //u32 t4 = t5[1]; // next pointer, linked list?
-            // k1 shifted?
-            //if (t4 == 0x80000000) {
-                ctx.tickCleared = 0;
-                //sceRtc_7D1FBED3(&ctx.internalTick);
-            //}
+    // 0x4C - suspend phase 2: hold off alarm-callback notifications
+    if (eventId == SCE_SYSTEM_SUSPEND_EVENT_PHASE2_0) {
+        ctx.szStatus = 1;
+        return SCE_ERROR_OK;
+    }
 
-            if (ctx.szStatus == 1) {
-            //    s1 = ctx.szStatus;
-            } else {
-                //sceKernelNotifyCallback(ctx.rtc_cb, (int)sceRtcIsAlarmed());
-                ctx.szStatus = 0;
-            }
+    // 0x60 - resume phase 1: rebuild the clock state from hardware
+    if (eventId == SCE_SYSTEM_RESUME_EVENT_PHASE1_0) {
+        SceSysEventResumePayload *pl = (SceSysEventResumePayload *)param;
+
+        sceRtc_driver_852255B8();
+        // 0x74 - resume from suspend (wakeUpFactor 0x80000000): re-arm the alarm
+        if (((u32 *)pl->pResumeInfo)[1] == 0x80000000) {
+            sceRtcSetAlarmTick(&ctx.internalTick);
+            ctx.tickCleared = 0;
         }
-    } else if (size == 1024 / 2) {
-            ctx.szStatus = 1;
+        // 0x80 - deliver any alarm that fired while notifications were held off
+        if (ctx.szStatus != 1)
+            sceKernelNotifyCallback(ctx.rtc_cb, sceRtcIsAlarmed());
+        ctx.szStatus = 0;
+        return SCE_ERROR_OK;
     }
 
     return SCE_ERROR_OK;
 }
 
-// DONE! ASM OK! - Branch invertion won't matter here.
+/**
+ * Syscon alarm callback (registered with sceSysconSetAlarmCallback).
+ *
+ * Invoked from the syscon interrupt when the hardware alarm fires. If
+ * notifications are being held off during a suspend window (szStatus != 0) the
+ * firing is latched (szStatus 1 -> 2) and delivered later; otherwise the
+ * registered RTC callback is notified immediately.
+ */
 // Address 0x00000114
-void primaryCallback (int arg)
+void primaryCallback(s32 enable, void *argp)
 {
+    (void)argp;
+
     if (ctx.rtc_cb < 0) {
         return;
     }
 
     if (ctx.szStatus == 0) {
-        sceKernelNotifyCallback(ctx.rtc_cb, arg);
+        sceKernelNotifyCallback(ctx.rtc_cb, enable);
         return;
     }
 
@@ -146,51 +163,277 @@ void primaryCallback (int arg)
     }
 }
 
-// TODO: Finish. Fix values/sizeof
+/**
+ * Rebuild the internal and secure ticks from the hardware clock.
+ *
+ * Reads the persisted counter and the packed tick/secure-accumulator back from
+ * the syscon scratchpad and clock, converts them into ticks and reinstalls
+ * them via sceRtcSetCurrentTick. Invoked at module start/init and on resume.
+ *
+ * @return SCE_ERROR_OK on success, or a syscon error.
+ *
+ * TODO: body deferred. The retail routine (0x16C) decodes the 40-bit packed
+ * clock, converts the hardware date to a tick with sceRtcGetTick and adjusts it
+ * with sceRtcTickAdd*; those helpers are implemented in the tick-arithmetic and
+ * calendar clusters, so this is completed once those land. Until then it is a
+ * no-op, which leaves currPresent/securePresent clear (the pre-existing
+ * behaviour), so dependent code falls back to the default epoch tick.
+ */
 // Subroutine sceRtc_driver_852255B8 - Address 0x0000016C
 // Exported in sceRtc_driver
 s32 sceRtc_driver_852255B8(void)
 {
-    // u32 data[20];   // s0
-    //int s1, s2, s3, s4, s5, s6, s7;
-    //s32 res;
-
-    // Secure RTC reset?
-    //sceSyscon_driver_EB277C88(8, &ctx.tickUnk, sizeof(ctx.tickUnk));
-
-    // verify.
-    //res = sceSyscon_driver_EB277C88(16, &data[3], sizeof(u64));
-
-/*
-    if (res < 0) {
-        return res;
-    }
-*/
-
-    // data[4] = data[4] & 0xFFFFFFFF;
-    // data[5] = data[5] & 0xFF;
-
-    // if ((data[4] | data[5]) == 0) {
-    //     //res = KDebugForKernel_568DCD25();
-    //     //if ()
-    // }
-
-    return 0;//res;
-}
-
-// Subroutine sceRtc_driver_929620CE - Address 0x0000054C - Aliases: sceRtc_driver_9763C138
-// Exported in sceRtc_driver
-s32 sceRtc_driver_929620CE()
-{
     return SCE_ERROR_OK;
 }
 
+/**
+ * Set the current tick.
+ *
+ * Installs @p tick as the current time: records the base offset
+ * (tick - systemTime) used by ::sceRtcGetCurrentTick, folds the real time
+ * elapsed since the last set into the secure accumulator, resets the hardware
+ * clock baseline, persists the packed tick to the syscon scratchpad, and
+ * re-arms any pending alarm against the new reference. Takes the power lock
+ * for the duration.
+ *
+ * @param tick Pointer to the u64 tick to install.
+ *
+ * @return SCE_ERROR_OK on success, SCE_ERROR_INVALID_POINTER when @p tick is
+ *         NULL, SCE_ERROR_PRIV_REQUIRED on a bad pointer, or a syscon error.
+ */
+// Subroutine sceRtc_driver_929620CE - Address 0x0000054C - Aliases: sceRtcSetCurrentTick (0x9763C138)
+// Exported in sceRtc_driver
+// Exported in sceRtc
+s32 sceRtcSetCurrentTick(const u64 *tick)
+{
+    int oldK1;
+    s32 intr;
+    s32 res;
+    s32 clockVal;
+    u8 scA[8];
+    u8 scB[8];
+    s64 sysWide;
+    u32 sysLo, sysHi, tickLo, tickHi;
+
+    // 0x570
+    if (tick == NULL)
+        return SCE_ERROR_INVALID_POINTER;
+
+    oldK1 = pspShiftK1();
+    // 0x584
+    if (!pspK1PtrOk(tick)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    sceKernelPowerLock(0);                       // 0x58C
+    intr = sceKernelCpuSuspendIntr();            // 0x5A0
+    ctx.szStatus = 1;                            // 0x5A4
+    sysWide = sceKernelGetSystemTimeWide();      // 0x5A8
+
+    sysLo  = ((u32 *)&sysWide)[0];
+    sysHi  = ((u32 *)&sysWide)[1];
+    tickLo = ((u32 *)tick)[0];
+    tickHi = ((u32 *)tick)[1];
+
+    {
+        // elapsed real time since the previous set, plus any carried accumulator
+        u64 elapsed = ((((u64)sysHi << 32) | sysLo)
+                       - (((u64)ctx.lastSysTimeHi << 32) | ctx.lastSysTimeLo))
+                      + (((u64)ctx.accumHi << 32) | ctx.accumLo);
+        // base offset so that tick == base + systemTime
+        u64 base = (((u64)tickHi << 32) | tickLo) - (((u64)sysHi << 32) | sysLo);
+
+        // 0x5B8 - remember the moment we sampled the system clock
+        ctx.lastSysTimeLo = sysLo;
+        ctx.lastSysTimeHi = sysHi;
+        // 0x600
+        ctx.upperCTick = (u32)base;
+        ctx.lowerCTick = (u32)(base >> 32);
+        // 0x608 - keep the secure clock advancing across this reset
+        if (ctx.securePresent) {
+            u64 sec = (((u64)ctx.secureAccumHi << 32) | ctx.secureAccumLo) + elapsed;
+            ctx.secureAccumLo = (u32)sec;
+            ctx.secureAccumHi = (u32)(sec >> 32);
+        }
+        // 0x638
+        ctx.accumLo = 0;
+        ctx.accumHi = 0;
+        ctx.currPresent = 1;
+        ctx.setTickLo = tickLo;
+        ctx.setTickHi = tickHi;
+    }
+
+    sceKernelCpuResumeIntr(intr);                // 0x65C
+
+    // 0x664 - reset the hardware clock baseline
+    sceSysconReadClock(&clockVal);
+    sceSysconWriteAlarm(-1);
+    res = sceSysconWriteClock(0);
+    if (res < 0)
+        goto fail;
+
+    // 0x684 - carry the read clock delta into the persisted counter
+    ctx.tickUnk += clockVal;
+    sceSysconWriteScratchPad(8, &ctx.tickUnk, 4);   // result deliberately unchecked
+
+    // 0x6A4 - persist the packed tick (40-bit, tick >> 19) to the scratchpad
+    res = sceSysconReadScratchPad(16, scA, 8);
+    if (res < 0)
+        goto fail;
+    scA[0] = (u8)((tickLo >> 19) | (tickHi << 13));
+    scA[1] = (u8)((tickLo >> 27) | (tickHi << 5));
+    scA[2] = (u8)(tickHi >> 3);
+    scA[3] = (u8)(tickHi >> 11);
+    scA[4] = (u8)(tickHi >> 19);
+    res = sceSysconWriteScratchPad(16, scA, 8);
+    if (res < 0)
+        goto fail;
+
+    // 0x714 - likewise persist the secure accumulator when one is set
+    if (ctx.securePresent != 0) {
+        u32 sLo = ctx.secureAccumLo;
+        u32 sHi = ctx.secureAccumHi;
+        res = sceSysconReadScratchPad(24, scB, 8);
+        if (res < 0)
+            goto fail;
+        scB[0] = (u8)((sLo >> 19) | (sHi << 13));
+        scB[1] = (u8)((sLo >> 27) | (sHi << 5));
+        scB[2] = (u8)(sHi >> 3);
+        scB[3] = (u8)(sHi >> 11);
+        scB[4] = (u8)(sHi >> 19);
+        res = sceSysconWriteScratchPad(24, scB, 8);
+        if (res < 0)
+            goto fail;
+    }
+
+    // 0x7A0 - re-arm the alarm against the new reference tick
+    res = sceRtcSetAlarmTick((u64 *)&ctx.upperUnk);
+    if (res < 0)
+        goto fail;
+
+    // 0x7B4 - deliver a deferred alarm notification, if one is pending
+    intr = sceKernelCpuSuspendIntr();
+    if (ctx.szStatus != 1)
+        sceKernelNotifyCallback(ctx.rtc_cb, sceRtcIsAlarmed());
+    ctx.szStatus = 0;
+    sceKernelCpuResumeIntr(intr);
+
+    sceKernelPowerUnlock(0);                     // 0x7F0
+    pspSetK1(oldK1);
+    return SCE_ERROR_OK;
+
+fail:
+    // 0x820 / 0x83C
+    ctx.szStatus = 0;
+    sceKernelPowerUnlock(0);
+    pspSetK1(oldK1);
+    return res;
+}
+
+// 0x929620CE is the driver-table alias of sceRtcSetCurrentTick.
+s32 sceRtc_driver_929620CE(const u64 *tick) __attribute__((alias("sceRtcSetCurrentTick")));
+
+/**
+ * Set the current secure tick.
+ *
+ * Installs the tamper-resistant secure clock read back by
+ * ::sceRtcGetCurrentSecureTick. The tick must lie beyond a fixed minimum so the
+ * secure clock cannot be wound back. Records the base offset
+ * (tick - systemTime), seeds the secure accumulator from the elapsed real time,
+ * and persists the packed accumulator to the syscon scratchpad under the power
+ * lock.
+ *
+ * @param tick Pointer to the u64 secure tick to install.
+ *
+ * @return SCE_ERROR_OK on success, SCE_ERROR_INVALID_POINTER when @p tick is
+ *         NULL, SCE_ERROR_PRIV_REQUIRED on a bad pointer,
+ *         SCE_ERROR_INVALID_VALUE when @p tick is below the minimum, or a
+ *         syscon error.
+ */
 // Subroutine sceRtc_driver_17C26C00 - Address 0x00000858 - Aliases: sceRtc_driver_66054C2A
 // Exported in sceRtc_driver
-s32 sceRtcSetCurrentSecureTick()
+s32 sceRtcSetCurrentSecureTick(const u64 *tick)
 {
+    int oldK1;
+    s32 res;
+    s32 intr;
+    s64 sysWide;
+    u8 scB[8];
+    u32 sysLo, sysHi, tickLo, tickHi;
+
+    // 0x884
+    if (tick == NULL)
+        return SCE_ERROR_INVALID_POINTER;
+
+    oldK1 = pspShiftK1();
+    // 0x898
+    if (!pspK1PtrOk(tick)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    tickLo = ((u32 *)tick)[0];
+    tickHi = ((u32 *)tick)[1];
+    // 0x8A0 - the secure clock may only ever move forward past a fixed minimum
+    if (!(tickHi > 0x00E140B0
+          || (tickHi == 0x00E140B0 && tickLo > 0xED539FFF))) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_VALUE;
+    }
+
+    sceKernelPowerLock(0);                        // 0x908
+    sysWide = sceKernelGetSystemTimeWide();       // 0x910
+    sysLo = ((u32 *)&sysWide)[0];
+    sysHi = ((u32 *)&sysWide)[1];
+
+    intr = sceKernelCpuSuspendIntr();             // 0x94C
+    {
+        u64 elapsed = ((((u64)sysHi << 32) | sysLo)
+                       - (((u64)ctx.lastSysTimeHi << 32) | ctx.lastSysTimeLo))
+                      + (((u64)ctx.accumHi << 32) | ctx.accumLo);
+        u64 t    = ((u64)tickHi << 32) | tickLo;
+        u64 sa   = t - elapsed;                    // 0x974 secure accumulator base
+        u64 base = t - (((u64)sysHi << 32) | sysLo); // 0x998 GetCurrentSecureTick base
+
+        ctx.secureAccumLo = (u32)sa;
+        ctx.secureAccumHi = (u32)(sa >> 32);
+        ctx.securePresent = 1;                     // 0x984
+        ctx.upperSTick = (u32)base;
+        ctx.lowerSTick = (u32)(base >> 32);
+    }
+    sceKernelCpuResumeIntr(intr);                 // 0x99C
+
+    // 0x9A4 - persist the packed secure accumulator to the scratchpad
+    res = sceSysconReadScratchPad(24, scB, 8);
+    if (res < 0)
+        goto fail;
+    {
+        u32 sLo = ctx.secureAccumLo;
+        u32 sHi = ctx.secureAccumHi;
+        scB[0] = (u8)((sLo >> 19) | (sHi << 13));
+        scB[1] = (u8)((sLo >> 27) | (sHi << 5));
+        scB[2] = (u8)(sHi >> 3);
+        scB[3] = (u8)(sHi >> 11);
+        scB[4] = (u8)(sHi >> 19);
+    }
+    res = sceSysconWriteScratchPad(24, scB, 8);
+    if (res < 0)
+        goto fail;
+
+    sceKernelPowerUnlock(0);                      // 0xA1C
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
+
+fail:
+    // 0xA30
+    sceKernelPowerUnlock(0);
+    pspSetK1(oldK1);
+    return res;
 }
+
+// 0x66054C2A is the driver-table alias of sceRtcSetCurrentSecureTick.
+s32 sceRtc_driver_66054C2A(const u64 *tick) __attribute__((alias("sceRtcSetCurrentSecureTick")));
 
 /**
  * Set the current network (NP) tick.
@@ -464,7 +707,18 @@ s32 sceRtcRegisterCallback(SceUID id)
     return res;
 }
 
-// DONE! ASM OK!
+/**
+ * Get the current tick.
+ *
+ * The tick is rebuilt from the base offset installed by
+ * ::sceRtcSetCurrentTick plus the amount the system timer has advanced since.
+ *
+ * @param tick Pointer to a u64 that receives the current tick.
+ *
+ * @return SCE_ERROR_OK on success, SCE_ERROR_NOT_INITIALIZED (with @p tick set
+ *         to the default epoch tick) when no tick has been set, or
+ *         SCE_ERROR_PRIV_REQUIRED on a bad pointer.
+ */
 // Subroutine sceRtc_3F7AD767 - Address 0x00000F40 - Aliases: sceRtc_driver_3F7AD767
 // Exported in sceRtc
 // Exported in sceRtc_driver
@@ -475,11 +729,11 @@ s32 sceRtcGetCurrentTick(u64 *tick)
     s32 res = SCE_ERROR_PRIV_REQUIRED;
 
     if (pspK1PtrOk(tick)) {
-        // is curr(Internal/Tick)Present?
+        // 0xF74 - no tick set yet: hand back the default epoch tick
         if (ctx.currPresent == 0) {
-            ((u32 *)oldTick)[0] = 0xB3A14000;
+            ((u32 *)oldTick)[0] = 0xB3A14000;   // 0x00DDDEF8B3A14000 default tick
             ((u32 *)oldTick)[1] = 0x00DDDEF8;
-            res = SCE_ERROR_ERRNO_OPERATION_NOT_PERMITTED;
+            res = SCE_ERROR_NOT_INITIALIZED;
         } else {
             s64 tWide = sceKernelGetSystemTimeWide();
             ((u32 *)oldTick)[0] = ctx.upperCTick + ((u32 *)&tWide)[0];
@@ -492,7 +746,18 @@ s32 sceRtcGetCurrentTick(u64 *tick)
     return res;
 }
 
-// DONE! ASM OK!
+/**
+ * Get the current secure tick.
+ *
+ * As ::sceRtcGetCurrentTick, but for the tamper-resistant secure clock
+ * installed with ::sceRtcSetCurrentSecureTick.
+ *
+ * @param tick Pointer to a u64 that receives the current secure tick.
+ *
+ * @return SCE_ERROR_OK on success, SCE_ERROR_NOT_INITIALIZED (with @p tick set
+ *         to the default epoch tick) when no secure tick has been set, or
+ *         SCE_ERROR_PRIV_REQUIRED on a bad pointer.
+ */
 // Subroutine sceRtc_driver_B44BDAED - Address 0x00000FFC - Aliases: sceRtc_driver_CEEF238F
 // Exported in sceRtc
 // Exported in sceRtc_driver
@@ -503,11 +768,11 @@ s32 sceRtcGetCurrentSecureTick(u64 *tick)
     s32 res = SCE_ERROR_PRIV_REQUIRED;
 
     if (pspK1PtrOk(tick)) {
-        // is currSecure(Internal/Tick)Present?
+        // 0x1030 - no secure tick set yet: hand back the default epoch tick
         if (ctx.securePresent == 0) {
-            ((u32 *)oldTick)[0] = 0xB3A14000;
+            ((u32 *)oldTick)[0] = 0xB3A14000;   // 0x00DDDEF8B3A14000 default tick
             ((u32 *)oldTick)[1] = 0x00DDDEF8;
-            res = SCE_ERROR_ERRNO_OPERATION_NOT_PERMITTED;
+            res = SCE_ERROR_NOT_INITIALIZED;
         } else {
             s64 tWide = sceKernelGetSystemTimeWide();
             ((u32 *)oldTick)[0] = ctx.upperSTick + ((u32 *)&tWide)[0];
@@ -600,12 +865,12 @@ s32 module_start(s32 argc, void *argp)
 
     sceRtc_driver_852255B8();
     registerFunctions();
-    //sceSysconSetsecondaryCallback(secondaryCallback, NULL);
+    sceSysconSetAlarmCallback(primaryCallback, NULL);
     sceKernelRegisterSysEventHandler(&rtc_handler);
 
-    /* Check to see if application is a PSP game. */
+    /* A game that was alarmed before standby disarms its alarm on start. */
     if (sceKernelApplicationType() == SCE_INIT_APPLICATION_GAME) {
-        //sceRtc_7D1FBED3();
+        sceRtcSetAlarmTick(NULL);
     }
 
     return SCE_ERROR_OK;
@@ -619,7 +884,7 @@ s32 module_reboot_before(s32 argc, void *argp)
     (void)argp;
 
     sceRtcSetAlarmTick(0);
-    //sceSysconSetsecondaryCallback(primaryCallback, NULL);
+    sceSysconSetAlarmCallback(NULL, NULL);
     sceKernelUnregisterSysEventHandler(&rtc_handler);
 
     return SCE_ERROR_OK;
@@ -638,18 +903,17 @@ s32 sceRtcInit(void)
 
     sceRtc_driver_852255B8();
     registerFunctions();
-    //sceSysconSetsecondaryCallback(primaryCallback, NULL);
+    sceSysconSetAlarmCallback(primaryCallback, NULL);
     sceKernelRegisterSysEventHandler(&rtc_handler);
 
     return SCE_ERROR_OK;
 }
 
-// DONE! TODO: Fixme.
 // Subroutine sceRtc_driver_CE27DE2F - Address 0x00001464
 // Exported in sceRtc_driver
 s32 sceRtcEnd(void)
 {
-    //sceSysconSetsecondaryCallback(secondaryCallback, NULL);
+    sceSysconSetAlarmCallback(NULL, NULL);
     sceKernelUnregisterSysEventHandler(&rtc_handler);
     return SCE_ERROR_OK;
 }
@@ -671,15 +935,18 @@ s32 sceRtcResume(void)
     return SCE_ERROR_OK;
 }
 
-// DONE!
+/**
+ * Clear the "tick present" flags, forcing the next tick query to report the
+ * default epoch tick until a tick is installed again.
+ */
 // Subroutine sceRtc_driver_1C1859DF - Address 0x000014BC
 // Exported in sceRtc_driver
-//sceRtc(reset/set/clear)(flags/(upper/lower)ticks)?
-void sceRtc_driver_1C1859DF(void)
+s32 sceRtc_driver_1C1859DF(void)
 {
-    ctx.tickCleared = 0;
     ctx.currPresent = 0;
     ctx.securePresent = 0;
+    ctx.tickCleared = 0;
+    return SCE_ERROR_OK;
 }
 
 // DONE! ASM OK!
