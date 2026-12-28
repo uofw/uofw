@@ -2014,38 +2014,181 @@ s32 sub_00003478()
     return SCE_ERROR_OK;
 }
 
+static char *rtcFormatTwoDigits(char *dst, s32 value);
+static char *rtcFormatFourDigits(char *dst, s32 value);
+
+/* Three-letter English day and month abbreviations, packed without separators.
+   Indexed by weekday*3 (Sunday first) and (month-1)*3 respectively. */
+static const char rtcDayNames[] = "SunMonTueWedThuFriSat";
+static const char rtcMonthNames[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+/**
+ * Format a tick as an RFC 2822 date-time string.
+ *
+ * Produces "Dow, DD Mon YYYY HH:MM:SS +HHMM" (e.g. "Mon, 15 Jan 2024
+ * 10:30:45 +0000"). The caller's buffer must hold at least 32 bytes.
+ *
+ * @param pszDateTime     Receives the formatted, NUL-terminated string.
+ * @param pUtc            The tick to format, or NULL for the current tick.
+ * @param iTimeZoneMinutes Offset from UTC in minutes shown in the string and
+ *                         added to the tick before breaking it down.
+ *
+ * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED on a bad pointer.
+ */
 // Subroutine sceRtc_C663B3B9 - Address 0x000034D4 - Aliases: sceRtc_driver_1A86F5FD
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcFormatRFC2822(char *pszDateTime, const u64 *pUtc, int iTimeZoneMinutes)
 {
-    (void)pszDateTime;
-    (void)pUtc;
-    (void)iTimeZoneMinutes;
+    s32 oldK1 = pspShiftK1();
+    pspTime date;
+    u64 tick;
+    char *p;
+    s32 weekday;
+    s32 tz;
+
+    if (!pspK1PtrOk(pszDateTime) || !pspK1PtrOk(pUtc)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    if (pUtc == NULL)
+        sceRtcGetCurrentTick(&tick);
+    else
+        tick = *pUtc;
+
+    sceRtcTickAddMinutes(&tick, &tick, iTimeZoneMinutes);
+    sceRtcSetTick(&date, &tick);
+
+    weekday = sceRtcGetDayOfWeek(date.year, date.month, date.day);
+    pszDateTime[0] = rtcDayNames[weekday * 3];
+    pszDateTime[1] = rtcDayNames[weekday * 3 + 1];
+    pszDateTime[2] = rtcDayNames[weekday * 3 + 2];
+    pszDateTime[3] = ',';
+    pszDateTime[4] = ' ';
+    rtcFormatTwoDigits(pszDateTime + 5, date.day);
+    pszDateTime[7] = ' ';
+    pszDateTime[8] = rtcMonthNames[(date.month - 1) * 3];
+    pszDateTime[9] = rtcMonthNames[(date.month - 1) * 3 + 1];
+    pszDateTime[10] = rtcMonthNames[(date.month - 1) * 3 + 2];
+    pszDateTime[11] = ' ';
+    p = rtcFormatFourDigits(pszDateTime + 12, date.year);
+    *p++ = ' ';
+    p = rtcFormatTwoDigits(p, date.hour);
+    *p++ = ':';
+    p = rtcFormatTwoDigits(p, date.minutes);
+    *p++ = ':';
+    p = rtcFormatTwoDigits(p, date.seconds);
+    *p++ = ' ';
+
+    tz = iTimeZoneMinutes;
+    if (tz < 0) {
+        *p++ = '-';
+        tz = -tz;
+    } else {
+        *p++ = '+';
+    }
+    p = rtcFormatTwoDigits(p, tz / 60);
+    p = rtcFormatTwoDigits(p, tz % 60);
+    *p = '\0';
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
+/**
+ * Format a tick as an RFC 3339 (ISO 8601) date-time string.
+ *
+ * Produces "YYYY-MM-DDTHH:MM:SS.ffZ" when @p iTimeZoneMinutes is zero, or
+ * "...+HH:MM" / "...-HH:MM" otherwise (fractional part is hundredths of a
+ * second). The caller's buffer must hold at least 26 bytes.
+ *
+ * @param pszDateTime     Receives the formatted, NUL-terminated string.
+ * @param pUtc            The tick to format, or NULL for the current tick.
+ * @param iTimeZoneMinutes Offset from UTC in minutes shown in the string and
+ *                         added to the tick before breaking it down.
+ *
+ * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED on a bad pointer.
+ */
 // Subroutine sceRtc_0498FB3C - Address 0x00003770 - Aliases: sceRtc_driver_1FCE9E23
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcFormatRFC3339(char *pszDateTime, const u64 *pUtc, int iTimeZoneMinutes)
 {
-    (void)pszDateTime;
-    (void)pUtc;
-    (void)iTimeZoneMinutes;
+    s32 oldK1 = pspShiftK1();
+    pspTime date;
+    u64 tick;
+    char *p;
+    s32 tz;
+
+    if (!pspK1PtrOk(pszDateTime) || !pspK1PtrOk(pUtc)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    if (pUtc == NULL)
+        sceRtcGetCurrentTick(&tick);
+    else
+        tick = *pUtc;
+
+    sceRtcTickAddMinutes(&tick, &tick, iTimeZoneMinutes);
+    sceRtcSetTick(&date, &tick);
+
+    p = rtcFormatFourDigits(pszDateTime, date.year);
+    *p++ = '-';
+    p = rtcFormatTwoDigits(p, date.month);
+    *p++ = '-';
+    p = rtcFormatTwoDigits(p, date.day);
+    *p++ = 'T';
+    p = rtcFormatTwoDigits(p, date.hour);
+    *p++ = ':';
+    p = rtcFormatTwoDigits(p, date.minutes);
+    *p++ = ':';
+    p = rtcFormatTwoDigits(p, date.seconds);
+    *p++ = '.';
+    p = rtcFormatTwoDigits(p, date.microseconds / 10000);
+
+    tz = iTimeZoneMinutes;
+    if (tz == 0) {
+        *p++ = 'Z';
+        *p = '\0';
+    } else {
+        if (tz < 0) {
+            *p++ = '-';
+            tz = -tz;
+        } else {
+            *p++ = '+';
+        }
+        p = rtcFormatTwoDigits(p, tz / 60);
+        *p++ = ':';
+        p = rtcFormatTwoDigits(p, tz % 60);
+        *p = '\0';
+    }
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
 // Subroutine sub_00003948 - Address 0x00003948
-s32 sub_00003948()
+// Write @p value as two zero-padded decimal digits at @p dst, returning the
+// position just past them.
+static char *rtcFormatTwoDigits(char *dst, s32 value)
 {
-    return SCE_ERROR_OK;
+    dst[0] = (char)(value / 10 + '0');
+    dst[1] = (char)(value % 10 + '0');
+    return dst + 2;
 }
 
 // Subroutine sub_000039B0 - Address 0x000039B0
-s32 sub_000039B0()
+// Write @p value as four zero-padded decimal digits at @p dst, returning the
+// position just past them.
+static char *rtcFormatFourDigits(char *dst, s32 value)
 {
-    return SCE_ERROR_OK;
+    dst[0] = (char)(value / 1000 + '0');
+    dst[1] = (char)(value / 100 % 10 + '0');
+    dst[2] = (char)(value / 10 % 10 + '0');
+    dst[3] = (char)(value % 10 + '0');
+    return dst + 4;
 }
 
 // Subroutine sceRtc_7DE6711B - Address 0x00003A70 - Aliases: sceRtc_driver_27FAEC90
