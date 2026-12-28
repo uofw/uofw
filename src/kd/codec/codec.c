@@ -450,8 +450,8 @@ s32 sysEvHandler(s32 ev_id, char* ev_name __attribute__((unused)), void* param _
 
     case 0x4003:
         // 0AB8
-        sceGpioDisableTimerCapture(1, 2);
-        sceGpioDisableTimerCapture(5, 2);
+        sceGpioSetPortMode(1, 2);
+        sceGpioSetPortMode(5, 2);
         g_codec.unk97 = 0;
         g_codec.flag = 0;
         break;
