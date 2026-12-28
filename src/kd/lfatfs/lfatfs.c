@@ -186,6 +186,8 @@ static int   lflashResolveModel(u32 bootType, int totalBlocks,
                                 u32 dipswHigh, u32 dipswLow);         /* 0xa6f4 */
 static int   lflashInitGeometry(LflashDev *dev);                      /* 0x9ca0 */
 static int   lflashIobPermCheck(SceIoIob *iob);                       /* 0x7b7c */
+static int   lflashEnableWriteProtect(void);                         /* 0x93ac */
+static int   lflashDisableWriteProtect(void);                        /* 0x942c */
 int          lfatfsAuthorize(void);                       /* 0xacec / export BED8D616 */
 
 /*
@@ -785,6 +787,90 @@ static int lflashDrvChdir(SceIoIob *iob, char *path) { (void)iob; (void)path; re
 static int lflashDrvMount(SceIoIob *iob, const char *blockDev, const char *fs, int mode, void *unk1, int unk2) { (void)iob; (void)blockDev; (void)fs; (void)mode; (void)unk1; (void)unk2; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
 /* 0x922c */
 static int lflashDrvUmount(SceIoIob *iob, char *blockDev) { (void)iob; (void)blockDev; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
-static int lflashDrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)dev; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
+/*
+ * 0x93ac : engage the NAND write-protect. Toggle sceNandSetWriteProtect(1) and
+ * poll the status register until the write-protect bit (bit 7) reads back clear,
+ * giving up with 0x80270001 after six attempts.
+ */
+static int lflashEnableWriteProtect(void)
+{
+    int tries;
+
+    for (tries = 0; ; ) {
+        s8 status;
+
+        sceNandLock(0);
+        status = (s8)sceNandReadStatus();
+        sceNandUnlock();
+        tries++;
+
+        if (status >= 0)
+            return 0;
+        if (tries >= 6)
+            return 0x80270001;
+
+        sceNandLock(0);
+        sceNandSetWriteProtect(1);
+        sceNandUnlock();
+    }
+}
+
+/*
+ * 0x942c : release the NAND write-protect. The mirror image of the routine above:
+ * toggle sceNandSetWriteProtect(0) and poll until bit 7 reads back set.
+ */
+static int lflashDisableWriteProtect(void)
+{
+    int tries;
+
+    for (tries = 0; ; ) {
+        s8 status;
+
+        sceNandLock(0);
+        status = (s8)sceNandReadStatus();
+        sceNandUnlock();
+        tries++;
+
+        if (status < 0)
+            return 0;
+        if (tries >= 6)
+            return 0x80270001;
+
+        sceNandLock(0);
+        sceNandSetWriteProtect(0);
+        sceNandUnlock();
+    }
+}
+
+/*
+ * 0x8d54 : the lflash block device devctl. Commands 0x3d802..0x3d807 are
+ * recognised: 0x3d804 and 0x3d805 engage and release the NAND write-protect;
+ * the other four are reserved no-ops (retail dispatches 0x3d802/0x3d806/0x3d807
+ * through empty handlers). Any unrecognised command is silently accepted.
+ */
+static int lflashDrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen)
+{
+    (void)dev;
+    (void)indata;
+    (void)inlen;
+    (void)outdata;
+    (void)outlen;
+
+    if (lflashIobPermCheck(iob) != 0)
+        return SCE_ERROR_ERRNO_NO_PERM;
+
+    switch (cmd) {
+    case 0x3d804:
+        return lflashEnableWriteProtect();
+    case 0x3d805:
+        return lflashDisableWriteProtect();
+    case 0x3d802:
+    case 0x3d803:
+    case 0x3d806:
+    case 0x3d807:
+    default:
+        return 0;
+    }
+}
 /* 0x9238 */
 static int lflashDrvCancel(SceIoIob *iob) { (void)iob; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }

@@ -49,7 +49,7 @@ s32 sceNandVerifyBlockWithRetry(u32 ppn, void *user, void *spare);
 s32 sceNandWriteBlock(u32 ppn, void *user, void *spare);
 //s32 sceNandReadAccess();
 //s32 sceNandReset();
-//s32 sceNandSetWriteProtect();
+s32 sceNandSetWriteProtect(s32 protect);
 s32 sceNandCorrectEcc(u8 *buf, u16 ecc);
 s32 sceNandWritePagesRawExtra(u32 ppn, void *user, void *spare, u32 len);
 s32 sceNandEraseBlockWithRetry(u32 ppn);
