@@ -71,6 +71,8 @@ static void  *g_imposeCb;                  /* v0xA478 - callback entry point */
 static s32    g_notifyState;               /* v0xA3C8 - gates detect-callback notify masking */
 static SceUID g_driveStatEvf;              /* v0x91C0 - drive-status change event flag */
 static s32    g_cachedPresence;            /* v0xA45C - cached media-presence flag */
+static s32    g_a460;                       /* v0xA460 - get/set via exports 0F648A61 /
+                                             * 806CE160; semantics not yet reversed */
 static s32    g_lpnWakeupHold;             /* v0xA260 - when set, LPNNegateWakeup leaves
                                             * the Lepton wakeup line asserted (setter at
                                             * 0x4bbc; TODO: confirm exact semantics) */
@@ -765,16 +767,16 @@ s32 sceUmdManGetUmdDiscInfo(void)
     return 0;
 }
 
-// 0xa730  0x0f648a61  TODO: reverse
+/* 0xa730  0x0F648A61 - read the v0xA460 word (semantics TODO) */
 s32 sceUmdMan_driver_0F648A61(void)
 {
-    return 0;
+    return g_a460;
 }
 
-// 0xa73c  0x806ce160  TODO: reverse
-s32 sceUmdMan_driver_806CE160(void)
+/* 0xa73c  0x806CE160 - set the v0xA460 word (semantics TODO) */
+void sceUmdMan_driver_806CE160(s32 value)
 {
-    return 0;
+    g_a460 = value;
 }
 
 // 0xab3c  0x3a6de7d6  TODO: reverse
