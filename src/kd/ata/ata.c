@@ -783,7 +783,20 @@ s32 sceAtaCheckXferReadyIE(void) { return 0; }
 s32 sceAtaAccessDataPortIE(void) { return 0; }
 s32 sceAtaAccessDataPortTS(void) { return 0; }
 s32 sceAtaAccessDataPort(void) { return 0; }
-s32 sceAtaSetupAtaBlock(void) { return 0; }
+/**
+ * Probe the controller's data/status mirror for an ATAPI device signature and,
+ * when present, program the AHB bus timing for it.
+ */
+s32 sceAtaSetupAtaBlock(void)
+{
+    u32 sig = ATA_AHB(ATA_AHB_REG00);
+
+    if ((sig >> 16) == 1 && (sig & 0xFFFF) == 0x33) {
+        sceAtaAhbSetupBus();
+        return 0;
+    }
+    return 0xC0212005;   /* no supported ATAPI device */
+}
 /**
  * Pulse the ATA soft-reset (SRST) bit in the device-control register, then
  * wait out the mandatory reset settling delays and for the bus to go idle.
