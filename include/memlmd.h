@@ -18,31 +18,31 @@
 
 /**	
  * Decrypts a module. Asynced mode.
- * 
+ * PSPLibDoc name (not proven by its NID): sceUtilsGetLoadModuleABLength.
  * 
  * @param prx PRX buffer.
  * @param size Current size of PRX buffer.
- * @param newsize Size of PRX after decryption.
+ * @param newSize Size of PRX after decryption.
  * 
  * @return 0 on success.
  */
 s32 memlmd_EF73E85B(u8 *prx, u32 size, u32 * newSize);
 
 /**	
- * Checks the param against a magic value (unknown usage)
+ * Checks the upper halfword of the param against a magic value (unknown usage)
  * 
  * @param unk Unknown param.
  * 
- * @return ??.
+ * @return 1 if (unk >> 16) is greater than 0xF009, else 0.
  */
 s32 memlmd_2AE425D2(u32 unk);
 
 /**	
- * Checks the param against a magic value (unknown usage)
+ * Checks the upper halfword of the param against a magic value (unknown usage)
  * 
  * @param unk Unknown param.
  * 
- * @return ??.
+ * @return 1 if (unk >> 16) is greater than 0xF093, else 0.
  */
 s32 memlmd_9D36A439(u32 unk);
 
@@ -50,9 +50,9 @@ s32 memlmd_9D36A439(u32 unk);
  * Creates the internal set of scramble keys by XORing pre-compiled set with
  * seed provided by user
  * 
- * @param unk Unknown param. Completely not used, just pass something non-zero.
+ * @param unk Must be 0.
  * @param hashAddr Buffer with seeds to XOR with. Usually used hardware buffer 
- *                 at 0xBFC00200.
+ *                 at 0xBFC00200. 32 bytes, the first 16 must not all be 0.
  * 
  * @return 0 on success.
  */
@@ -60,10 +60,11 @@ s32 memlmd_F26A33C3(u32 unk, vs32 *hashAddr);
 
 /**	
  * Decrypts a module. Synced mode.
+ * PSPLibDoc name (not proven by its NID): sceUtilsGetLoadModuleABLengthByPolling.
  * 
  * @param prx PRX buffer.
  * @param size Current size of PRX buffer.
- * @param newsize Size of PRX after decryption.
+ * @param newSize Size of PRX after decryption.
  * 
  * @return 0 on success.
  */
@@ -71,7 +72,7 @@ s32 memlmd_CF03556B(u8 *prx, u32 size, u32 * newSize);
 
 /**	
  * Unsign a module. Asynced mode.
- * 
+ * PSPLibDoc name (not proven by its NID): sceUtilsPrepareGetLoadModuleABLength.
  * 
  * @param addr PRX buffer.
  * @param size Size of the PRX buffer.
@@ -79,6 +80,26 @@ s32 memlmd_CF03556B(u8 *prx, u32 size, u32 * newSize);
  * @return 0 on success.
  */
 s32 memlmd_6192F715(u8 *addr, u32 size);
+
+/**
+ * Unsign a module. Synced (polling) mode.
+ * PSPLibDoc name (not proven by its NID): sceUtilsPrepareGetLoadModuleABLengthByPolling.
+ *
+ * @param addr PRX buffer.
+ * @param size Size of the PRX buffer.
+ *
+ * @return 0 on success.
+ */
+s32 memlmd_EA94592C(u8 *addr, u32 size);
+
+/**
+ * Clears the keys set by memlmd_F26A33C3().
+ *
+ * @param unk Must be 0.
+ *
+ * @return 0 on success.
+ */
+s32 memlmd_76B7E315(u32 unk);
 
 /**	
  * Enables the bus of KIRK chip if possibile

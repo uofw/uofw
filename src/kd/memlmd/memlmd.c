@@ -1,2526 +1,1032 @@
-#if 0
-sub_00000000(...) // at 0x00000000 
+/* Copyright (C) 2011 - 2026 The uOFW team
+   See the file COPYING for copying permission.
+*/
+
+/*
+ * sceMemlmd: the KIRK driver ("semaphore" library) and the module decryption ("memlmd" library) used by loadcore.
+ * Rewritten against memlmd_02g.prx of 6.60. memlmd_03g.prx - 11g.prx have the same code and differ only in data:
+ * the tags 0x4C9492F0 and 0x4C9496F0 (instead of 0x4C9491F0 and 0x4C9495F0), the key of the former and the two
+ * scramble seeds. memlmd_01g.prx differs in code as well and is not covered.
+ * Based on earlier work by Draan, adrahil, FreePlay and jas0nuk.
+ */
+
+#include <common_imp.h>
+#include <crypto/kirk.h>
+#include <interruptman.h>
+#include <memlmd.h>
+#include <sysmem_suspend_kernel.h>
+#include <sysmem_sysevent.h>
+#include <sysmem_utils_kernel.h>
+#include <threadman_kernel.h>
+
+SCE_MODULE_INFO("sceMemlmd", SCE_MODULE_KERNEL | SCE_MODULE_KIRK_MEMLMD_LIB | SCE_MODULE_KIRK_SEMAPHORE_LIB
+    | SCE_MODULE_ATTR_CANT_STOP | SCE_MODULE_ATTR_EXCLUSIVE_LOAD | SCE_MODULE_ATTR_EXCLUSIVE_START, 1, 28);
+SCE_SDK_VERSION(0x06060010); /* not SDK_VERSION: this module was built with 6.60.0010 */
+
+#define MEMLMD_ERROR_KIRK_DECRYPT_KEY       (-101) /* KIRK error while decrypting the key */
+#define MEMLMD_ERROR_KIRK_HASH              (-102) /* KIRK error while hashing */
+#define MEMLMD_ERROR_KIRK_DECRYPT_HEADER    (-103) /* KIRK error while decrypting the header */
+#define MEMLMD_ERROR_DECRYPT_KEY            (-104)
+#define MEMLMD_ERROR_HASH                   (-105)
+#define MEMLMD_ERROR_DECRYPT_HEADER         (-106)
+#define MEMLMD_ERROR_KIRK_NOT_INITIALIZED   (-107)
+#define MEMLMD_ERROR_INVALID_ARGUMENT       (-201)
+#define MEMLMD_ERROR_INVALID_SIZE           (-202)
+#define MEMLMD_ERROR_NOT_ALIGNED            (-203)
+#define MEMLMD_ERROR_INVALID_ADDRESS        (-204)
+#define MEMLMD_ERROR_SIZE_MISMATCH          (-206)
+#define MEMLMD_ERROR_NOT_SUPPORTED          (-207)
+#define MEMLMD_ERROR_UNKNOWN_TAG            (-301)
+#define MEMLMD_ERROR_HASH_MISMATCH          (-302)
+#define MEMLMD_ERROR_KIRK_DECRYPT_BODY      (-303)
+#define MEMLMD_ERROR_DECRYPT_BODY           (-304)
+#define MEMLMD_ERROR_NOT_WHITELISTED        (-305)
+#define MEMLMD_ERROR_SIGNATURE              (-306)
+
+#define MEMLMD_HEADER_SIZE      0x150
+
+/* Bit of the sysreg bus clock register (0xBC100050) for the KIRK. */
+#define MEMLMD_KIRK_BUS_CLOCK   0x80
+
+/* Address segments (address >> 27) a module to decrypt can be in: 0x08000000 and 0x48000000 (user segment,
+   cached and uncached), 0x88000000 (kseg0) and 0xA8000000 (kseg1). */
+#define MEMLMD_VALID_SEGMENTS   0x00220202
+
+typedef struct {
+    s32 op; /* 0: idle, 1: waiting for the KIRK interrupt, 2: polling */
+    SceUID semaId; /* 4 */
+    SceUID eventFlagId; /* 8 */
+    s32 result; /* 12 */
+    u32 status; /* 16 */
+    s32 kirkClockWasOn; /* 20 */
+} SceMemlmdKirk;
+
+static s32 memlmdSysEventHandler(s32 eventId, char *eventName, void *param, s32 *result);
+
+/* 0x000022C4: public key (ECDSA point) checking the signature of new-type modules */
+static const u8 g_sigPubKey[KIRK_ECDSA_PUBLIC_KEY_LEN] = {
+    0x77, 0x3F, 0x4B, 0xE1, 0x4C, 0x0A, 0xB4, 0x52, 0x67, 0x2B, 0x67, 0x56, 0x82, 0x4C, 0xCF, 0x42,
+    0xAA, 0x37, 0xFF, 0xC0, 0x89, 0x41, 0xE5, 0x63, 0x5E, 0x84, 0xE9, 0xFB, 0x53, 0xDA, 0x94, 0x9E,
+    0x9B, 0xB7, 0xC2, 0xA4, 0x22, 0x9F, 0xDF, 0x1F
+};
+
+/* 0x000022EC: the tags (header offset 0xD0) memlmd knows */
+static const u32 g_tags[6] = { 0x00000000, 0x01000000, 0x4C9490F0, 0x4C9494F0, 0x4C9491F0, 0x4C9495F0 };
+
+/* 0x00002304, 0x00002314: the keys xor-ed around the KIRK decryption of the unsign header */
+static const u8 g_unsignKeyOut[16] = {
+    0x71, 0xF6, 0xA8, 0x31, 0x1E, 0xE0, 0xFF, 0x1E, 0x50, 0xBA, 0x6C, 0xD2, 0x98, 0x2D, 0xD6, 0x2D
+};
+static const u8 g_unsignKeyIn[16] = {
+    0xAA, 0x85, 0x4D, 0xB0, 0xFF, 0xCA, 0x47, 0xEB, 0x38, 0x7F, 0xD7, 0xE4, 0x3D, 0x62, 0xB0, 0x10
+};
+
+/* 0x00002324: key of tag 0x00000000 */
+static const u8 g_key00000000[0x90] = {
+    0x6A, 0x19, 0x71, 0xF3, 0x18, 0xDE, 0xD3, 0xA2, 0x6D, 0x3B, 0xDE, 0xC7, 0xBE, 0x98, 0xE2, 0x4C,
+    0xE3, 0xDC, 0xDF, 0x42, 0x7B, 0x5B, 0x12, 0x28, 0x7D, 0xC0, 0x7A, 0x59, 0x86, 0xF0, 0xF5, 0xB5,
+    0x58, 0xD8, 0x64, 0x18, 0x84, 0x24, 0x7F, 0xE9, 0x57, 0xAB, 0x4F, 0xC6, 0x92, 0x6D, 0x70, 0x29,
+    0xD3, 0x61, 0x87, 0x87, 0xD0, 0xAE, 0x2C, 0xE7, 0x37, 0x77, 0xC7, 0x3C, 0x96, 0x7E, 0x21, 0x1F,
+    0x65, 0x95, 0xC0, 0x61, 0x57, 0xAC, 0x64, 0xD8, 0x5A, 0x6D, 0x14, 0xD2, 0x9C, 0x54, 0xC6, 0x68,
+    0x5D, 0xF5, 0xC3, 0xF0, 0x50, 0xDA, 0xEA, 0x19, 0x43, 0xA7, 0xAD, 0xC3, 0x2A, 0x14, 0xCA, 0xC8,
+    0x4C, 0x83, 0x86, 0x18, 0xAE, 0x86, 0x49, 0xFB, 0x4F, 0x45, 0x75, 0xD2, 0xC3, 0xD6, 0xE1, 0x13,
+    0x69, 0x37, 0xC6, 0x90, 0xCF, 0xF9, 0x79, 0xA1, 0x77, 0x3A, 0x3E, 0xBB, 0xBB, 0xD5, 0x3B, 0x84,
+    0x1B, 0x9A, 0xB8, 0x79, 0xF0, 0xD3, 0x5F, 0x6F, 0x4C, 0xC0, 0x28, 0x87, 0xBC, 0xAE, 0xDA, 0x00
+};
+
+/* 0x000023B4: key of tag 0x01000000 */
+static const u8 g_key01000000[0x90] = {
+    0x50, 0xCC, 0x03, 0xAC, 0x3F, 0x53, 0x1A, 0xFA, 0x0A, 0xA4, 0x34, 0x23, 0x86, 0x61, 0x7F, 0x97,
+    0x84, 0x1C, 0x1A, 0x1D, 0x08, 0xD4, 0x50, 0xB6, 0xD9, 0x73, 0x27, 0x80, 0xD1, 0xDE, 0xEE, 0xCA,
+    0x49, 0x8B, 0x84, 0x37, 0xDB, 0xF0, 0x70, 0xA2, 0xA6, 0x2B, 0x09, 0x4D, 0x3B, 0x29, 0xDE, 0x0B,
+    0xE1, 0x6F, 0x04, 0x7A, 0xC4, 0x18, 0x7A, 0x69, 0x73, 0xBF, 0x02, 0xD8, 0xA1, 0xD0, 0x58, 0x7E,
+    0x69, 0xCE, 0xAC, 0x5E, 0x1B, 0x0A, 0xF8, 0x19, 0xE6, 0x9A, 0xC0, 0xDE, 0xA0, 0xB2, 0xCE, 0x04,
+    0x43, 0xC0, 0x9D, 0x50, 0x5D, 0x0A, 0xD7, 0xFD, 0xC6, 0x53, 0xAA, 0x13, 0xDD, 0x2C, 0x3B, 0x2B,
+    0xBF, 0xAB, 0x7C, 0xF5, 0xA0, 0x4A, 0x79, 0xE3, 0xF1, 0x7B, 0x2E, 0xB2, 0xA3, 0xAC, 0x8E, 0x0A,
+    0x38, 0x9B, 0x9E, 0xAA, 0xEC, 0x2B, 0xA3, 0x75, 0x13, 0x75, 0x77, 0x98, 0x6A, 0x66, 0x92, 0x65,
+    0xBC, 0x97, 0x80, 0x0E, 0x32, 0x88, 0x9F, 0x64, 0xBA, 0x99, 0x8A, 0x72, 0x96, 0x9F, 0xE1, 0xE0
+};
+
+/* 0x00002444, 0x00002454: xor-ed with the 32 bytes given to memlmd_F26A33C3() to make the scramble keys */
+static const u8 g_scrambleSeed2[16] = {
+    0x37, 0xBC, 0x9C, 0x53, 0x1C, 0xCD, 0xC9, 0x7C, 0x56, 0x80, 0x12, 0x66, 0x71, 0x49, 0x1C, 0x53
+};
+static const u8 g_scrambleSeed1[16] = {
+    0xFF, 0x61, 0x61, 0x89, 0xBB, 0x45, 0xB8, 0xBC, 0x69, 0x7B, 0xD4, 0x6D, 0xF0, 0x6A, 0xC7, 0x43
+};
+
+/* 0x00002464: SHA-1 hashes of the only modules of tags 0x00000000 and 0x01000000 that may be loaded */
+static const u8 g_whitelist[13 * KIRK_SHA1_DIGEST_LEN] = {
+    0x7B, 0xBC, 0x67, 0x1A, 0x0B, 0x98, 0xA8, 0xDC, 0x00, 0x72, 0x74, 0xB0, 0x32, 0x0D, 0x60, 0xF1,
+    0x09, 0x2E, 0x34, 0x05, 0x93, 0x56, 0x47, 0x21, 0xB8, 0xE3, 0x89, 0x11, 0x04, 0x11, 0xC5, 0x1A,
+    0x94, 0xF5, 0x0A, 0x40, 0xF2, 0xD5, 0x85, 0xBE, 0x95, 0xC1, 0x44, 0x0B, 0xAC, 0x02, 0xAE, 0x8D,
+    0x87, 0x6F, 0x18, 0x40, 0x92, 0xC4, 0xDA, 0xE7, 0xD7, 0xF1, 0x91, 0xF1, 0x5B, 0x71, 0x04, 0xD4,
+    0xC1, 0xCD, 0x64, 0x33, 0xB4, 0x08, 0x78, 0x86, 0x5B, 0x11, 0x33, 0x63, 0x8F, 0x4F, 0xA8, 0x3E,
+    0x83, 0xA1, 0x86, 0x2F, 0x24, 0x78, 0x28, 0x65, 0x95, 0xC1, 0xF5, 0xF8, 0x99, 0x9A, 0x4C, 0x64,
+    0xA1, 0x7A, 0x66, 0xC2, 0x62, 0x61, 0xFB, 0x3B, 0xE3, 0x76, 0x60, 0xF1, 0xA7, 0xC7, 0x22, 0x27,
+    0x7A, 0x9A, 0x1D, 0x70, 0xE8, 0xA1, 0xA5, 0x9F, 0x8E, 0x5D, 0x4D, 0x03, 0x06, 0xEF, 0x3B, 0xA7,
+    0xBB, 0x7A, 0x20, 0x6A, 0x26, 0xD6, 0x31, 0x76, 0xC8, 0xB5, 0xAA, 0x87, 0x15, 0x72, 0xBE, 0x6E,
+    0xC3, 0x5C, 0x1C, 0xB1, 0x28, 0x31, 0x40, 0x1D, 0xF8, 0xF8, 0x18, 0xBB, 0x92, 0xCF, 0x26, 0x7D,
+    0xCE, 0x9D, 0x02, 0xE8, 0xD0, 0x26, 0x76, 0x80, 0x4D, 0x6E, 0x69, 0xC0, 0xA1, 0x75, 0x84, 0x01,
+    0x21, 0x25, 0x70, 0x46, 0x81, 0xDF, 0x67, 0x18, 0xAC, 0xF1, 0xF7, 0x62, 0xCC, 0x70, 0x90, 0xE4,
+    0xC6, 0x01, 0xD3, 0x5A, 0xB4, 0x98, 0xB5, 0xE2, 0x66, 0xEE, 0x26, 0x79, 0xCB, 0x51, 0x51, 0xDA,
+    0x48, 0x06, 0x35, 0x8C, 0x66, 0x61, 0x54, 0xAC, 0x0E, 0xAF, 0x56, 0x86, 0x5F, 0x6F, 0xF4, 0x01,
+    0xD9, 0x53, 0x0A, 0x53, 0xFB, 0xD9, 0xB5, 0xF1, 0x6F, 0x84, 0x5F, 0x71, 0x91, 0xF8, 0x6A, 0xA6,
+    0xFE, 0x55, 0x0A, 0x9F, 0x24, 0xA8, 0x14, 0x13, 0x38, 0xA2, 0xE2, 0x96, 0xB6, 0xCD, 0xAC, 0x2B,
+    0x49, 0x2D, 0x6B, 0x2B
+};
+
+/* 0x00002580, 0x00002584: the scramble keys set by memlmd_F26A33C3(), in the reset vector RAM */
+static u8 *g_scrambleKey2 = (u8 *)0xBFC00240;
+static u8 *g_scrambleKey1 = (u8 *)0xBFC00220;
+
+/* 0x00002588: key of tag 0x4C9491F0 */
+static u8 g_key4C9491F0[16] = {
+    0x85, 0x93, 0x1F, 0xED, 0x2C, 0x4D, 0xA4, 0x53, 0x59, 0x9C, 0x3F, 0x16, 0xF3, 0x50, 0xDE, 0x46
+};
+
+/* 0x00002598: key of tag 0x4C9490F0 */
+static u8 g_key4C9490F0[16] = {
+    0xFA, 0x79, 0x09, 0x36, 0xE6, 0x19, 0xE8, 0xA4, 0xA9, 0x41, 0x37, 0x18, 0x81, 0x02, 0xE9, 0xB3
+};
+
+/* 0x000025A8 - 0x000025B0: work buffers in the reset vector RAM */
+static u8 *g_kirkKeyBuf = (u8 *)0xBFC00280; /* 0x90 bytes */
+static u8 *g_kirkBuf = (u8 *)0xBFC00A00; /* 0x164 bytes */
+static u8 *g_kirkHashBuf = (u8 *)0xBFC00340; /* 0xB4 bytes */
+
+/* 0x000025B4 */
+static SceSysEventHandler g_sysEventHandler = {
+    .size = sizeof(SceSysEventHandler),
+    .name = "SceUtils1024",
+    .typeMask = SCE_SUSPEND_EVENTS | SCE_RESUME_EVENTS,
+    .handler = memlmdSysEventHandler,
+    .gp = 0,
+    .busy = SCE_FALSE,
+    .next = NULL,
+    .reserved = {0}
+};
+
+static void *g_lastKirkBuf; /* 0x00002600 */
+static u8 g_header[MEMLMD_HEADER_SIZE]; /* 0x00002604 */
+static u8 g_signature[KIRK_ECDSA_SIG_LEN] __attribute__((aligned(64))); /* 0x00002780 */
+static u8 g_prngSeed[0x1C] __attribute__((aligned(64))); /* 0x000027C0 */
+static SceMemlmdKirk g_kirk; /* 0x000027DC */
+
+/* Subroutine sub_00000000 - Address 0x00000000 */
+static s32 memlmdKirkDecrypt(u8 *buf, SceSize size, s32 keySeed, s32 polling)
 {
-    t1 = a1;
-    t2 = a2;
-    sp = sp - 16;
-    a1 = a1 + 20;
-    t3 = a3;
-    v0 = 0x00000; // Data ref 0x00002540 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    v1 = 5;
-    *(s32*)(sp + 0) = ra;
-    t0 = 7;
-    a3 = a1;
-    a2 = a0;
-    *(s32*)(v0 + 9536) = a0; // Data ref 0x00002540 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    *(s32*)(a0 + 0) = v1;
-    *(s32*)(a0 + 12) = t2;
-    *(s32*)(a0 + 4) = 0;
-    *(s32*)(a0 + 8) = 0;
-    *(s32*)(a0 + 16) = t1;
-    if (t3 == 0)
-        goto loc_0000005C;
-    v0, v1 = semaphore_77E97079(...);
-    ra = *(s32*)(sp + 0);
+    KirkAESHeader *hdr = (KirkAESHeader *)buf;
 
-loc_00000054:		
-    sp = sp + 16;
-    return (v1 << 32) | v0;
-
-loc_0000005C:		
-    a3 = a1;
-    v0, v1 = semaphore_4C537C72(...);
-    ra = *(s32*)(sp + 0);
-    goto loc_00000054;
+    g_lastKirkBuf = buf;
+    hdr->mode = 5;
+    hdr->keyIndex = keySeed;
+    hdr->unk4 = 0;
+    hdr->unk8 = 0;
+    hdr->dataSize = size;
+    if (polling)
+        return sceUtilsBufferCopyByPollingWithRange(buf, size + sizeof(KirkAESHeader), buf,
+            size + sizeof(KirkAESHeader), KIRK_CMD_DECRYPT_AES_CBC_IV_NONE);
+    return sceUtilsBufferCopyWithRange(buf, size + sizeof(KirkAESHeader), buf, size + sizeof(KirkAESHeader),
+        KIRK_CMD_DECRYPT_AES_CBC_IV_NONE);
 }
 
-sub_0000006C(...) // at 0x0000006C 
+/* Subroutine sub_0000006C - Address 0x0000006C */
+static s32 memlmdCompare(const u8 *a, const u8 *b, u32 size)
 {
-    t0 = 0;
-    if (a2 == 0)
-        goto loc_0000009C;
-    v1 = *(u8*)(a0 + 0);
+    u32 i;
+    s32 diff = 0;
 
-loc_00000078:		
-    v0 = *(u8*)(a1 + 0);
-    t0 = t0 + 1;
-    a3 = (u32)t0 < (u32)a2;
-    a0 = a0 + 1;
-    a1 = a1 + 1;
-    t1 = v1 - v0;
-    if (v1 != v0)
-        goto loc_000000A0;
-    if (a3 != 0)
-    {
-        v1 = *(u8*)(a0 + 0);
-        goto loc_00000078;
+    for (i = 0; i < size; i++) {
+        u8 c1 = *a++;
+        u8 c2 = *b++;
+        if (c1 != c2) {
+            diff = c1 - c2;
+            break;
+        }
+    }
+    return diff;
+}
+
+static inline s32 memlmdCompareSigned(const s8 *a, const s8 *b, s32 size)
+{
+    s32 i;
+    s32 diff = 0;
+
+    for (i = 0; i < size; i++) {
+        s8 c1 = *a++;
+        s8 c2 = *b++;
+        if (c1 != c2) {
+            diff = c1 - c2;
+            break;
+        }
+    }
+    return diff;
+}
+
+/* Subroutine sub_000000A8 - Address 0x000000A8 */
+static s32 memlmdIsWhitelisted(u8 *prx, SceSize size, const u8 *list, u32 listSize, s32 polling)
+{
+    u32 i;
+    s32 status;
+
+    for (i = 0; i < 4; i++)
+        g_kirkHashBuf[i] = prx[i];
+    *(u32 *)prx = size - 4;
+    if (polling)
+        status = sceUtilsBufferCopyByPollingWithRange(g_kirkBuf, KIRK_SHA1_DIGEST_LEN, prx, size,
+            KIRK_CMD_HASH_GEN_SHA1);
+    else
+        status = sceUtilsBufferCopyWithRange(g_kirkBuf, KIRK_SHA1_DIGEST_LEN, prx, size, KIRK_CMD_HASH_GEN_SHA1);
+    if (status != 0)
+        return 0;
+
+    for (i = 0; i < 4; i++)
+        prx[i] = g_kirkHashBuf[i];
+    for (i = 0; i < listSize / KIRK_SHA1_DIGEST_LEN; i++) {
+        if (memlmdCompareSigned((const s8 *)&list[i * KIRK_SHA1_DIGEST_LEN], (const s8 *)g_kirkBuf,
+            KIRK_SHA1_DIGEST_LEN) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+/* Subroutine sub_0000020C - Address 0x0000020C */
+static s32 memlmdDecrypt(u8 *prx, SceSize size, SceSize *newSize, s32 polling)
+{
+    u8 sig[KIRK_ECDSA_SIG_LEN];
+    u8 hash[KIRK_SHA1_DIGEST_LEN];
+    const u8 *key;
+    s32 keySeed;
+    s32 type;
+    s32 status;
+    s32 i;
+    u32 j;
+
+    if (prx == NULL || newSize == NULL) {
+        status = MEMLMD_ERROR_INVALID_ARGUMENT;
+        goto end;
+    }
+    if (size < 0x160) {
+        status = MEMLMD_ERROR_INVALID_SIZE;
+        goto end;
+    }
+    if (((u32)prx & 0x3F) != 0) {
+        status = MEMLMD_ERROR_NOT_ALIGNED;
+        goto end;
+    }
+    if (((MEMLMD_VALID_SEGMENTS >> ((u32)prx >> 27)) & 1) == 0) {
+        status = MEMLMD_ERROR_INVALID_ADDRESS;
+        goto end;
     }
 
-loc_0000009C:		
-    t1 = 0;
+    for (j = 0; j < MEMLMD_HEADER_SIZE; j++)
+        g_header[j] = prx[j];
 
-loc_000000A0:		
-    v0 = t1;
-    return (v1 << 32) | v0;
-}
-
-sub_000000A8(...) // at 0x000000A8 
-{
-    sp = sp - 32;
-    *(s32*)(sp + 20) = ra;
-    *(s32*)(sp + 16) = s4;
-    *(s32*)(sp + 12) = s3;
-    s3 = a3;
-    *(s32*)(sp + 8) = s2;
-    s2 = a2;
-    a2 = 0;
-    *(s32*)(sp + 4) = s1;
-    s1 = 0x00000; // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    *(s32*)(sp + 0) = s0;
-    s0 = a0;
-
-loc_000000D8:		
-    v1 = *(s32*)(s1 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v0 = s0 + a2;
-    a0 = *(u8*)(v0 + 0);
-    v1 = v1 + a2;
-    a2 = a2 + 1;
-    v0 = (u32)a2 < (u32)4;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_000000D8;
-    v0 = a1 - 4;
-    *(s32*)(s0 + 0) = v0;
-    if (t0 == 0)
-        goto loc_000001E8;
-    s4 = 0x00000; // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = *(s32*)(s4 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a3 = a1;
-    a2 = s0;
-    a1 = 20;
-    t0 = 11; // Data ref 0x00150774
-    v0, v1 = semaphore_77E97079(...);
-
-loc_00000120:		
-    v1 = 0;
-    if (v0 != 0)
-        goto loc_000001BC;
-    a1 = 0;
-
-loc_0000012C:		
-    v0 = *(s32*)(s1 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    a0 = s0 + a1;
-    v0 = v0 + a1;
-    v1 = *(u8*)(v0 + 0);
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)4;
-    *(s8*)(a0 + 0) = v1;
-    if (v0 != 0)
-        goto loc_0000012C;
-    v0 = 0xCCCC0000;
-    v0 = v0 | 0xCCCD;
-    asm("multu      $s3, $v0");
-    asm("mfhi       $v0");
-    a3 = (u32)v0 >> 4;
-    t3 = 0;
-    if (a3 == 0)
-        goto loc_000001B8;
-    t2 = 0;
-
-loc_0000016C:		
-    a0 = *(s32*)(s4 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v1 = s2 + t2;
-    v0 = 0;
-    a2 = 0;
-    t1 = *(s8*)(v1 + 0);
-
-loc_00000180:		
-    t0 = *(s8*)(a0 + 0);
-    a2 = a2 + 1;
-    a1 = (s32)a2 < (s32)20;
-    v1 = v1 + 1;
-    a0 = a0 + 1;
-    if (t1 != t0)
-        goto loc_000001E0;
-    if (a1 != 0)
-    {
-        t1 = *(s8*)(v1 + 0);
-        goto loc_00000180;
+    /* Type 4: the key is derived (KIRK command 7) from a 16-byte key, the header is signed. Type 0: the key is
+       given whole, the module must be whitelisted. */
+    if (memlmdCompare((const u8 *)&g_tags[5], &g_header[0xD0], 4) == 0) {
+        key = g_scrambleKey2;
+        keySeed = 0x43;
+        type = 4;
+    } else if (memlmdCompare((const u8 *)&g_tags[4], &g_header[0xD0], 4) == 0) {
+        key = g_key4C9491F0;
+        keySeed = 0x43;
+        type = 4;
+    } else if (memlmdCompare((const u8 *)&g_tags[3], &g_header[0xD0], 4) == 0) {
+        key = g_scrambleKey1;
+        keySeed = 0x43;
+        type = 4;
+    } else if (memlmdCompare((const u8 *)&g_tags[2], &g_header[0xD0], 4) == 0) {
+        key = g_key4C9490F0;
+        keySeed = 0x43;
+        type = 4;
+    } else if (memlmdCompare((const u8 *)&g_tags[0], &g_header[0xD0], 4) == 0) {
+        key = g_key00000000;
+        keySeed = 0x42;
+        type = 0;
+    } else if (memlmdCompare((const u8 *)&g_tags[1], &g_header[0xD0], 4) == 0) {
+        key = g_key01000000;
+        keySeed = 0x43;
+        type = 0;
+    } else {
+        status = MEMLMD_ERROR_UNKNOWN_TAG;
+        goto end;
     }
 
-loc_000001A0:		
-    v1 = 1;
-    if (v0 == 0)
-        goto loc_000001BC;
-    t3 = t3 + 1;
-    v0 = (u32)t3 < (u32)a3;
-    t2 = t2 + 20;
-    if (v0 != 0)
-        goto loc_0000016C;
-
-loc_000001B8:		
-    v1 = 0;
-
-loc_000001BC:		
-    ra = *(s32*)(sp + 20);
-    s4 = *(s32*)(sp + 16);
-    s3 = *(s32*)(sp + 12);
-    s2 = *(s32*)(sp + 8);
-    s1 = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    v0 = v1;
-    sp = sp + 32;
-    return (v1 << 32) | v0;
-
-loc_000001E0:		
-    v0 = t1 - t0;
-    goto loc_000001A0;
-
-loc_000001E8:		
-    s4 = 0x00000; // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = *(s32*)(s4 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a3 = a1;
-    a2 = s0;
-    a1 = 20;
-    t0 = 11; // Data ref 0x0068073F
-    v0, v1 = semaphore_4C537C72(...);
-    goto loc_00000120;
-}
-
-sub_0000020C(...) // at 0x0000020C 
-{
-    v1 = (u32)a0 < (u32)1;
-    v0 = (u32)a2 < (u32)1;
-    sp = sp - 128;
-    v1 = v1 | v0;
-    *(s32*)(sp + 100) = s5;
-    t0 = -201;
-    s5 = a3;
-    *(s32*)(sp + 96) = s4;
-    s4 = a2;
-    *(s32*)(sp + 88) = s2;
-    s2 = a1;
-    *(s32*)(sp + 80) = s0;
-    s0 = a0;
-    *(s32*)(sp + 116) = ra;
-    *(s32*)(sp + 112) = fp;
-    *(s32*)(sp + 108) = s7;
-    *(s32*)(sp + 104) = s6;
-    *(s32*)(sp + 92) = s3;
-    *(s32*)(sp + 84) = s1;
-    if (v1 != 0)
-        goto loc_00000F2C;
-    s3 = (u32)a1 < (u32)352;
-    v0 = a0 & 0x3F;
-    if (s3 != 0)
-        goto loc_00000F34;
-    t0 = -203;
-    if (v0 != 0)
-        goto loc_00000F2C;
-    v0 = 0x220000;
-    v1 = (a0 >> 27) & 0x0000001F;
-    v0 = v0 | 0x202;
-    v0 = (s32)v0 >> v1;
-    v0 = v0 & 0x1;
-    v1 = 0x00000; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 0;
-    a2 = v1 + 9540; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    t0 = -204;
-    if (v0 == 0)
-        goto loc_00000F2C;
-
-loc_00000298:		
-    v0 = s0 + a1;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a1 + a2;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)336;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000298;
-    v0 = 0x00000; // Data ref 0x00002614 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    s1 = v0 + 9748; // Data ref 0x00002614 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a0 = 0x00000; // Data ref 0x00002238 ... 0x4C9494F0 0x31A8F671 0x1EFFE01E 0xD26CBA50 
-    a0 = a0 + 8760; // Data ref 0x00002238 ... 0x4C9494F0 0x31A8F671 0x1EFFE01E 0xD26CBA50 
-    a1 = s1;
-    a2 = 4; // Data ref 0x0048001B
-    v0, v1 = sub_0000006C(...);
-    fp = 0x00000; // Data ref 0x000024C0 ... 0xBFC00220 0x360979FA 0xA4E819E6 0x183741A9 
-    if (v0 != 0)
-        goto loc_00000EA4;
-    s1 = *(s32*)(fp + 9408); // Data ref 0x000024C0 ... 0xBFC00220 0x360979FA 0xA4E819E6 0x183741A9 
-    s7 = 67;
-    s6 = 4;
-
-loc_000002E4:		
-    if (s6 != 0)
-        goto loc_00000E94;
-
-loc_000002EC:		
-    v0 = 0x00000; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    if (s6 != 0)
-        goto loc_00000E60;
-
-loc_000002F4:		
-    a2 = 0x00000; // Data ref 0x0000238C ... 0x1A67BC7B 0xDCA8980B 0xB0747200 0xF1600D32 
-    if (s6 == 0)
-        goto loc_00000E30;
-
-loc_000002FC:		
-    a0 = 0x00000; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    v1 = a0 + 9540; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    v0 = *(u8*)(v1 + 179);
-    a0 = *(u8*)(v1 + 178);
-    a1 = *(u8*)(v1 + 177);
-    a2 = *(u8*)(v1 + 176);
-    v0 = v0 << 24;
-    a0 = a0 << 16;
-    v0 = v0 | a0;
-    a1 = a1 << 8;
-    v0 = v0 | a1;
-    v0 = v0 | a2;
-    v1 = s2 - 336;
-    v1 = (u32)v1 < (u32)v0;
-    *(s32*)(s4 + 0) = v0;
-    t0 = -206;
-    if (v1 != 0)
-        goto loc_00000E24;
-    a1 = 0;
-    s3 = 0x00000; // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    if (s6 != 0)
-        goto loc_00000BCC;
-
-loc_0000034C:		
-    v1 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = s1 + a1;
-    a0 = *(u8*)(v0 + 0);
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)144;
-    *(s8*)(v1 + 20) = a0;
-    if (v0 != 0)
-        goto loc_0000034C;
-    a0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-
-loc_00000370:		
-    a1 = 144;
-    a2 = s7;
-    a3 = s5;
-    v0, v1 = sub_00000000(...);
-    t0 = v0;
-    s1 = 0x00000; // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    a1 = 0;
-    if (v0 == 0)
-        goto loc_000004A4;
-    cond = ((s32)v0 < 0);
-    v0 = 12;
-    if (cond)
-        goto loc_0000049C;
-    cond = (t0 == v0);
-    t0 = -107;
-    if (cond)
-        goto loc_000003A8;
-    t0 = -104;
-
-loc_000003A4:		
-    s1 = 0x00000; // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-
-loc_000003A8:		
-    v0 = 0x00000; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = v0 + 9540; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 0;
-
-loc_000003B4:		
-    v0 = a1 + a2;
-    a0 = *(u8*)(v0 + 0);
-    v1 = s0 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)336;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_000003B4;
-    *(s32*)(s4 + 0) = 0;
-
-loc_000003D4:		
-    a0 = 0;
-
-loc_000003D8:		
-    v0 = *(s32*)(fp + 9408); // Data ref 0x000024C0 ... 0xBFC00220 0x360979FA 0xA4E819E6 0x183741A9 
-    v0 = v0 + a0;
-    a0 = a0 + 1;
-    v1 = (u32)a0 < (u32)16;
-    *(s8*)(v0 + 0) = 0;
-    if (v1 != 0)
-        goto loc_000003D8;
-    a0 = 0;
-
-loc_000003F4:		
-    v0 = *(s32*)(s1 + 9428); // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    v0 = v0 + a0;
-    a0 = a0 + 1;
-    v1 = (u32)a0 < (u32)144;
-    *(s8*)(v0 + 0) = 0;
-    if (v1 != 0)
-        goto loc_000003F4;
-    a0 = 0;
-
-loc_00000410:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = v0 + a0;
-    a0 = a0 + 1;
-    v1 = (u32)a0 < (u32)336;
-    *(s8*)(v0 + 0) = 0;
-    if (v1 != 0)
-        goto loc_00000410;
-    a0 = 0;
-
-loc_0000042C:		
-    v1 = 0x00000; // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v0 = *(s32*)(v1 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v0 = v0 + a0;
-    a0 = a0 + 1;
-    v1 = (u32)a0 < (u32)180;
-    *(s8*)(v0 + 0) = 0;
-    if (v1 != 0)
-        goto loc_0000042C;
-    v0 = 0x00000; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = v0 + 9540; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a0 = 0;
-
-loc_00000454:		
-    v1 = a0 + a1;
-    a0 = a0 + 1;
-    v0 = (u32)a0 < (u32)336;
-    *(s8*)(v1 + 0) = 0;
-    if (v0 != 0)
-        goto loc_00000454;
-    ra = *(s32*)(sp + 116);
-    fp = *(s32*)(sp + 112);
-    s7 = *(s32*)(sp + 108);
-    s6 = *(s32*)(sp + 104);
-    s5 = *(s32*)(sp + 100);
-    s4 = *(s32*)(sp + 96);
-    s3 = *(s32*)(sp + 92);
-    s2 = *(s32*)(sp + 88);
-    s1 = *(s32*)(sp + 84);
-    s0 = *(s32*)(sp + 80);
-    v0 = t0;
-    sp = sp + 128;
-    return (v1 << 32) | v0;
-
-loc_0000049C:		
-    t0 = -101;
-    goto loc_000003A8;
-
-loc_000004A4:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v1 = *(s32*)(s1 + 9428); // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    v0 = v0 + a1;
-    a0 = *(u8*)(v0 + 0);
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)144;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_000004A4;
-    v0 = 0x00000; // Data ref 0x00002614 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = v0 + 9748; // Data ref 0x00002614 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 0;
-    if (s6 != 0)
-        goto loc_00000A78;
-
-loc_000004D8:		
-    v1 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = a1 + a2;
-    a0 = *(u8*)(v0 + 0);
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)128;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_000004D8;
-    v0 = 0x00000; // Data ref 0x000025C4 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = v0 + 9668; // Data ref 0x000025C4 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 0;
-
-loc_00000504:		
-    v1 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = a1 + a2;
-    a0 = *(u8*)(v0 + 0);
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)80;
-    *(s8*)(v1 + 128) = a0;
-    if (v0 != 0)
-        goto loc_00000504;
-    v0 = 0x00000; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = v0 + 9540; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 0;
-
-loc_00000530:		
-    v1 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = a1 + a2;
-    a0 = *(u8*)(v0 + 0);
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)128;
-    *(s8*)(v1 + 208) = a0;
-    if (v0 != 0)
-        goto loc_00000530;
-
-loc_00000550:		
-    a1 = 0;
-    if (s6 != 0)
-        goto loc_000009FC;
-
-loc_00000558:		
-    a1 = 0;
-    if (s6 != 0)
-        goto loc_00000914;
-
-loc_00000560:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = 0x00000; // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v1 = *(s32*)(a0 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v0 = v0 + a1;
-    a0 = *(u8*)(v0 + 4);
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)20;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000560;
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v1 = 332;
-    a1 = 0;
-    *(s32*)(v0 + 0) = v1;
-    v1 = 0x00000; // Data ref 0x00002540 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    *(s32*)(v1 + 9536) = v0; // Data ref 0x00002540 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-
-loc_000005A0:		
-    v0 = *(s32*)(s1 + 9428); // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    v1 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = v0 + a1;
-    a0 = *(u8*)(v0 + 0);
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)20;
-    *(s8*)(v1 + 4) = a0;
-    if (v0 != 0)
-        goto loc_000005A0;
-
-loc_000005C4:		
-    a0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    if (s5 == 0)
-        goto loc_000008F8;
-    a1 = 336;
-    a3 = 336;
-    a2 = a0;
-    t0 = 11; // Data ref 0x00EA0774
-    v0, v1 = semaphore_77E97079(...);
-
-loc_000005E0:		
-    t0 = v0;
-    if (v0 == 0)
-        goto loc_00000608;
-    t0 = -102;
-    if ((s32)v0 < 0)
-        goto loc_000003A8;
-    a0 = v0 ^ 0xC;
-    v1 = -105;
-
-loc_000005F8:		
-    v0 = -107;
-    t0 = v0;
-    if (a0 != 0)
-        t0 = v1;
-    goto loc_000003A8;
-
-loc_00000608:		
-    v1 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = 0x00000; // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v0 = *(s32*)(a0 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    a0 = 0;
-    a3 = *(s8*)(v1 + 0);
-
-loc_0000061C:		
-    a2 = *(s8*)(v0 + 0);
-    a0 = a0 + 1;
-    a1 = (s32)a0 < (s32)20;
-    v1 = v1 + 1;
-    v0 = v0 + 1;
-    if (a3 != a2)
-        goto loc_000008F0;
-    if (a1 != 0)
-    {
-        a3 = *(s8*)(v1 + 0);
-        goto loc_0000061C;
+    if (type != 0) {
+        for (i = 0; i < 0x30; i++) {
+            if (g_header[0xD4 + i] != 0) {
+                status = MEMLMD_ERROR_HASH_MISMATCH;
+                goto end;
+            }
+        }
+    }
+    if (type == 0) {
+        if (memlmdIsWhitelisted(prx, size, g_whitelist, sizeof(g_whitelist), polling) != 1) {
+            status = MEMLMD_ERROR_NOT_WHITELISTED;
+            goto end;
+        }
     }
 
-loc_0000063C:		
-    if (t0 != 0)
-    {
-        t0 = -302;
-        goto loc_000003A8;
+    *newSize = (g_header[0xB3] << 24) | (g_header[0xB2] << 16) | (g_header[0xB1] << 8) | g_header[0xB0];
+    if (size - MEMLMD_HEADER_SIZE < *newSize) {
+        status = MEMLMD_ERROR_SIZE_MISMATCH;
+        goto end;
     }
-    a3 = 0;
-    if (s6 != 0)
-        goto loc_000007B0;
 
-loc_0000064C:		
-    a0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = *(s32*)(s1 + 9428); // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    a0 = a0 + a3;
-    v0 = v0 + a3;
-    a1 = *(u8*)(v0 + 20);
-    v1 = *(u8*)(a0 + 64);
-    a3 = a3 + 1;
-    v0 = (s32)a3 < (s32)112;
-    asm("xor        $v1, $v1, $a1");
-    *(s8*)(a0 + 64) = v1;
-    if (v0 != 0)
-        goto loc_0000064C;
-    a0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a3 = s5;
-    a2 = s7;
-    a1 = 112;
-    a0 = a0 + 44; // Data ref 0x00EA0000
-    v0, v1 = sub_00000000(...);
-    t0 = v0;
-    a3 = 0;
-    if (v0 == 0)
-        goto loc_000006B0;
+    if (type != 0) {
+        /* Check the ECDSA signature of the header (bytes 0x104 - 0x12C) */
+        for (i = 0; i < 9; i++) {
+            for (j = 0; j < 16; j++)
+                g_kirkBuf[sizeof(KirkAESHeader) + i * 16 + j] = key[j];
+            g_kirkBuf[sizeof(KirkAESHeader) + i * 16] = i;
+        }
+        for (j = 0; j < KIRK_ECDSA_SIG_LEN; j++)
+            g_signature[j] = prx[0x104 + j];
+        for (j = 0; j < KIRK_ECDSA_SIG_LEN; j++)
+            prx[0x104 + j] = 0;
+        for (j = 0; j < KIRK_ECDSA_SIG_LEN; j++)
+            sig[j] = g_signature[j];
 
-loc_0000069C:		
-    a0 = t0 ^ 0xC;
-    v1 = -106;
-    if ((s32)t0 >= 0)
-        goto loc_000005F8;
-    t0 = -103;
-    goto loc_000003A8;
+        g_lastKirkBuf = prx;
+        *(u32 *)prx = size - 4;
+        if (polling)
+            status = sceUtilsBufferCopyByPollingWithRange(prx, size, prx, size, KIRK_CMD_HASH_GEN_SHA1);
+        else
+            status = sceUtilsBufferCopyWithRange(prx, size, prx, size, KIRK_CMD_HASH_GEN_SHA1);
+        if (status != 0) {
+            if (status < 0)
+                status = MEMLMD_ERROR_KIRK_HASH;
+            else if (status == KIRK_NOT_INITIALIZED)
+                status = MEMLMD_ERROR_KIRK_NOT_INITIALIZED;
+            else
+                status = MEMLMD_ERROR_HASH;
+            goto restore;
+        }
 
-loc_000006B0:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v1 = *(s32*)(s1 + 9428); // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    a2 = s0 + a3;
-    v0 = v0 + a3;
-    v1 = v1 + a3;
-    a0 = *(u8*)(v0 + 44);
-    a1 = *(u8*)(v1 + 32);
-    a3 = a3 + 1;
-    v0 = (s32)a3 < (s32)112;
-    asm("xor        $a0, $a0, $a1");
-    *(s8*)(a2 + 64) = a0;
-    if (v0 != 0)
-        goto loc_000006B0;
-    a1 = 0;
+        for (j = 0; j < KIRK_SHA1_DIGEST_LEN; j++)
+            hash[j] = prx[j];
+        for (j = 0; j < 0x20; j++)
+            prx[j] = g_header[j];
+        for (j = 0; j < KIRK_ECDSA_PUBLIC_KEY_LEN; j++)
+            g_kirkHashBuf[j] = g_sigPubKey[j];
+        for (j = 0; j < KIRK_SHA1_DIGEST_LEN; j++)
+            g_kirkHashBuf[KIRK_ECDSA_PUBLIC_KEY_LEN + j] = hash[j];
+        for (j = 0; j < KIRK_ECDSA_SIG_LEN; j++)
+            g_kirkHashBuf[KIRK_ECDSA_PUBLIC_KEY_LEN + KIRK_SHA1_DIGEST_LEN + j] = sig[j];
+        if (polling)
+            status = sceUtilsBufferCopyByPollingWithRange(NULL, 0, g_kirkHashBuf, 100, KIRK_CMD_SIG_VER_ECDSA);
+        else
+            status = sceUtilsBufferCopyWithRange(NULL, 0, g_kirkHashBuf, 100, KIRK_CMD_SIG_VER_ECDSA);
+        if (status != 0) {
+            status = MEMLMD_ERROR_SIGNATURE;
+            goto restore;
+        }
 
-loc_000006E4:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = s0 + a1;
-    v0 = v0 + a1;
-    v1 = *(u8*)(v0 + 176);
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)160;
-    *(s8*)(a0 + 176) = v1;
-    if (v0 != 0)
-        goto loc_000006E4;
-    v1 = *(u8*)(s0 + 164);
-    v0 = 1;
-    t0 = -303;
-    if (v1 != v0)
-        goto loc_000003A8;
-
-loc_00000714:		
-    a2 = s0 + 64;
-    if (s5 == 0)
-        goto loc_00000794;
-    a3 = s2 - 64;
-    a1 = s2;
-    a0 = s0;
-    t0 = 1; // Data ref 0x00EA0774
-    v0, v1 = semaphore_77E97079(...);
-
-loc_00000730:		
-    if (v0 == 0)
-    {
-        v1 = *(s32*)(s4 + 0);
-        goto loc_0000074C;
+        for (j = 0; j < 16; j++)
+            g_scrambleKey1[j] = 0;
+        for (j = 0; j < 16; j++)
+            g_scrambleKey2[j] = 0;
+    } else {
+        for (j = 0; j < 0x90; j++)
+            g_kirkBuf[sizeof(KirkAESHeader) + j] = key[j];
     }
-    t0 = -303;
-    if ((s32)v0 < 0)
-        goto loc_000003A8;
-    a0 = v0 ^ 0xC;
-    v1 = -304;
-    goto loc_000005F8;
 
-loc_0000074C:		
-    v0 = (u32)v1 < (u32)336;
-    t0 = 0;
-    if (v0 == 0)
-        goto loc_000003D4;
-    v0 = 336;
-    a0 = 0;
-    if (v0 == v1)
-        goto loc_000003D4;
-    a1 = 336;
-    v0 = s0 + v1;
-
-loc_0000076C:		
-    v0 = v0 + a0;
-    *(s8*)(v0 + 0) = 0;
-    a0 = a0 + 1;
-    v1 = *(s32*)(s4 + 0);
-    v0 = a1 - v1;
-    v0 = (u32)a0 < (u32)v0;
-    cond = (v0 != 0);
-    v0 = s0 + v1;
-    if (cond)
-        goto loc_0000076C;
-    t0 = 0;
-    goto loc_000003D4;
-
-loc_00000794:		
-    a3 = s2 - 64;
-    a1 = s2;
-    a0 = s0;
-    t0 = 1; // Data ref 0x00F5073F
-    v0, v1 = semaphore_4C537C72(...);
-    goto loc_00000730;
-
-loc_000007B0:		
-    a0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = *(s32*)(s1 + 9428); // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    a0 = a0 + a3;
-    v0 = v0 + a3;
-    a1 = *(u8*)(v0 + 16);
-    v1 = *(u8*)(a0 + 128);
-    a3 = a3 + 1;
-    v0 = (s32)a3 < (s32)64;
-    asm("xor        $v1, $v1, $a1");
-    *(s8*)(a0 + 128) = v1;
-    if (v0 != 0)
-        goto loc_000007B0;
-    a0 = 0;
-
-loc_000007E0:		
-    v0 = *(s32*)(s1 + 9428); // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    v0 = v0 + a0;
-    a0 = a0 + 1;
-    v1 = (u32)a0 < (u32)64;
-    *(s8*)(v0 + 16) = 0;
-    if (v1 != 0)
-        goto loc_000007E0;
-    a0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a3 = s5;
-    a2 = s7;
-    a1 = 64;
-    a0 = a0 + 108; // Data ref 0x01CC0000
-    v0, v1 = sub_00000000(...);
-    t0 = v0;
-    a3 = 0;
-    if (v0 != 0)
-        goto loc_0000069C;
-
-loc_0000081C:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v1 = *(s32*)(s1 + 9428); // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    a2 = s0 + a3;
-    v0 = v0 + a3;
-    v1 = v1 + a3;
-    a0 = *(u8*)(v0 + 108);
-    a1 = *(u8*)(v1 + 80);
-    a3 = a3 + 1;
-    v0 = (s32)a3 < (s32)64;
-    asm("xor        $a0, $a0, $a1");
-    *(s8*)(a2 + 64) = a0;
-    if (v0 != 0)
-        goto loc_0000081C;
-    a0 = 0;
-
-loc_00000850:		
-    v0 = *(s32*)(s1 + 9428); // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    v0 = v0 + a0;
-    a0 = a0 + 1;
-    v1 = (u32)a0 < (u32)64;
-    *(s8*)(v0 + 80) = 0;
-    if (v1 != 0)
-        goto loc_00000850;
-    a0 = 0;
-
-loc_0000086C:		
-    v1 = s0 + a0;
-    a0 = a0 + 1;
-    v0 = (u32)a0 < (u32)48;
-    *(s8*)(v1 + 128) = 0;
-    if (v0 != 0)
-        goto loc_0000086C;
-    v0 = 1;
-    *(s8*)(s0 + 160) = v0;
-    a1 = 0;
-
-loc_0000088C:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = s0 + a1;
-    v0 = v0 + a1;
-    v1 = *(u8*)(v0 + 192);
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)16;
-    *(s8*)(a0 + 176) = v1;
-    if (v0 != 0)
-        goto loc_0000088C;
-    a0 = 0;
-
-loc_000008B0:		
-    v1 = s0 + a0;
-    a0 = a0 + 1;
-    v0 = (u32)a0 < (u32)16;
-    *(s8*)(v1 + 192) = 0;
-    if (v0 != 0)
-        goto loc_000008B0;
-    a1 = 0;
-
-loc_000008C8:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = s0 + a1;
-    v0 = v0 + a1;
-    v1 = *(u8*)(v0 + 208);
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)128;
-    *(s8*)(a0 + 208) = v1;
-    if (v0 != 0)
-        goto loc_000008C8;
-    goto loc_00000714;
-
-loc_000008F0:		
-    t0 = a3 - a2;
-    goto loc_0000063C;
-
-loc_000008F8:		
-    a1 = 336;
-    a3 = 336;
-    a2 = a0;
-    t0 = 11; // Data ref 0x018F073F
-    v0, v1 = semaphore_4C537C72(...);
-    goto loc_000005E0;
-
-loc_00000914:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = 0x00000; // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v1 = *(s32*)(a0 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v0 = v0 + a1;
-    a0 = *(u8*)(v0 + 108);
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)20;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000914;
-    a1 = 0;
-
-loc_00000940:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = v0 + a1;
-    a0 = *(u8*)(v0 + 92);
-    a1 = a1 + 1;
-    v1 = (u32)a1 < (u32)16;
-    *(s8*)(v0 + 112) = a0;
-    if (v1 != 0)
-        goto loc_00000940;
-    a0 = 0;
-
-loc_00000960:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = v0 + a0;
-    a0 = a0 + 1;
-    v1 = (u32)a0 < (u32)88;
-    *(s8*)(v0 + 24) = 0;
-    if (v1 != 0)
-        goto loc_00000960;
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a2 = 0x00000; // Data ref 0x00002540 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 0;
-    *(s32*)(a2 + 9536) = v0; // Data ref 0x00002540 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-
-loc_00000988:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = v0 + a1;
-    a0 = *(u8*)(v0 + 0);
-    a1 = a1 + 1;
-    v1 = (u32)a1 < (u32)4;
-    *(s8*)(v0 + 4) = a0;
-    if (v1 != 0)
-        goto loc_00000988;
-    v1 = *(s32*)(a2 + 9536); // Data ref 0x00002540 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    v0 = 332;
-    a1 = 0;
-    *(s32*)(v1 + 0) = v0;
-
-loc_000009B4:		
-    v0 = *(s32*)(s1 + 9428); // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    v1 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = v0 + a1;
-    a0 = *(u8*)(v0 + 0);
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)16;
-    *(s8*)(v1 + 8) = a0;
-    if (v0 != 0)
-        goto loc_000009B4;
-    a0 = 0;
-
-loc_000009DC:		
-    v0 = *(s32*)(s1 + 9428); // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    v0 = v0 + a0;
-    a0 = a0 + 1;
-    v1 = (u32)a0 < (u32)16;
-    *(s8*)(v0 + 0) = 0;
-    if (v1 != 0)
-        goto loc_000009DC;
-    goto loc_000005C4;
-
-loc_000009FC:		
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = 0x00000; // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v1 = *(s32*)(a0 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v0 = v0 + a1;
-    a0 = *(u8*)(v0 + 92);
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)96;
-    *(s8*)(v1 + 20) = a0;
-    if (v0 != 0)
-        goto loc_000009FC;
-    v0 = 0x00000; // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    a0 = *(s32*)(v0 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    a1 = 96;
-    a2 = s7;
-    a3 = s5; // Data ref 0x01710000
-    v0, v1 = sub_00000000(...);
-    t0 = v0;
-    a1 = 0;
-    if (v0 != 0)
-        goto loc_0000069C;
-
-loc_00000A48:		
-    v1 = 0x00000; // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v0 = *(s32*)(v1 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v1 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = v0 + a1;
-    a0 = *(u8*)(v0 + 0);
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)96;
-    *(s8*)(v1 + 92) = a0;
-    if (v0 != 0)
-        goto loc_00000A48;
-    goto loc_00000558;
-
-loc_00000A78:		
-    a2 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a3 = v0 + 9748; // Data ref 0x00002614 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-
-loc_00000A80:		
-    v0 = a1 + a3;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a2 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)92;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000A80;
-    v0 = 0x00000; // Data ref 0x00002684 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a3 = v0 + 9860; // Data ref 0x00002684 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = a2 + 92;
-    a1 = 0;
-
-loc_00000AAC:		
-    v0 = a1 + a3;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a2 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)16;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000AAC;
-    v0 = 0x00000; // Data ref 0x00002670 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a3 = v0 + 9840; // Data ref 0x00002670 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = a2 + 16;
-    a1 = 0;
-
-loc_00000AD8:		
-    v0 = a1 + a3;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a2 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)20;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000AD8;
-    v0 = 0x00000; // Data ref 0x000025C4 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a3 = v0 + 9668; // Data ref 0x000025C4 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = a2 + 20;
-    a1 = 0;
-
-loc_00000B04:		
-    v0 = a1 + a3;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a2 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)48;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000B04;
-    v0 = 0x00000; // Data ref 0x00002604 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a3 = v0 + 9732; // Data ref 0x00002604 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = a2 + 48;
-    a1 = 0;
-
-loc_00000B30:		
-    v0 = a1 + a3;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a2 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)16;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000B30;
-    v0 = 0x00000; // Data ref 0x000025F4 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a3 = v0 + 9716; // Data ref 0x000025F4 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = a2 + 16;
-    a1 = 0;
-
-loc_00000B5C:		
-    v0 = a1 + a3;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a2 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)16;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000B5C;
-    v0 = 0x00000; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a3 = v0 + 9540; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = a2 + 16;
-    a1 = 0;
-
-loc_00000B88:		
-    v0 = a1 + a3;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a2 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)128;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000B88;
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = 0;
-    a2 = v0 + 52;
-
-loc_00000BB0:		
-    v1 = a2 + a0;
-    a0 = a0 + 1;
-    v0 = (u32)a0 < (u32)40;
-    *(s8*)(v1 + 0) = 0;
-    if (v0 != 0)
-        goto loc_00000BB0;
-    goto loc_00000550;
-
-loc_00000BCC:		
-    a3 = 0;
-    a1 = 0;
-
-loc_00000BD4:		
-    a2 = a3 << 4;
-
-loc_00000BD8:		
-    v1 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = s1 + a1;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a2 + v1;
-    v1 = v1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)16;
-    *(s8*)(v1 + 20) = a0;
-    if (v0 != 0)
-        goto loc_00000BD8;
-    v0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = a2 + v0;
-    *(s8*)(v0 + 20) = a3;
-    a3 = a3 + 1;
-    v0 = (s32)a3 < (s32)9;
-    a1 = 0;
-    if (v0 != 0)
-        goto loc_00000BD4;
-    v0 = 0x00000; // Data ref 0x000026C0 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = v0 + 9920; // Data ref 0x000026C0 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-
-loc_00000C20:		
-    v0 = s0 + a1;
-    a0 = *(u8*)(v0 + 260);
-    v1 = a1 + a2;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)40;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000C20;
-    a0 = 0;
-
-loc_00000C40:		
-    v1 = s0 + a0;
-    a0 = a0 + 1;
-    v0 = (u32)a0 < (u32)40;
-    *(s8*)(v1 + 260) = 0;
-    if (v0 != 0)
-        goto loc_00000C40;
-    v0 = 0x00000; // Data ref 0x000026C0 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = v0 + 9920; // Data ref 0x000026C0 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 0;
-
-loc_00000C60:		
-    v0 = a1 + a2;
-    a0 = *(u8*)(v0 + 0);
-    v1 = sp + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)40;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000C60;
-    v1 = s2 - 4;
-    v0 = 0x00000; // Data ref 0x00002540 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    *(s32*)(v0 + 9536) = s0; // Data ref 0x00002540 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    *(s32*)(s0 + 0) = v1;
-    if (s5 == 0)
-        goto loc_00000E04;
-    a0 = s0;
-    a1 = s2;
-    a2 = s0;
-    a3 = s2;
-    t0 = 11; // Data ref 0x01540774
-    v0, v1 = semaphore_77E97079(...);
-    t0 = v0;
-
-loc_00000CAC:		
-    a1 = 0;
-    t1 = sp + 48;
-    if (v0 == 0)
-        goto loc_00000CD8;
-    cond = ((s32)v0 < 0);
-    v0 = 12;
-    if (cond)
-        goto loc_00000CD0;
-    if (t0 == v0)
-    {
-        t0 = -107;
-        goto loc_000003A4;
+    /* Decrypt the key */
+    status = memlmdKirkDecrypt(g_kirkBuf, 0x90, keySeed, polling);
+    if (status != 0) {
+        if (status < 0)
+            status = MEMLMD_ERROR_KIRK_DECRYPT_KEY;
+        else if (status == KIRK_NOT_INITIALIZED)
+            status = MEMLMD_ERROR_KIRK_NOT_INITIALIZED;
+        else
+            status = MEMLMD_ERROR_DECRYPT_KEY;
+        goto restore;
     }
-    t0 = -105;
-    goto loc_000003A4;
+    for (j = 0; j < 0x90; j++)
+        g_kirkKeyBuf[j] = g_kirkBuf[j];
 
-loc_00000CD0:		
-    t0 = -102;
-    goto loc_000003A4;
+    /* Rebuild the KIRK command 1 header from the module header */
+    if (type != 0) {
+        for (j = 0; j < 0x5C; j++)
+            g_kirkBuf[j] = g_header[0xD0 + j];
+        for (j = 0; j < 0x10; j++)
+            g_kirkBuf[0x5C + j] = g_header[0x140 + j];
+        for (j = 0; j < 0x14; j++)
+            g_kirkBuf[0x6C + j] = g_header[0x12C + j];
+        for (j = 0; j < 0x30; j++)
+            g_kirkBuf[0x80 + j] = g_header[0x80 + j];
+        for (j = 0; j < 0x10; j++)
+            g_kirkBuf[0xB0 + j] = g_header[0xC0 + j];
+        for (j = 0; j < 0x10; j++)
+            g_kirkBuf[0xC0 + j] = g_header[0xB0 + j];
+        for (j = 0; j < 0x80; j++)
+            g_kirkBuf[0xD0 + j] = g_header[j];
+        for (j = 0; j < 0x28; j++)
+            g_kirkBuf[0x34 + j] = 0;
+    } else {
+        for (j = 0; j < 0x80; j++)
+            g_kirkBuf[j] = g_header[0xD0 + j];
+        for (j = 0; j < 0x50; j++)
+            g_kirkBuf[0x80 + j] = g_header[0x80 + j];
+        for (j = 0; j < 0x80; j++)
+            g_kirkBuf[0xD0 + j] = g_header[j];
+    }
 
-loc_00000CD8:		
-    v0 = s0 + a1;
-    a0 = *(u8*)(v0 + 0);
-    v1 = t1 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)20;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000CD8;
-    v0 = 0x00000; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = v0 + 9540; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 0;
+    if (type != 0) {
+        for (j = 0; j < 0x60; j++)
+            g_kirkHashBuf[sizeof(KirkAESHeader) + j] = g_kirkBuf[0x5C + j];
+        status = memlmdKirkDecrypt(g_kirkHashBuf, 0x60, keySeed, polling);
+        if (status != 0)
+            goto header_error;
+        for (j = 0; j < 0x60; j++)
+            g_kirkBuf[0x5C + j] = g_kirkHashBuf[j];
+    }
 
-loc_00000D00:		
-    v0 = a1 + a2;
-    a0 = *(u8*)(v0 + 0);
-    v1 = s0 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)32;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000D00;
-    v0 = 0x00000; // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    a2 = *(s32*)(v0 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    v0 = 0x00000; // Data ref 0x00002204 ... 0xE14B3F77 0x52B40A4C 0x56672B67 0x42CF4C82 
-    a3 = v0 + 8708; // Data ref 0x00002204 ... 0xE14B3F77 0x52B40A4C 0x56672B67 0x42CF4C82 
-    a1 = 0;
+    /* Check the hash of the header */
+    if (type != 0) {
+        for (j = 0; j < KIRK_SHA1_DIGEST_LEN; j++)
+            g_kirkHashBuf[j] = g_kirkBuf[0x6C + j];
+        for (j = 0; j < 0x10; j++)
+            g_kirkBuf[0x70 + j] = g_kirkBuf[0x5C + j];
+        for (j = 0; j < 0x58; j++)
+            g_kirkBuf[0x18 + j] = 0;
+        g_lastKirkBuf = g_kirkBuf;
+        for (j = 0; j < 4; j++)
+            g_kirkBuf[4 + j] = g_kirkBuf[j];
+        *(u32 *)g_kirkBuf = 0x14C;
+        for (j = 0; j < 0x10; j++)
+            g_kirkBuf[8 + j] = g_kirkKeyBuf[j];
+        for (j = 0; j < 0x10; j++)
+            g_kirkKeyBuf[j] = 0;
+    } else {
+        for (j = 0; j < KIRK_SHA1_DIGEST_LEN; j++)
+            g_kirkHashBuf[j] = g_kirkBuf[4 + j];
+        g_lastKirkBuf = g_kirkBuf;
+        *(u32 *)g_kirkBuf = 0x14C;
+        for (j = 0; j < KIRK_SHA1_DIGEST_LEN; j++)
+            g_kirkBuf[4 + j] = g_kirkKeyBuf[j];
+    }
+    if (polling)
+        status = sceUtilsBufferCopyByPollingWithRange(g_kirkBuf, MEMLMD_HEADER_SIZE, g_kirkBuf, MEMLMD_HEADER_SIZE,
+            KIRK_CMD_HASH_GEN_SHA1);
+    else
+        status = sceUtilsBufferCopyWithRange(g_kirkBuf, MEMLMD_HEADER_SIZE, g_kirkBuf, MEMLMD_HEADER_SIZE,
+            KIRK_CMD_HASH_GEN_SHA1);
+    if (status != 0) {
+        if (status < 0)
+            status = MEMLMD_ERROR_KIRK_HASH;
+        else if (status == KIRK_NOT_INITIALIZED)
+            status = MEMLMD_ERROR_KIRK_NOT_INITIALIZED;
+        else
+            status = MEMLMD_ERROR_HASH;
+        goto restore;
+    }
+    if (memlmdCompareSigned((const s8 *)g_kirkBuf, (const s8 *)g_kirkHashBuf, KIRK_SHA1_DIGEST_LEN) != 0) {
+        status = MEMLMD_ERROR_HASH_MISMATCH;
+        goto restore;
+    }
 
-loc_00000D30:		
-    v0 = a1 + a3;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a2 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)40;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000D30;
-    a2 = a2 + 40;
-    a1 = 0;
+    /* Decrypt the header and put the KIRK command 1 header back into the module */
+    if (type != 0) {
+        for (i = 0; i < 0x40; i++)
+            g_kirkBuf[0x80 + i] ^= g_kirkKeyBuf[0x10 + i];
+        for (j = 0; j < 0x40; j++)
+            g_kirkKeyBuf[0x10 + j] = 0;
+        status = memlmdKirkDecrypt(g_kirkBuf + 0x6C, 0x40, keySeed, polling);
+        if (status != 0)
+            goto header_error;
+        for (i = 0; i < 0x40; i++)
+            prx[0x40 + i] = g_kirkBuf[0x6C + i] ^ g_kirkKeyBuf[0x50 + i];
+        for (j = 0; j < 0x40; j++)
+            g_kirkKeyBuf[0x50 + j] = 0;
+        for (j = 0; j < 0x30; j++)
+            prx[0x80 + j] = 0;
+        prx[0xA0] = 1;
+        for (j = 0; j < 0x10; j++)
+            prx[0xB0 + j] = g_kirkBuf[0xC0 + j];
+        for (j = 0; j < 0x10; j++)
+            prx[0xC0 + j] = 0;
+        for (j = 0; j < 0x80; j++)
+            prx[0xD0 + j] = g_kirkBuf[0xD0 + j];
+    } else {
+        for (i = 0; i < 0x70; i++)
+            g_kirkBuf[0x40 + i] ^= g_kirkKeyBuf[0x14 + i];
+        status = memlmdKirkDecrypt(g_kirkBuf + 0x2C, 0x70, keySeed, polling);
+        if (status != 0)
+            goto header_error;
+        for (i = 0; i < 0x70; i++)
+            prx[0x40 + i] = g_kirkBuf[0x2C + i] ^ g_kirkKeyBuf[0x20 + i];
+        for (j = 0; j < 0xA0; j++)
+            prx[0xB0 + j] = g_kirkBuf[0xB0 + j];
+        if (prx[0xA4] != 1) {
+            status = MEMLMD_ERROR_KIRK_DECRYPT_BODY;
+            goto restore;
+        }
+    }
 
-loc_00000D54:		
-    v0 = t1 + a1;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a2 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)20;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000D54;
-    a2 = a2 + 20;
-    a1 = 0;
+    /* Decrypt the module (KIRK command 1) */
+    if (polling)
+        status = sceUtilsBufferCopyByPollingWithRange(prx, size, prx + 0x40, size - 0x40, HW_KIRK_COMMAND_PRIV_DEC);
+    else
+        status = sceUtilsBufferCopyWithRange(prx, size, prx + 0x40, size - 0x40, HW_KIRK_COMMAND_PRIV_DEC);
+    if (status != 0) {
+        if (status < 0)
+            status = MEMLMD_ERROR_KIRK_DECRYPT_BODY;
+        else if (status == KIRK_NOT_INITIALIZED)
+            status = MEMLMD_ERROR_KIRK_NOT_INITIALIZED;
+        else
+            status = MEMLMD_ERROR_DECRYPT_BODY;
+        goto restore;
+    }
+    if (*newSize < MEMLMD_HEADER_SIZE) {
+        for (j = 0; j < MEMLMD_HEADER_SIZE - *newSize; j++)
+            prx[*newSize + j] = 0;
+    }
+    status = SCE_ERROR_OK;
+    goto end;
 
-loc_00000D78:		
-    v0 = sp + a1;
-    a0 = *(u8*)(v0 + 0);
-    v1 = a2 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)40;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_00000D78;
-    a0 = 0x00000; // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    if (s5 == 0)
-        goto loc_00000DE4;
-    v1 = 0x00000; // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    a2 = *(s32*)(v1 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    a0 = 0;
-    a1 = 0;
-    a3 = 100;
-    t0 = 17; // Data ref 0x00E90774
-    v0, v1 = semaphore_77E97079(...);
-    a0 = 0;
+header_error:
+    if (status < 0)
+        status = MEMLMD_ERROR_KIRK_DECRYPT_HEADER;
+    else if (status == KIRK_NOT_INITIALIZED)
+        status = MEMLMD_ERROR_KIRK_NOT_INITIALIZED;
+    else
+        status = MEMLMD_ERROR_DECRYPT_HEADER;
 
-loc_00000DBC:		
-    t0 = -306;
-    if (v0 != 0)
-        goto loc_000003A4;
+restore:
+    for (j = 0; j < MEMLMD_HEADER_SIZE; j++)
+        prx[j] = g_header[j];
+    *newSize = 0;
 
-loc_00000DC4:		
-    v0 = *(s32*)(fp + 9408); // Data ref 0x000024C0 ... 0xBFC00220 0x360979FA 0xA4E819E6 0x183741A9 
-    v0 = v0 + a0;
-    a0 = a0 + 1;
-    v1 = (u32)a0 < (u32)16;
-    *(s8*)(v0 + 0) = 0;
-    if (v1 != 0)
-        goto loc_00000DC4;
-    a0 = *(s32*)(s3 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    goto loc_00000370;
-
-loc_00000DE4:		
-    a2 = *(s32*)(a0 + 9436); // Data ref 0x000024DC ... 0xBFC00340 0x00000040 0x00002490 0x00FFFF00 
-    a1 = 0;
-    a0 = 0;
-    a3 = 100;
-    t0 = 17; // Data ref 0x00DC073F
-    v0, v1 = semaphore_4C537C72(...);
-    a0 = 0;
-    goto loc_00000DBC;
-
-loc_00000E04:		
-    a0 = s0;
-    a1 = s2;
-    a2 = s0;
-    a3 = s2;
-    t0 = 11; // Data ref 0x036F073F
-    v0, v1 = semaphore_4C537C72(...);
-    t0 = v0;
-    goto loc_00000CAC;
-
-loc_00000E24:		
-    s3 = 0x00000; // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-
-loc_00000E28:		
-    s1 = 0x00000; // Data ref 0x000024D4 ... 0xBFC00280 0xBFC00A00 0xBFC00340 0x00000040 
-    goto loc_000003D4;
-
-loc_00000E30:		
-    t0 = s5;
-    a2 = a2 + 9100; // Data ref 0x0000238C ... 0x1A67BC7B 0xDCA8980B 0xB0747200 0xF1600D32 
-    a0 = s0;
-    a1 = s2;
-    a3 = 260; // Data ref 0x00F5002A
-    v0, v1 = sub_000000A8(...);
-    t0 = v0;
-    v0 = 1;
-    cond = (t0 == v0);
-    t0 = -305;
-    if (cond)
-        goto loc_000002FC;
-    s3 = 0x00000; // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    goto loc_00000E28;
-
-loc_00000E60:		
-    a0 = v0 + 9540; // Data ref 0x00002544 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a3 = 0;
-    v0 = a3 + a0;
-
-loc_00000E6C:		
-    v1 = *(u8*)(v0 + 212);
-    a3 = a3 + 1;
-    v0 = (s32)a3 < (s32)48;
-    if (v1 != 0)
-        goto loc_00000E8C;
-    cond = (v0 != 0);
-    v0 = a3 + a0;
-    if (cond)
-        goto loc_00000E6C;
-    goto loc_000002F4;
-
-loc_00000E8C:		
-    t0 = -302;
-    goto loc_00000E24;
-
-loc_00000E94:		
-    t0 = -202;
-    if (s3 == 0)
-        goto loc_000002EC;
-    s3 = 0x00000; // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    goto loc_00000E28;
-
-loc_00000EA4:		
-    a0 = 0x00000; // Data ref 0x00002234 ... 0x4C9490F0 0x4C9494F0 0x31A8F671 0x1EFFE01E 
-    a0 = a0 + 8756; // Data ref 0x00002234 ... 0x4C9490F0 0x4C9494F0 0x31A8F671 0x1EFFE01E 
-    a1 = s1;
-    a2 = 4; // Data ref 0x038A001B
-    v0, v1 = sub_0000006C(...);
-    cond = (v0 != 0);
-    v0 = 0x00000; // Data ref 0x000024C4 ... 0x360979FA 0xA4E819E6 0x183741A9 0xB3E90281 
-    if (cond)
-        goto loc_00000ED4;
-    s1 = v0 + 9412; // Data ref 0x000024C4 ... 0x360979FA 0xA4E819E6 0x183741A9 0xB3E90281 
-    s7 = 67;
-    s6 = 4;
-
-loc_00000ECC:		
-    fp = 0x00000; // Data ref 0x000024C0 ... 0xBFC00220 0x360979FA 0xA4E819E6 0x183741A9 
-    goto loc_000002E4;
-
-loc_00000ED4:		
-    a0 = 0x00000; // Data ref 0x0000222C ... 0x00000000 0x01000000 0x4C9490F0 0x4C9494F0 
-    a0 = a0 + 8748; // Data ref 0x0000222C ... 0x00000000 0x01000000 0x4C9490F0 0x4C9494F0 
-    a1 = s1;
-    a2 = 4; // Data ref 0x00B9001B
-    v0, v1 = sub_0000006C(...);
-    cond = (v0 != 0);
-    v0 = 0x00000; // Data ref 0x0000225C ... 0xF371196A 0xA2D3DE18 0xC7DE3B6D 0x4CE298BE 
-    if (cond)
-        goto loc_00000F00;
-    s1 = v0 + 8796; // Data ref 0x0000225C ... 0xF371196A 0xA2D3DE18 0xC7DE3B6D 0x4CE298BE 
-    s7 = 66;
-
-loc_00000EF8:		
-    s6 = 0;
-    goto loc_00000ECC;
-
-loc_00000F00:		
-    a0 = 0x00000; // Data ref 0x00002230 ... 0x01000000 0x4C9490F0 0x4C9494F0 0x31A8F671 
-    a0 = a0 + 8752; // Data ref 0x00002230 ... 0x01000000 0x4C9490F0 0x4C9494F0 0x31A8F671 
-    a1 = s1;
-    a2 = 4; // Data ref 0x03B3001B
-    v0, v1 = sub_0000006C(...);
-    cond = (v0 != 0);
-    v0 = 0x00000; // Data ref 0x000022EC ... 0xAC03CC50 0xFA1A533F 0x2334A40A 0x977F6186 
-    if (cond)
-        goto loc_00000F28;
-    s1 = v0 + 8940; // Data ref 0x000022EC ... 0xAC03CC50 0xFA1A533F 0x2334A40A 0x977F6186 
-    s7 = 67;
-    goto loc_00000EF8;
-
-loc_00000F28:		
-    t0 = -301;
-
-loc_00000F2C:		
-    fp = 0x00000; // Data ref 0x000024C0 ... 0xBFC00220 0x360979FA 0xA4E819E6 0x183741A9 
-    goto loc_00000E24;
-
-loc_00000F34:		
-    t0 = -202;
-    goto loc_00000F2C;
+end:
+    for (j = 0; j < 16; j++)
+        g_scrambleKey1[j] = 0;
+    for (j = 0; j < 16; j++)
+        g_scrambleKey2[j] = 0;
+    for (j = 0; j < 0x90; j++)
+        g_kirkKeyBuf[j] = 0;
+    for (j = 0; j < MEMLMD_HEADER_SIZE; j++)
+        g_kirkBuf[j] = 0;
+    for (j = 0; j < 0xB4; j++)
+        g_kirkHashBuf[j] = 0;
+    for (j = 0; j < MEMLMD_HEADER_SIZE; j++)
+        g_header[j] = 0;
+    return status;
 }
 
-memlmd_EF73E85B(...) // at 0x00000F3C 
+/* Subroutine memlmd_EF73E85B - Address 0x00000FC4 */
+s32 memlmd_EF73E85B(u8 *prx, u32 size, u32 *newSize)
 {
-    sp = sp - 16;
-    *(s32*)(sp + 8) = s2;
-    s2 = a2;
-    *(s32*)(sp + 4) = s1;
-    s1 = a1;
-    *(s32*)(sp + 0) = s0;
-    s0 = a0;
-    *(s32*)(sp + 12) = ra;
-    a0 = 0; // Data ref 0x03CB07E5
-    v0, v1 = sceSuspendForKernel_EADB1BD7(...);
-    a1 = s1;
-    a2 = s2;
-    a0 = s0;
-    a3 = 0;
-    v0, v1 = sub_0000020C(...);
-    s0 = v0;
-    a0 = 0;
-    v0, v1 = sceSuspendForKernel_3AEE7261(...);
-    v0 = s0;
-    ra = *(s32*)(sp + 12);
-    s2 = *(s32*)(sp + 8);
-    s1 = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    sp = sp + 16;
-    return (v1 << 32) | v0;
+    s32 status;
+
+    sceKernelPowerLock(0);
+    status = memlmdDecrypt(prx, size, newSize, 0);
+    sceKernelPowerUnlock(0);
+    return status;
 }
 
-memlmd_CF03556B(...) // at 0x00000FA0 
+/* Subroutine memlmd_CF03556B - Address 0x00001028 */
+s32 memlmd_CF03556B(u8 *prx, u32 size, u32 *newSize)
 {
-    sp = sp - 16;
-    *(s32*)(sp + 8) = s2;
-    s2 = a2;
-    *(s32*)(sp + 4) = s1;
-    s1 = a1;
-    *(s32*)(sp + 0) = s0;
-    s0 = a0;
-    *(s32*)(sp + 12) = ra;
-    a0 = 0;
-    v0, v1 = sceSuspendForKernel_EADB1BD7(...);
-    a1 = s1;
-    a2 = s2;
-    a0 = s0;
-    a3 = 1;
-    v0, v1 = sub_0000020C(...);
-    s0 = v0;
-    a0 = 0;
-    v0, v1 = sceSuspendForKernel_3AEE7261(...);
-    v0 = s0;
-    ra = *(s32*)(sp + 12);
-    s2 = *(s32*)(sp + 8);
-    s1 = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    sp = sp + 16;
-    return (v1 << 32) | v0;
+    s32 status;
+
+    sceKernelPowerLock(0);
+    status = memlmdDecrypt(prx, size, newSize, 1);
+    sceKernelPowerUnlock(0);
+    return status;
 }
 
-sub_00001004(...) // at 0x00001004 
+/* Subroutine sub_0000108C - Address 0x0000108C */
+static s32 memlmdKirkDecryptFuse(u8 *buf, SceSize size, s32 polling)
 {
-    v0 = 0x00000; // Data ref 0x00002540 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    t1 = a1;
-    sp = sp - 16;
-    a1 = a1 + 20;
-    t2 = a2;
-    *(s32*)(v0 + 9536) = a0; // Data ref 0x00002540 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    v1 = 5;
-    v0 = 256;
-    *(s32*)(sp + 0) = ra;
-    t0 = 8;
-    a3 = a1;
-    a2 = a0;
-    *(s32*)(a0 + 0) = v1;
-    *(s32*)(a0 + 12) = v0;
-    *(s32*)(a0 + 4) = 0;
-    *(s32*)(a0 + 8) = 0;
-    *(s32*)(a0 + 16) = t1;
-    if (t2 == 0)
-        goto loc_00001060;
-    v0, v1 = semaphore_77E97079(...);
-    ra = *(s32*)(sp + 0);
+    KirkAESHeader *hdr = (KirkAESHeader *)buf;
 
-loc_00001058:		
-    sp = sp + 16;
-    return (v1 << 32) | v0;
-
-loc_00001060:		
-    t0 = 8;
-    v0, v1 = semaphore_4C537C72(...);
-    ra = *(s32*)(sp + 0);
-    goto loc_00001058;
+    g_lastKirkBuf = buf;
+    hdr->mode = 5;
+    hdr->keyIndex = 0x100;
+    hdr->unk4 = 0;
+    hdr->unk8 = 0;
+    hdr->dataSize = size;
+    if (polling)
+        return sceUtilsBufferCopyByPollingWithRange(buf, size + sizeof(KirkAESHeader), buf,
+            size + sizeof(KirkAESHeader), KIRK_CMD_DECRYPT_AES_CBC_IV_FUSE);
+    return sceUtilsBufferCopyWithRange(buf, size + sizeof(KirkAESHeader), buf, size + sizeof(KirkAESHeader),
+        KIRK_CMD_DECRYPT_AES_CBC_IV_FUSE);
 }
 
-sub_00001070(...) // at 0x00001070 
+/* Subroutine sub_000010F8 - Address 0x000010F8 */
+static s32 memlmdUnsign(u8 *prx, SceSize size, s32 polling)
 {
-    sp = sp - 16;
-    *(s32*)(sp + 0) = s0;
-    s0 = 0x00000; // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = *(s32*)(s0 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    *(s32*)(sp + 4) = s1;
-    s1 = a0;
-    t0 = v0 + 20;
-    *(s32*)(sp + 8) = ra;
-    a0 = -201;
-    if (s1 == 0)
-        goto loc_00001158;
-    v0 = (u32)a1 < (u32)352;
-    a0 = -202;
-    if (v0 != 0)
-        goto loc_00001158;
-    v0 = s1 & 0x3F;
-    a0 = -203;
-    if (v0 != 0)
-        goto loc_00001158;
-    v0 = 0x220000;
-    v1 = (s1 >> 27) & 0x0000001F;
-    v0 = v0 | 0x202;
-    v0 = (s32)v0 >> v1;
-    v0 = v0 & 0x1;
-    a0 = -204;
-    if (v0 == 0)
-        goto loc_00001158;
-    a1 = 0;
+    u8 *data = g_kirkBuf + sizeof(KirkAESHeader);
+    s32 status;
+    s32 i;
+    u32 j;
 
-loc_000010D0:		
-    v0 = s1 + a1;
-    a0 = *(u8*)(v0 + 128);
-    v1 = t0 + a1;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)208;
-    *(s8*)(v1 + 0) = a0;
-    if (v0 != 0)
-        goto loc_000010D0;
-    v0 = 0x00000; // Data ref 0x0000224C ... 0xB04D85AA 0xEB47CAFF 0xE4D77F38 0x10B0623D 
-    t1 = v0 + 8780; // Data ref 0x0000224C ... 0xB04D85AA 0xEB47CAFF 0xE4D77F38 0x10B0623D 
-    a3 = 0;
-
-loc_000010F8:		
-    v0 = a3 & 0xF;
-    a0 = t0 + a3;
-    v0 = v0 + t1;
-    a1 = *(u8*)(v0 + 0);
-    v1 = *(u8*)(a0 + 0);
-    a3 = a3 + 1;
-    v0 = (s32)a3 < (s32)208;
-    asm("xor        $v1, $v1, $a1");
-    *(s8*)(a0 + 0) = v1;
-    if (v0 != 0)
-        goto loc_000010F8;
-    a0 = *(s32*)(s0 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a1 = 208; // Data ref 0x04160401
-    v0, v1 = sub_00001004(...);
-    a0 = v0;
-    v0 = 0x00000; // Data ref 0x0000223C ... 0x31A8F671 0x1EFFE01E 0xD26CBA50 0x2DD62D98 
-    a2 = v0 + 8764; // Data ref 0x0000223C ... 0x31A8F671 0x1EFFE01E 0xD26CBA50 0x2DD62D98 
-    a3 = 0;
-    if (a0 == 0)
-        goto loc_00001194;
-    v1 = -106;
-    if ((s32)a0 < 0)
-        goto loc_0000118C;
-    a0 = a0 ^ 0xC;
-    v0 = -107;
-    if (a0 != 0)
-        v0 = v1;
-    a0 = v0;
-
-loc_00001158:		
-    a1 = 0;
-
-loc_0000115C:		
-    v0 = *(s32*)(s0 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = v0 + a1;
-    a1 = a1 + 1;
-    v1 = (u32)a1 < (u32)356;
-    *(s8*)(v0 + 0) = 0;
-    if (v1 != 0)
-        goto loc_0000115C;
-    ra = *(s32*)(sp + 8);
-    s1 = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    v0 = a0;
-    sp = sp + 16;
-    return (v1 << 32) | v0;
-
-loc_0000118C:		
-    a0 = -103;
-    goto loc_00001158;
-
-loc_00001194:		
-    a0 = *(s32*)(s0 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    v0 = a3 & 0xF;
-    v0 = v0 + a2;
-    a0 = a0 + a3;
-    a1 = *(u8*)(v0 + 0);
-    v1 = *(u8*)(a0 + 0);
-    a3 = a3 + 1;
-    v0 = (s32)a3 < (s32)208;
-    asm("xor        $v1, $v1, $a1");
-    *(s8*)(a0 + 0) = v1;
-    if (v0 != 0)
-        goto loc_00001194;
-    a1 = 0;
-
-loc_000011C4:		
-    v0 = *(s32*)(s0 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = s1 + a1;
-    v0 = v0 + a1;
-    v1 = *(u8*)(v0 + 64);
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)144;
-    *(s8*)(a0 + 128) = v1;
-    if (v0 != 0)
-        goto loc_000011C4;
-    a1 = 0;
-
-loc_000011E8:		
-    v0 = *(s32*)(s0 + 9432); // Data ref 0x000024D8 ... 0xBFC00A00 0xBFC00340 0x00000040 0x00002490 
-    a0 = s1 + a1;
-    v0 = v0 + a1;
-    v1 = *(u8*)(v0 + 0);
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)64;
-    *(s8*)(a0 + 272) = v1;
-    if (v0 != 0)
-        goto loc_000011E8;
-    a0 = 0;
-    goto loc_00001158;
+    if (prx == NULL)
+        status = MEMLMD_ERROR_INVALID_ARGUMENT;
+    else if (size < 0x160)
+        status = MEMLMD_ERROR_INVALID_SIZE;
+    else if (((u32)prx & 0x3F) != 0)
+        status = MEMLMD_ERROR_NOT_ALIGNED;
+    else if (((MEMLMD_VALID_SEGMENTS >> ((u32)prx >> 27)) & 1) == 0)
+        status = MEMLMD_ERROR_INVALID_ADDRESS;
+    else {
+        for (j = 0; j < 0xD0; j++)
+            data[j] = prx[0x80 + j];
+        for (i = 0; i < 0xD0; i++)
+            data[i] ^= g_unsignKeyIn[i & 0xF];
+        status = memlmdKirkDecryptFuse(g_kirkBuf, 0xD0, polling);
+        if (status == 0) {
+            for (i = 0; i < 0xD0; i++)
+                g_kirkBuf[i] ^= g_unsignKeyOut[i & 0xF];
+            for (j = 0; j < 0x90; j++)
+                prx[0x80 + j] = g_kirkBuf[0x40 + j];
+            for (j = 0; j < 0x40; j++)
+                prx[0x110 + j] = g_kirkBuf[j];
+            status = SCE_ERROR_OK;
+        } else if (status < 0)
+            status = MEMLMD_ERROR_KIRK_DECRYPT_HEADER;
+        else if (status == KIRK_NOT_INITIALIZED)
+            status = MEMLMD_ERROR_KIRK_NOT_INITIALIZED;
+        else
+            status = MEMLMD_ERROR_DECRYPT_HEADER;
+    }
+    for (j = 0; j < 0x164; j++)
+        g_kirkBuf[j] = 0;
+    return status;
 }
 
-memlmd_6192F715(...) // at 0x00001210 
+/* Subroutine memlmd_6192F715 - Address 0x00001298 */
+s32 memlmd_6192F715(u8 *addr, u32 size)
 {
-    sp = sp - 16;
-    *(s32*)(sp + 4) = s1;
-    s1 = a1;
-    *(s32*)(sp + 0) = s0;
-    s0 = a0;
-    *(s32*)(sp + 8) = ra;
-    a0 = 0; // Data ref 0x045607E5
-    v0, v1 = sceSuspendForKernel_EADB1BD7(...);
-    a1 = s1;
-    a0 = s0;
-    a2 = 0;
-    v0, v1 = sub_00001070(...);
-    s0 = v0;
-    a0 = 0;
-    v0, v1 = sceSuspendForKernel_3AEE7261(...);
-    v0 = s0;
-    ra = *(s32*)(sp + 8);
-    s1 = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    sp = sp + 16;
-    return (v1 << 32) | v0;
+    s32 status;
+
+    sceKernelPowerLock(0);
+    status = memlmdUnsign(addr, size, 0);
+    sceKernelPowerUnlock(0);
+    return status;
 }
 
-memlmd_EA94592C(...) // at 0x00001264 
+/* Subroutine memlmd_EA94592C - Address 0x000012EC */
+s32 memlmd_EA94592C(u8 *addr, u32 size)
 {
-    sp = sp - 16;
-    *(s32*)(sp + 4) = s1;
-    s1 = a1;
-    *(s32*)(sp + 0) = s0;
-    s0 = a0;
-    *(s32*)(sp + 8) = ra;
-    a0 = 0;
-    v0, v1 = sceSuspendForKernel_EADB1BD7(...);
-    a1 = s1;
-    a0 = s0;
-    a2 = 1;
-    v0, v1 = sub_00001070(...);
-    s0 = v0;
-    a0 = 0;
-    v0, v1 = sceSuspendForKernel_3AEE7261(...);
-    v0 = s0;
-    ra = *(s32*)(sp + 8);
-    s1 = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    sp = sp + 16;
-    return (v1 << 32) | v0;
+    s32 status;
+
+    sceKernelPowerLock(0);
+    status = memlmdUnsign(addr, size, 1);
+    sceKernelPowerUnlock(0);
+    return status;
 }
 
-memlmd_F26A33C3(...) // at 0x000012B8 
+/* Subroutine memlmd_F26A33C3 - Address 0x00001340 */
+s32 memlmd_F26A33C3(u32 unk, vs32 *hashAddr)
 {
-    sp = sp - 16;
-    *(s32*)(sp + 0) = s0;
-    v1 = -207;
-    s0 = a1;
-    *(s32*)(sp + 4) = ra;
-    if (a0 != 0)
-        goto loc_00001350;
-    a3 = 0;
-    v0 = s0 + a3;
+    const u8 *hash = (const u8 *)hashAddr;
+    s32 i;
 
-loc_000012D8:		
-    v1 = *(u8*)(v0 + 0);
-    v0 = 16;
-    if (v1 != 0)
-        goto loc_000012F8;
-    a3 = a3 + 1;
-    v0 = (s32)a3 < (s32)16;
-    cond = (v0 != 0);
-    v0 = s0 + a3;
-    if (cond)
-        goto loc_000012D8;
-    v0 = 16;
+    if (unk != 0)
+        return MEMLMD_ERROR_NOT_SUPPORTED;
+    for (i = 0; i < 16; i++) {
+        if (hash[i] != 0)
+            break;
+    }
+    if (i == 16)
+        return MEMLMD_ERROR_NOT_SUPPORTED;
 
-loc_000012F8:		
-    v1 = -207;
-    if (a3 == v0)
-        goto loc_00001350;
-    a0 = 0;
-    v0, v1 = sceSuspendForKernel_EADB1BD7(...);
-    v1 = 0x00000; // Data ref 0x0000237C ... 0x24388370 0xB565FA41 0x48ADBAA4 0x53DFF0BB 
-    t1 = v1 + 9084; // Data ref 0x0000237C ... 0x24388370 0xB565FA41 0x48ADBAA4 0x53DFF0BB 
-    a3 = 0;
-    t0 = 0x00000; // Data ref 0x000024C0 ... 0xBFC00220 0x360979FA 0xA4E819E6 0x183741A9 
-
-loc_00001318:		
-    v0 = s0 + a3;
-    a0 = *(s32*)(t0 + 9408); // Data ref 0x000024C0 ... 0xBFC00220 0x360979FA 0xA4E819E6 0x183741A9 
-    a1 = a3 + t1;
-    a2 = *(u8*)(v0 + 0);
-    v1 = *(u8*)(a1 + 0);
-    a0 = a0 + a3;
-    a3 = a3 + 1;
-    asm("xor        $v1, $v1, $a2");
-    v0 = (s32)a3 < (s32)16;
-    *(s8*)(a0 + 0) = v1;
-    if (v0 != 0)
-        goto loc_00001318;
-    a0 = 0;
-    v0, v1 = sceSuspendForKernel_3AEE7261(...);
-    v1 = 0;
-
-loc_00001350:		
-    ra = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    v0 = v1;
-    sp = sp + 16;
-    return (v1 << 32) | v0;
+    sceKernelPowerLock(0);
+    for (i = 0; i < 16; i++) {
+        g_scrambleKey1[i] = g_scrambleSeed1[i] ^ hash[i];
+        g_scrambleKey2[i] = g_scrambleSeed2[i] ^ hash[16 + i];
+    }
+    sceKernelPowerUnlock(0);
+    return SCE_ERROR_OK;
 }
 
-memlmd_76B7E315(...) // at 0x00001364 
+/* Subroutine memlmd_76B7E315 - Address 0x00001414 */
+s32 memlmd_76B7E315(u32 unk)
 {
-    sp = sp - 16;
-    *(s32*)(sp + 0) = ra;
-    v1 = -207;
-    if (a0 != 0)
-        goto loc_000013A8;
-    v0, v1 = sceSuspendForKernel_EADB1BD7(...);
-    a0 = 0;
-    a1 = 0x00000; // Data ref 0x000024C0 ... 0xBFC00220 0x360979FA 0xA4E819E6 0x183741A9 
+    s32 i;
 
-loc_00001384:		
-    v0 = *(s32*)(a1 + 9408); // Data ref 0x000024C0 ... 0xBFC00220 0x360979FA 0xA4E819E6 0x183741A9 
-    v0 = v0 + a0;
-    a0 = a0 + 1;
-    v1 = (s32)a0 < (s32)16;
-    *(s8*)(v0 + 0) = 0;
-    if (v1 != 0)
-        goto loc_00001384;
-    a0 = 0;
-    v0, v1 = sceSuspendForKernel_3AEE7261(...);
-    v1 = 0;
+    if (unk != 0)
+        return MEMLMD_ERROR_NOT_SUPPORTED;
 
-loc_000013A8:		
-    ra = *(s32*)(sp + 0);
-    v0 = v1;
-    sp = sp + 16;
-    return (v1 << 32) | v0;
+    sceKernelPowerLock(0);
+    for (i = 0; i < 16; i++) {
+        g_scrambleKey1[i] = 0;
+        g_scrambleKey2[i] = 0;
+    }
+    sceKernelPowerUnlock(0);
+    return SCE_ERROR_OK;
 }
 
-module_start(...) // at 0x000013B8 
+static s32 memlmdInit(void);
+static s32 memlmdEnd(void);
+
+/* Subroutine module_start - Address 0x00001478 */
+s32 module_start(SceSize argc __attribute__((unused)), void *argp __attribute__((unused)))
 {
-    sp = sp - 16;
-    *(s32*)(sp + 0) = ra;
-    v0, v1 = sub_000016DC(...);
-    ra = *(s32*)(sp + 0);
-    sp = sp + 16;
-    return (v1 << 32) | v0;
+    return memlmdInit();
 }
 
-module_reboot_before(...) // at 0x000013D4 
+/* Subroutine module_reboot_before - Address 0x00001494 */
+s32 module_reboot_before(SceSize argc __attribute__((unused)), void *argp __attribute__((unused)))
 {
-    sp = sp - 16;
-    *(s32*)(sp + 0) = ra;
-    v0, v1 = sub_00001694(...);
-    ra = *(s32*)(sp + 0);
-    sp = sp + 16;
-    return (v1 << 32) | v0;
+    return memlmdEnd();
 }
 
-memlmd_2AE425D2(...) // at 0x000013F0 
+/* Subroutine memlmd_2AE425D2 - Address 0x000014B0 */
+s32 memlmd_2AE425D2(u32 unk)
 {
-    v0 = 0xF0090000;
-    a0 = (a0 & 0xFFFF0000) | ((0 << 0) & 0x0000FFFF);
-    v0 = v0 | 0xFFFF;
-    v0 = (u32)v0 < (u32)a0;
-    return (v1 << 32) | v0;
+    return (unk & 0xFFFF0000) > 0xF009FFFF;
 }
 
-memlmd_9D36A439(...) // at 0x00001404 
+/* Subroutine memlmd_9D36A439 - Address 0x000014C4 */
+s32 memlmd_9D36A439(u32 unk)
 {
-    v0 = 0xF0930000;
-    a0 = (a0 & 0xFFFF0000) | ((0 << 0) & 0x0000FFFF);
-    v0 = v0 | 0xFFFF;
-    v0 = (u32)v0 < (u32)a0;
-    return (v1 << 32) | v0;
-    sp = sp - 16;
-    *(s32*)(sp + 0) = ra;
-    v0 = 1;
-    v1 = *(s32*)(a1 + 0);
-    a0 = a1;
-    if (v1 == v0)
-        goto loc_00001454;
-    v0 = 0xBDE00000;
-    v0 = *(s32*)(v0 + 28);
-    at = 0xBDE00000;
-    *(s32*)(at + 40) = v0;
-    asm("sync       ");
-    ra = *(s32*)(sp + 0);
-
-loc_00001448:		
-    v0 = -1;
-    sp = sp + 16;
-    return (v1 << 32) | v0;
-
-loc_00001454:		
-    v0 = 0xBDE00000;
-    v0 = *(s32*)(v0 + 20);
-    *(s32*)(a1 + 12) = v0;
-    v1 = 0xBDE00000;
-    v1 = *(s32*)(v1 + 28);
-    *(s32*)(a1 + 0) = 0;
-    *(s32*)(a1 + 16) = v1;
-    v0 = 0xBDE00000;
-    v0 = *(s32*)(v0 + 28);
-    at = 0xBDE00000;
-    *(s32*)(at + 40) = v0;
-    asm("sync       ");
-    a1 = 1;
-    a0 = *(s32*)(a0 + 8);
-    v0, v1 = ThreadManForKernel_1FB15A32(...);
-    ra = *(s32*)(sp + 0);
-    goto loc_00001448;
+    return (unk & 0xFFFF0000) > 0xF093FFFF;
 }
 
-void sub_00001498(int arg0, int arg1) // at 0x00001498 
+/* Subroutine sub_000014D8 - Address 0x000014D8 */
+static s32 memlmdIntrHandler(s32 unk __attribute__((unused)), SceMemlmdKirk *kirk)
+{
+    if (kirk->op == 1) {
+        kirk->result = HW(HW_KIRK_COMMAND_RESULT);
+        kirk->op = 0;
+        kirk->status = HW(HW_KIRK_STATUS);
+        HW(HW_KIRK_COMMAND_END) = HW(HW_KIRK_STATUS);
+        pspSync();
+        sceKernelSetEventFlag(kirk->eventFlagId, 1);
+    } else {
+        HW(HW_KIRK_COMMAND_END) = HW(HW_KIRK_STATUS);
+        pspSync();
+    }
+    return -1;
+}
+
+/* Subroutine sub_00001558 - Address 0x00001558 */
+static void memlmdSetBusClock(u32 mask, s32 enable)
 {
     s32 intr = sceKernelCpuSuspendIntr();
-    if (arg1) {
-        *(s32*)(0xBC100050) |= arg0;
-    } else {
-        *(s32*)(0xBC100050) &= ~arg0;
-    }
+    u32 clock = HW(0xBC100050);
+
+    HW(0xBC100050) = enable ? (clock | mask) : (clock & ~mask);
     sceKernelCpuResumeIntrWithSync(intr);
 }
 
-sub_000014F0(...) // at 0x000014F0 
+/* Subroutine sub_000015B0 - Address 0x000015B0 */
+static s32 memlmdSuspend(void)
 {
-    sp = sp - 16;
-    *(s32*)(sp + 0) = s0;
-    a0 = 24;
-    *(s32*)(sp + 4) = ra;
-    s0 = 0x00000; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    v0, v1 = InterruptManagerForKernel_D774BA45(...);
-    v0 = 1;
-    v1 = *(s32*)(s0 + 10012); // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    if (v1 == v0)
-        goto loc_00001560;
-
-loc_00001518:		
-    v0 = 0xBC100000;
-    v0 = *(s32*)(v0 + 80);
-    v0 = v0 & 0x80;
-    cond = (v0 == 0);
-    v0 = s0 + 10012; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    if (cond)
-        goto loc_00001558;
-    v1 = s0 + 10012; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    v0 = 1;
-    *(s32*)(v1 + 20) = v0;
-
-loc_00001538:		
-    a0 = 128;
-    a1 = 0;
-    v0, v1 = sub_00001498(...);
-    ra = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    v0 = 0;
-    sp = sp + 16;
-    return (v1 << 32) | v0;
-
-loc_00001558:		
-    *(s32*)(v0 + 20) = 0;
-    goto loc_00001538;
-
-loc_00001560:		
-    v0 = 0xBDE00000;
-    v0 = *(s32*)(v0 + 28);
-    v0 = v0 & 0x33;
-    if (v0 == 0)
-        goto loc_00001560;
-    v1 = 0xBDE00000;
-    v1 = *(s32*)(v1 + 20);
-    a0 = 0xBDE00000;
-    a0 = *(s32*)(a0 + 28);
-    a1 = 0xBDE00000;
-    a1 = *(s32*)(a1 + 28);
-    v0 = s0 + 10012; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    *(s32*)(v0 + 12) = v1;
-    *(s32*)(v0 + 16) = a0;
-    *(s32*)(s0 + 10012) = 0; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    at = 0xBDE00000;
-    *(s32*)(at + 40) = a1;
-    asm("sync       ");
-    a1 = 1;
-    a0 = *(s32*)(v0 + 8); // Data ref 0x054E07CD
-    v0, v1 = ThreadManForKernel_1FB15A32(...);
-    goto loc_00001518;
-}
-
-sub_000015BC(...) // at 0x000015BC 
-{
-    sp = sp - 16;
-    a0 = 128;
-    a1 = 1;
-    *(s32*)(sp + 0) = s0;
-    *(s32*)(sp + 4) = ra;
-    s0 = 1; // Data ref 0x05460526
-    v0, v1 = sub_00001498(...);
-    v0 = 1;
-    at = 0xBDE00000;
-    *(s32*)(at + 8) = v0;
-
-loc_000015E4:		
-    v0 = 0xBDE00000;
-    v0 = *(s32*)(v0 + 8);
-    if (v0 == s0)
-        goto loc_000015E4;
-    a0 = 24;
-    v0, v1 = sceKernelEnableIntr(...);
-    a0 = 0x00000; // Data ref 0x00002700 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a0 = a0 + 9984; // Data ref 0x00002700 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 28;
-    a2 = a0;
-    a3 = 28;
-    t0 = 15;
-    t1 = 0;
-    v0, v1 = sub_00001868(...);
-    v1 = 0x00000; // Data ref 0x00002730 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    v0 = *(s32*)(v1 + 10032); // Data ref 0x00002730 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a0 = 128;
-    if (v0 == s0)
-        goto loc_00001634;
-    a1 = 0;
-    v0, v1 = sub_00001498(...);
-
-loc_00001634:		
-    ra = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    v0 = 0;
-    sp = sp + 16;
-    return (v1 << 32) | v0;
-    sp = sp - 16;
-    v0 = 16384;
-    *(s32*)(sp + 0) = ra;
-    if (a0 == v0)
-        goto loc_00001684;
-    v0 = 0x10000;
-    if (a0 == v0)
-        goto loc_00001674;
-    v0 = 0;
-    ra = *(s32*)(sp + 0);
-
-loc_0000166C:		
-    sp = sp + 16;
-    return (v1 << 32) | v0;
-
-loc_00001674:		
-    v0, v1 = sub_000015BC(...);
-    ra = *(s32*)(sp + 0);
-    goto loc_0000166C;
-
-loc_00001684:		
-    v0, v1 = sub_000014F0(...);
-    ra = *(s32*)(sp + 0); // Data ref 0x059B053C
-    goto loc_0000166C;
-}
-
-sub_00001694(...) // at 0x00001694 
-{
-    a0 = 0x00000; // Data ref 0x000024E0 ... 0x00000040 0x00002490 0x00FFFF00 0x00001648 
-    sp = sp - 16;
-    *(s32*)(sp + 0) = ra;
-    a0 = a0 + 9440; // Data ref 0x000024E0 ... 0x00000040 0x00002490 0x00FFFF00 0x00001648 
-    v0, v1 = sceSysEventForKernel_D7D3FDCD(...);
-    a0 = 24;
-    v0, v1 = InterruptManagerForKernel_F987B1F0(...);
-    v1 = 0x00000; // Data ref 0x00002720 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a0 = *(s32*)(v1 + 10016); // Data ref 0x00002720 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 1;
-    v0, v1 = sceKernelSignalSema(...);
-    a0 = 128;
-    a1 = 1;
-    v0, v1 = sub_00001498(...);
-    ra = *(s32*)(sp + 0);
-    v0 = 0;
-    sp = sp + 16;
-    return (v1 << 32) | v0;
-}
-
-sub_000016DC(...) // at 0x000016DC 
-{
-    sp = sp - 32;
-    *(s32*)(sp + 0) = s0;
-    s0 = 0x00000; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = 0x00000; // Data ref 0x00001418 ... 0x27BDFFF0 0xAFBF0000 0x24020001 0x8CA30000 
-    *(s32*)(sp + 4) = s1;
-    s1 = s0 + 10012; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a2 = a2 + 5144; // Data ref 0x00001418 ... 0x27BDFFF0 0xAFBF0000 0x24020001 0x8CA30000 
-    a0 = 24;
-    a1 = 1;
-    a3 = s1;
-    t0 = 0;
-    *(s32*)(sp + 20) = ra;
-    *(s32*)(sp + 16) = s4;
-    *(s32*)(sp + 12) = s3;
-    *(s32*)(sp + 8) = s2;
-    *(s32*)(s0 + 10012) = 0; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    v0, v1 = sceKernelRegisterIntrHandler(...);
-    v1 = 1;
-    if (v0 == 0)
-        goto loc_0000174C;
-
-loc_00001728:		
-    ra = *(s32*)(sp + 20);
-    s4 = *(s32*)(sp + 16);
-    s3 = *(s32*)(sp + 12);
-    s2 = *(s32*)(sp + 8);
-    s1 = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    v0 = v1;
-    sp = sp + 32;
-    return (v1 << 32) | v0;
-
-loc_0000174C:		
-    a0 = 24;
-    v0, v1 = sceKernelEnableIntr(...);
-    s4 = 0x00000; // Data ref 0x000024E0 ... 0x00000040 0x00002490 0x00FFFF00 0x00001648 
-    if (v0 != 0)
-        goto loc_00001778;
-    s2 = s4 + 9440; // Data ref 0x000024E0 ... 0x00000040 0x00002490 0x00FFFF00 0x00001648 
-    a0 = s2;
-    v0, v1 = sceSysEventForKernel_CD9E4BB5(...);
-    cond = (v0 == 0);
-    v0 = 0x00000; // Data ref 0x00002490 "SceUtils1024"
-    if (cond)
-        goto loc_00001788;
-
-loc_00001770:		
-    a0 = 24;
-    v0, v1 = InterruptManagerForKernel_D774BA45(...);
-
-loc_00001778:		
-    a0 = 24;
-    v0, v1 = InterruptManagerForKernel_F987B1F0(...);
-    v1 = 1;
-    goto loc_00001728;
-
-loc_00001788:		
-    s3 = v0 + 9360; // Data ref 0x00002490 "SceUtils1024"
-    a0 = s3;
-    a1 = 0;
-    a2 = 1;
-    a3 = 1;
-    t0 = 0; // Data ref 0x05CA07DB
-    v0, v1 = ThreadManForKernel_D6DA4BA1(...);
-    *(s32*)(s1 + 4) = v0;
-    if ((s32)v0 <= 0)
-        goto loc_00001858;
-    a0 = s3;
-    a1 = 0;
-    a2 = 0;
-    a3 = 0;
-    v0, v1 = ThreadManForKernel_55C20A00(...);
-    v1 = 0x00000; // Data ref 0x00002700 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    *(s32*)(s1 + 8) = v0;
-    a0 = v1 + 9984; // Data ref 0x00002700 ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 0;
-    if ((s32)v0 <= 0)
-        goto loc_00001830;
-
-loc_000017D4:		
-    v1 = a1 + a0;
-    a1 = a1 + 1;
-    v0 = (u32)a1 < (u32)28;
-    *(s8*)(v1 + 0) = 0;
-    if (v0 != 0)
-        goto loc_000017D4;
-    a1 = a0;
-    a2 = 15;
-    v0, v1 = semaphore_8EEB7BF2(...);
-    v1 = 0;
-    if (v0 == 0)
-        goto loc_00001728;
-    a0 = s4 + 9440; // Data ref 0x000024E0 ... 0x00000040 0x00002490 0x00FFFF00 0x00001648 
-    v0, v1 = sceSysEventForKernel_D7D3FDCD(...);
-    a0 = 24;
-    v0, v1 = InterruptManagerForKernel_D774BA45(...);
-    s0 = s0 + 10012; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a0 = 24;
-    v0, v1 = InterruptManagerForKernel_F987B1F0(...);
-    a0 = *(s32*)(s0 + 4);
-    v0, v1 = ThreadManForKernel_28B6489C(...);
-    a0 = *(s32*)(s0 + 8);
-    v0, v1 = ThreadManForKernel_EF9E4C70(...);
-    v1 = 1;
-    goto loc_00001728;
-
-loc_00001830:		
-    a0 = s2; // Data ref 0x05CA07E9
-    v0, v1 = sceSysEventForKernel_D7D3FDCD(...);
-    a0 = 24;
-    v0, v1 = InterruptManagerForKernel_D774BA45(...);
-    a0 = 24;
-    v0, v1 = InterruptManagerForKernel_F987B1F0(...);
-    a0 = *(s32*)(s1 + 4);
-    v0, v1 = ThreadManForKernel_28B6489C(...);
-    v1 = 1;
-    goto loc_00001728;
-
-loc_00001858:		
-    a0 = s2; // Data ref 0x05CA07E9
-    v0, v1 = sceSysEventForKernel_D7D3FDCD(...);
-    goto loc_00001770;
-}
-
-sub_00001868(...) // at 0x00001868 
-{
-    sp = sp - 32;
-    *(s32*)(sp + 16) = s4;
-    v0 = 2;
-    s4 = 0x00000; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    *(s32*)(sp + 12) = s3;
-    s3 = t0;
-    *(s32*)(sp + 8) = s2;
-    s2 = a3;
-    *(s32*)(sp + 4) = s1;
-    s1 = a0;
-    *(s32*)(sp + 0) = s0;
-    s0 = a2;
-    *(s32*)(sp + 20) = ra;
-    *(s32*)(s4 + 10012) = v0; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    if (t1 != 0)
-        goto loc_000019D0;
-    v0 = (u32)a3 < (u32)a1;
-    if (a0 == a2)
-        goto loc_000019C0;
-    v0, v1 = UtilsForKernel_34B9FA9E(...);
-    a0 = s0; // Data ref 0x05DC07DF
-    a1 = s2;
-
-loc_000018BC:		
-    s0 = (s0 & 0x1FFFFFFF) | ((0 << 29) & 0xE0000000);
-    v0, v1 = UtilsForKernel_34B9FA9E(...);
-    s1 = (s1 & 0x1FFFFFFF) | ((0 << 29) & 0xE0000000);
-
-loc_000018C8:		
-    v0 = 1;
-    at = 0xBDE00000;
-    *(s32*)(at + 16) = s3;
-    at = 0xBDE00000;
-    *(s32*)(at + 44) = s0;
-    at = 0xBDE00000;
-    *(s32*)(at + 48) = s1;
-    at = 0xBDE00000;
-    *(s32*)(at + 12) = v0;
-
-loc_000018EC:		
-    v0 = 0xBDE00000;
-    v0 = *(s32*)(v0 + 28);
-    v0 = v0 & 0x33;
-    if (v0 == 0)
-        goto loc_000018EC;
-    v0 = 0xBDE00000;
-    v0 = *(s32*)(v0 + 28);
-    v0 = v0 & 0x22;
-    cond = (v0 != 0);
-    v0 = 1;
-    if (cond)
-        goto loc_000019B0;
-    v0 = 0xBDE00000;
-    v0 = *(s32*)(v0 + 28);
-    v0 = v0 & 0x10;
-    cond = (v0 != 0);
-    v0 = 2;
-    if (cond)
-        goto loc_0000196C;
-    v1 = 0xBDE00000;
-    v1 = *(s32*)(v1 + 20);
-
-loc_00001930:		
-    v0 = 0xBDE00000;
-    v0 = *(s32*)(v0 + 28);
-    *(s32*)(s4 + 10012) = 0; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    at = 0xBDE00000;
-    *(s32*)(at + 40) = v0;
-    asm("sync       ");
-    v0 = v1;
-    ra = *(s32*)(sp + 20);
-    s4 = *(s32*)(sp + 16);
-    s3 = *(s32*)(sp + 12);
-    s2 = *(s32*)(sp + 8);
-    s1 = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    sp = sp + 32;
-    return (v1 << 32) | v0;
-
-loc_0000196C:		
-    at = 0xBDE00000;
-    *(s32*)(at + 12) = v0;
-
-loc_00001974:		
-    v0 = 0xBDE00000;
-    v0 = *(s32*)(v0 + 28);
-    v0 = v0 & 0x33;
-    if (v0 == 0)
-        goto loc_00001974;
-    v0 = 0xBDE00000;
-    v0 = *(s32*)(v0 + 28);
-    v0 = v0 & 0x2;
-    if (v0 != 0)
-    {
-        v1 = -1;
-        goto loc_00001930;
+    sceKernelDisableIntr(SCE_MEMLMD_INT);
+    if (g_kirk.op == 1) {
+        while ((HW(HW_KIRK_STATUS) & 0x33) == 0)
+            ;
+        g_kirk.result = HW(HW_KIRK_COMMAND_RESULT);
+        g_kirk.status = HW(HW_KIRK_STATUS);
+        g_kirk.op = 0;
+        HW(HW_KIRK_COMMAND_END) = HW(HW_KIRK_STATUS);
+        pspSync();
+        sceKernelSetEventFlag(g_kirk.eventFlagId, 1);
     }
-    v0 = 1;
-    at = 0xBDE00000;
-    *(s32*)(at + 8) = v0;
-    v1 = -1;
-    goto loc_00001930;
-
-loc_000019B0:		
-    v1 = -1;
-    at = 0xBDE00000;
-    *(s32*)(at + 8) = v0;
-    goto loc_00001930;
-
-loc_000019C0:		
-    if (v0 != 0)
-        goto loc_000018BC;
-    a1 = s2;
-    goto loc_000018BC;
-
-loc_000019D0:		
-    s0 = (s0 & 0x1FFFFFFF) | ((0 << 29) & 0xE0000000); // Data ref 0x062F07E1
-    v0, v1 = UtilsForKernel_B435DEC5(...);
-    s1 = (s1 & 0x1FFFFFFF) | ((0 << 29) & 0xE0000000);
-    goto loc_000018C8;
+    g_kirk.kirkClockWasOn = (HW(0xBC100050) & MEMLMD_KIRK_BUS_CLOCK) != 0;
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 0);
+    return SCE_ERROR_OK;
 }
 
-sub_000019E0(...) // at 0x000019E0 
+static s32 memlmdKirkPolling(void *outBuf, SceSize outSize, void *inBuf, SceSize inSize, s32 cmd, s32 noRange);
+
+/* Subroutine sub_0000167C - Address 0x0000167C */
+static s32 memlmdResume(void)
 {
-    sp = sp - 32;
-    *(s32*)(sp + 16) = s4;
-    s4 = t0;
-    *(s32*)(sp + 8) = s2;
-    s2 = a0;
-    *(s32*)(sp + 4) = s1;
-    s1 = a2;
-    *(s32*)(sp + 0) = s0;
-    s0 = a3;
-    *(s32*)(sp + 28) = ra;
-    *(s32*)(sp + 24) = s6;
-    *(s32*)(sp + 20) = s5;
-    *(s32*)(sp + 12) = s3;
-    if (t1 != 0)
-        goto loc_00001B78;
-    v0 = (u32)a3 < (u32)a1;
-    if (a0 == a2)
-        goto loc_00001B68;
-    v0, v1 = UtilsForKernel_34B9FA9E(...);
-    a0 = s1; // Data ref 0x063207DF
-    a1 = s0;
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 1);
+    HW(HW_KIRK_ERROR) = 1;
+    while (HW(HW_KIRK_ERROR) == 1)
+        ;
+    sceKernelEnableIntr(SCE_MEMLMD_INT);
+    memlmdKirkPolling(g_prngSeed, sizeof(g_prngSeed), g_prngSeed, sizeof(g_prngSeed), HW_KIRK_COMMAND_PRNG_SEED, 0);
+    if (g_kirk.kirkClockWasOn != 1)
+        memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 0);
+    return SCE_ERROR_OK;
+}
 
-loc_00001A30:		
-    v0, v1 = UtilsForKernel_34B9FA9E(...);
+/* Subroutine sub_00001708 - Address 0x00001708 */
+static s32 memlmdSysEventHandler(s32 eventId, char *eventName __attribute__((unused)),
+    void *param __attribute__((unused)), s32 *result __attribute__((unused)))
+{
+    if (eventId == SCE_SYSTEM_SUSPEND_EVENT_PHASE0_0)
+        return memlmdSuspend();
+    if (eventId == SCE_SYSTEM_RESUME_EVENT_PHASE0_0)
+        return memlmdResume();
+    return SCE_ERROR_OK;
+}
 
-loc_00001A38:		
-    s0 = 0x00000; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    v0, v1 = sceKernelCpuSuspendIntr(...);
-    a0 = v0;
-    s6 = 1;
-    s3 = s0 + 10012; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    s1 = (s1 & 0x1FFFFFFF) | ((0 << 29) & 0xE0000000);
-    s2 = (s2 & 0x1FFFFFFF) | ((0 << 29) & 0xE0000000);
-    s5 = 51;
-    at = 0xBDE00000;
-    *(s32*)(at + 16) = s4;
-    *(s32*)(s0 + 10012) = s6; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    at = 0xBDE00000;
-    *(s32*)(at + 44) = s1;
-    at = 0xBDE00000;
-    *(s32*)(at + 48) = s2;
-    at = 0xBDE00000;
-    *(s32*)(at + 32) = s5;
-    at = 0xBDE00000;
-    *(s32*)(at + 12) = s6;
-    v0, v1 = sceKernelCpuResumeIntrWithSync(...);
-    a1 = 1;
-    a0 = *(s32*)(s3 + 8);
-    a2 = 33;
-    a3 = 0;
-    t0 = 0;
-    v0, v1 = ThreadManForKernel_402FCF22(...);
-    v1 = -1;
-    if (v0 != 0)
-        goto loc_00001ACC;
-    v1 = *(s32*)(s3 + 16);
-    at = 0xBDE00000;
-    *(s32*)(at + 36) = s5;
-    v0 = v1 & 0x22;
-    cond = (v0 != 0);
-    v0 = v1 & 0x10;
-    if (cond)
-        goto loc_00001B54;
-    if (v0 != 0)
-        goto loc_00001AF8;
-    v1 = *(s32*)(s3 + 12);
+/* Subroutine sub_00001754 - Address 0x00001754 */
+static s32 memlmdEnd(void)
+{
+    sceKernelUnregisterSysEventHandler(&g_sysEventHandler);
+    sceKernelReleaseIntrHandler(SCE_MEMLMD_INT);
+    sceKernelSignalSema(g_kirk.semaId, 1);
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 1);
+    return SCE_ERROR_OK;
+}
 
-loc_00001ACC:		
-    ra = *(s32*)(sp + 28);
-    s6 = *(s32*)(sp + 24);
-    s5 = *(s32*)(sp + 20);
-    s4 = *(s32*)(sp + 16);
-    s3 = *(s32*)(sp + 12);
-    s2 = *(s32*)(sp + 8);
-    s1 = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    v0 = v1;
-    sp = sp + 32;
-    return (v1 << 32) | v0;
+/* Subroutine sub_0000179C - Address 0x0000179C */
+static s32 memlmdInit(void)
+{
+    u32 i;
 
-loc_00001AF8:		
-    s1 = 2;
-    v0, v1 = sceKernelCpuSuspendIntr(...);
-    a0 = v0;
-    at = 0xBDE00000;
-    *(s32*)(at + 32) = s1;
-    *(s32*)(s0 + 10012) = s6; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    at = 0xBDE00000;
-    *(s32*)(at + 12) = s1;
-    v0, v1 = sceKernelCpuResumeIntrWithSync(...);
-    a1 = 1;
-    a0 = *(s32*)(s3 + 8);
-    a2 = 33;
-    a3 = 0;
-    t0 = 0;
-    v0, v1 = ThreadManForKernel_402FCF22(...);
-    v1 = -1;
-    if (v0 != 0)
-        goto loc_00001ACC;
-    v0 = *(s32*)(s3 + 16);
-    at = 0xBDE00000;
-    *(s32*)(at + 36) = s1;
-    v0 = v0 & 0x2;
-    if (v0 != 0)
-    {
-        v1 = -1;
-        goto loc_00001ACC;
+    g_kirk.op = 0;
+    if (sceKernelRegisterIntrHandler(SCE_MEMLMD_INT, 1, memlmdIntrHandler, &g_kirk, NULL) != SCE_ERROR_OK)
+        return SCE_KERNEL_NO_RESIDENT;
+    if (sceKernelEnableIntr(SCE_MEMLMD_INT) != SCE_ERROR_OK) {
+        sceKernelReleaseIntrHandler(SCE_MEMLMD_INT);
+        return SCE_KERNEL_NO_RESIDENT;
+    }
+    if (sceKernelRegisterSysEventHandler(&g_sysEventHandler) != SCE_ERROR_OK) {
+        sceKernelDisableIntr(SCE_MEMLMD_INT);
+        sceKernelReleaseIntrHandler(SCE_MEMLMD_INT);
+        return SCE_KERNEL_NO_RESIDENT;
+    }
+    g_kirk.semaId = sceKernelCreateSema("SceUtils1024", 0, 1, 1, NULL);
+    if (g_kirk.semaId <= 0) {
+        sceKernelUnregisterSysEventHandler(&g_sysEventHandler);
+        sceKernelDisableIntr(SCE_MEMLMD_INT);
+        sceKernelReleaseIntrHandler(SCE_MEMLMD_INT);
+        return SCE_KERNEL_NO_RESIDENT;
+    }
+    g_kirk.eventFlagId = sceKernelCreateEventFlag("SceUtils1024", 0, 0, NULL);
+    if (g_kirk.eventFlagId <= 0) {
+        sceKernelUnregisterSysEventHandler(&g_sysEventHandler);
+        sceKernelDisableIntr(SCE_MEMLMD_INT);
+        sceKernelReleaseIntrHandler(SCE_MEMLMD_INT);
+        sceKernelDeleteSema(g_kirk.semaId);
+        return SCE_KERNEL_NO_RESIDENT;
+    }
+    for (i = 0; i < sizeof(g_prngSeed); i++)
+        g_prngSeed[i] = 0;
+    if (sceUtilsBufferCopyByPolling(g_prngSeed, g_prngSeed, HW_KIRK_COMMAND_PRNG_SEED) != 0) {
+        sceKernelUnregisterSysEventHandler(&g_sysEventHandler);
+        sceKernelDisableIntr(SCE_MEMLMD_INT);
+        sceKernelReleaseIntrHandler(SCE_MEMLMD_INT);
+        sceKernelDeleteSema(g_kirk.semaId);
+        sceKernelDeleteEventFlag(g_kirk.eventFlagId);
+        return SCE_KERNEL_NO_RESIDENT;
+    }
+    return SCE_KERNEL_RESIDENT;
+}
+
+/* Subroutine sub_00001928 - Address 0x00001928 */
+static s32 memlmdKirkPolling(void *outBuf, SceSize outSize, void *inBuf, SceSize inSize, s32 cmd, s32 noRange)
+{
+    s32 result;
+
+    g_kirk.op = 2;
+    if (noRange)
+        sceKernelDcacheWritebackInvalidateAll();
+    else if (outBuf == inBuf)
+        sceKernelDcacheWritebackInvalidateRange(outBuf, (inSize < outSize) ? outSize : inSize);
+    else {
+        sceKernelDcacheWritebackInvalidateRange(outBuf, outSize);
+        sceKernelDcacheWritebackInvalidateRange(inBuf, inSize);
+    }
+    HW(HW_KIRK_COMMAND) = cmd;
+    HW(HW_KIRK_SRC_BUF) = (u32)inBuf & 0x1FFFFFFF;
+    HW(HW_KIRK_DST_BUF) = (u32)outBuf & 0x1FFFFFFF;
+    HW(HW_KIRK_START) = HW_KIRK_START_PHASE1;
+    while ((HW(HW_KIRK_STATUS) & 0x33) == 0)
+        ;
+    if ((HW(HW_KIRK_STATUS) & 0x22) != 0) {
+        HW(HW_KIRK_ERROR) = 1;
+        result = -1;
+    } else if ((HW(HW_KIRK_STATUS) & HW_KIRK_STATUS_NEEDPHASE2) != 0) {
+        HW(HW_KIRK_START) = HW_KIRK_START_PHASE2;
+        while ((HW(HW_KIRK_STATUS) & 0x33) == 0)
+            ;
+        if ((HW(HW_KIRK_STATUS) & HW_KIRK_STATUS_PHASE2_FINISH) == 0)
+            HW(HW_KIRK_ERROR) = 1;
+        result = -1;
+    } else
+        result = HW(HW_KIRK_COMMAND_RESULT);
+    g_kirk.op = 0;
+    HW(HW_KIRK_COMMAND_END) = HW(HW_KIRK_STATUS);
+    pspSync();
+    return result;
+}
+
+/* Subroutine sub_00001AA0 - Address 0x00001AA0 */
+static s32 memlmdKirkAsync(void *outBuf, SceSize outSize, void *inBuf, SceSize inSize, s32 cmd, s32 noRange)
+{
+    s32 intr;
+
+    if (noRange)
+        sceKernelDcacheWritebackInvalidateAll();
+    else if (outBuf == inBuf)
+        sceKernelDcacheWritebackInvalidateRange(outBuf, (inSize < outSize) ? outSize : inSize);
+    else {
+        sceKernelDcacheWritebackInvalidateRange(outBuf, outSize);
+        sceKernelDcacheWritebackInvalidateRange(inBuf, inSize);
     }
 
-loc_00001B54:		
-    at = 0xBDE00000;
-    *(s32*)(at + 8) = s6;
-    asm("sync       ");
-    v1 = -1;
-    goto loc_00001ACC;
-
-loc_00001B68:		
-    if (v0 != 0)
-        goto loc_00001A30;
-    a1 = s0;
-    goto loc_00001A30;
-
-loc_00001B78:		
-    v0, v1 = UtilsForKernel_B435DEC5(...);
-    goto loc_00001A38;
-}
-#endif
-
-struct {
-	u32 unk;
-	SceUID semaId; // 4
-} g_271C;
-
-int sceUtilsBufferCopy(void *inbuf, void *outbuf, int cmd) // at 0x00001B88
-{
-    if (sceKernelWaitSema(g_271C.semaId, 1, 0) != 0)
-    	return -1;
-    sub_00001498(128, 1);
-    int ret = sub_000019E0(inbuf, 0, outbuf, 0, cmd, 1);
-    sub_00001498(128, 0);
-    if (sceKernelSignalSema(g_271C.semaId, 1) != 0)
-    	return -1;
-    return ret;
-}
-
-int sceUtilsBufferCopyByPolling(void *inbuf, void *outbuf, int cmd) // at 0x00001C44 
-{
-    if (sceKernelPollSema(g_271C.semaId, 1) != 0)
-    	return -1;
-    sub_00001498(128, 1);
-    int ret = sub_00001868(inbuf, 0, outbuf, 0, cmd, 1);
-    sub_00001498(128, 0);
-    if (sceKernelSignalSema(g_271C.semaId, 1) != 0)
+    intr = sceKernelCpuSuspendIntr();
+    HW(HW_KIRK_COMMAND) = cmd;
+    g_kirk.op = 1;
+    HW(HW_KIRK_SRC_BUF) = (u32)inBuf & 0x1FFFFFFF;
+    HW(HW_KIRK_DST_BUF) = (u32)outBuf & 0x1FFFFFFF;
+    HW(0xBDE00020) = 0x33;
+    HW(HW_KIRK_START) = HW_KIRK_START_PHASE1;
+    sceKernelCpuResumeIntrWithSync(intr);
+    if (sceKernelWaitEventFlag(g_kirk.eventFlagId, 1, SCE_KERNEL_EW_OR | SCE_KERNEL_EW_CLEAR_PAT, NULL, NULL) != 0)
         return -1;
-    return ret;
+    HW(0xBDE00024) = 0x33;
+    if ((g_kirk.status & 0x22) == 0) {
+        if ((g_kirk.status & HW_KIRK_STATUS_NEEDPHASE2) == 0)
+            return g_kirk.result;
+
+        intr = sceKernelCpuSuspendIntr();
+        HW(0xBDE00020) = 2;
+        g_kirk.op = 1;
+        HW(HW_KIRK_START) = HW_KIRK_START_PHASE2;
+        sceKernelCpuResumeIntrWithSync(intr);
+        if (sceKernelWaitEventFlag(g_kirk.eventFlagId, 1, SCE_KERNEL_EW_OR | SCE_KERNEL_EW_CLEAR_PAT, NULL,
+            NULL) != 0)
+            return -1;
+        HW(0xBDE00024) = 2;
+        if ((g_kirk.status & HW_KIRK_STATUS_PHASE2_FINISH) != 0)
+            return -1;
+    }
+    HW(HW_KIRK_ERROR) = 1;
+    pspSync();
+    return -1;
 }
 
-int sceUtilsBufferCopyWithRange(void *inbuf, SceSize insize, void *outbuf, int outsize, int cmd) // at 0x00001CFC 
+/* Subroutine sceUtilsBufferCopy - Address 0x00001C48 */
+int sceUtilsBufferCopy(u8 *outbuff, u8 *inbuff, int cmd)
 {
-    if (sceKernelWaitSema(g_271C.semaId, 1, 0) != 0)
-    	return -1;
-    sub_00001498(128, 1);
-    int ret = sub_000019E0(inbuf, insize, outbuf, outsize, cmd, 0);
-    sub_00001498(128, 0);
-    if (sceKernelSignalSema(g_271C.semaId, 1) != 0)
-    	return -1;
-    return ret;
+    s32 status;
+
+    if (sceKernelWaitSema(g_kirk.semaId, 1, NULL) != SCE_ERROR_OK)
+        return -1;
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 1);
+    status = memlmdKirkAsync(outbuff, 0, inbuff, 0, cmd, 1);
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 0);
+    if (sceKernelSignalSema(g_kirk.semaId, 1) != SCE_ERROR_OK)
+        return -1;
+    return status;
 }
 
-int sceUtilsBufferCopyByPollingWithRange(void *inbuf, SceSize insize, void *outbuf, int outsize, int cmd) // at 0x00001DD0 
+/* Subroutine sceUtilsBufferCopyByPolling - Address 0x00001D04 */
+int sceUtilsBufferCopyByPolling(u8 *outbuff, u8 *inbuff, int cmd)
 {
-    if (sceKernelPollSema(g_271C.semaId, 1) != 0)
-    	return -1;
-    sub_00001498(128, 1);
-    int ret = sub_00001868(inbuf, insize, outbuf, outsize, cmd, 0);
-    sub_00001498(128, 0);
-    if (sceKernelSignalSema(g_271C.semaId, 1) != 0)
-    	return -1;
-    return ret;
+    s32 status;
+
+    if (sceKernelPollSema(g_kirk.semaId, 1) != SCE_ERROR_OK)
+        return -1;
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 1);
+    status = memlmdKirkPolling(outbuff, 0, inbuff, 0, cmd, 1);
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 0);
+    if (sceKernelSignalSema(g_kirk.semaId, 1) != SCE_ERROR_OK)
+        return -1;
+    return status;
 }
 
-#if 0
-memlmd_2F3D7E2D(...) // at 0x00001EA0 
+/* Subroutine sceUtilsBufferCopyWithRange - Address 0x00001DBC */
+int sceUtilsBufferCopyWithRange(u8 *outbuff, int outsize, u8 *inbuff, int insize, int cmd)
 {
-    sp = sp - 16;
-    v0 = 0x00000; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    *(s32*)(sp + 4) = s1;
-    s1 = v0 + 10012; // Data ref 0x0000271C ... 0x00000000 0x00000000 0x00000000 0x00000000 
-    a1 = 1;
-    a0 = *(s32*)(s1 + 4);
-    *(s32*)(sp + 0) = s0;
-    *(s32*)(sp + 8) = ra;
-    s0 = -1;
-    v0, v1 = sceKernelPollSema(...);
-    a0 = 128;
-    a1 = 1;
-    if (v0 != 0)
-        goto loc_00001EEC;
-    v0, v1 = sub_00001498(...);
-    a0 = *(s32*)(s1 + 4);
-    a1 = 1;
-    v0, v1 = sceKernelSignalSema(...);
-    if (v0 == 0)
-        s0 = 0;
+    s32 status;
 
-loc_00001EEC:		
-    v0 = s0;
-    ra = *(s32*)(sp + 8);
-    s1 = *(s32*)(sp + 4);
-    s0 = *(s32*)(sp + 0);
-    sp = sp + 16;
-    return (v1 << 32) | v0;
+    if (sceKernelWaitSema(g_kirk.semaId, 1, NULL) != SCE_ERROR_OK)
+        return -1;
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 1);
+    status = memlmdKirkAsync(outbuff, outsize, inbuff, insize, cmd, 0);
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 0);
+    if (sceKernelSignalSema(g_kirk.semaId, 1) != SCE_ERROR_OK)
+        return -1;
+    return status;
 }
 
-sceKernelCpuSuspendIntr(...) // at 0x00001F04 
+/* Subroutine sceUtilsBufferCopyByPollingWithRange - Address 0x00001E90 */
+int sceUtilsBufferCopyByPollingWithRange(u8 *outbuff, int outsize, u8 *inbuff, int insize, int cmd)
 {
-    return (v1 << 32) | v0;
+    s32 status;
+
+    if (sceKernelPollSema(g_kirk.semaId, 1) != SCE_ERROR_OK)
+        return -1;
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 1);
+    status = memlmdKirkPolling(outbuff, outsize, inbuff, insize, cmd, 0);
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 0);
+    if (sceKernelSignalSema(g_kirk.semaId, 1) != SCE_ERROR_OK)
+        return -1;
+    return status;
 }
 
-sceKernelCpuResumeIntrWithSync(...) // at 0x00001F0C 
+/* Subroutine memlmd_2F3D7E2D - Address 0x00001F60 */
+s32 memlmd_2F3D7E2D(void)
 {
-    return (v1 << 32) | v0;
+    if (sceKernelPollSema(g_kirk.semaId, 1) != SCE_ERROR_OK)
+        return -1;
+    memlmdSetBusClock(MEMLMD_KIRK_BUS_CLOCK, 1);
+    if (sceKernelSignalSema(g_kirk.semaId, 1) != SCE_ERROR_OK)
+        return -1;
+    return SCE_ERROR_OK;
 }
-
-sceKernelEnableIntr(...) // at 0x00001F14 
-{
-    return (v1 << 32) | v0;
-}
-
-sceKernelRegisterIntrHandler(...) // at 0x00001F1C 
-{
-    return (v1 << 32) | v0;
-}
-
-InterruptManagerForKernel_D774BA45(...) // at 0x00001F24 
-{
-    return (v1 << 32) | v0;
-}
-
-InterruptManagerForKernel_F987B1F0(...) // at 0x00001F2C 
-{
-    return (v1 << 32) | v0;
-}
-
-ThreadManForKernel_1FB15A32(...) // at 0x00001F34 
-{
-    return (v1 << 32) | v0;
-}
-
-ThreadManForKernel_28B6489C(...) // at 0x00001F3C 
-{
-    return (v1 << 32) | v0;
-}
-
-sceKernelSignalSema(...) // at 0x00001F44 
-{
-    return (v1 << 32) | v0;
-}
-
-ThreadManForKernel_402FCF22(...) // at 0x00001F4C 
-{
-    return (v1 << 32) | v0;
-}
-
-sceKernelWaitSema(...) // at 0x00001F54 
-{
-    return (v1 << 32) | v0;
-}
-
-ThreadManForKernel_55C20A00(...) // at 0x00001F5C 
-{
-    return (v1 << 32) | v0;
-}
-
-sceKernelPollSema(...) // at 0x00001F64 
-{
-    return (v1 << 32) | v0;
-}
-
-ThreadManForKernel_D6DA4BA1(...) // at 0x00001F6C 
-{
-    return (v1 << 32) | v0;
-}
-
-ThreadManForKernel_EF9E4C70(...) // at 0x00001F74 
-{
-    return (v1 << 32) | v0;
-}
-
-UtilsForKernel_34B9FA9E(...) // at 0x00001F7C 
-{
-    return (v1 << 32) | v0;
-}
-
-UtilsForKernel_B435DEC5(...) // at 0x00001F84 
-{
-    return (v1 << 32) | v0;
-}
-
-sceSuspendForKernel_3AEE7261(...) // at 0x00001F8C 
-{
-    return (v1 << 32) | v0;
-}
-
-sceSuspendForKernel_EADB1BD7(...) // at 0x00001F94 
-{
-    return (v1 << 32) | v0;
-}
-
-sceSysEventForKernel_CD9E4BB5(...) // at 0x00001F9C 
-{
-    return (v1 << 32) | v0;
-}
-
-sceSysEventForKernel_D7D3FDCD(...) // at 0x00001FA4 
-{
-    return (v1 << 32) | v0;
-}
-#endif
