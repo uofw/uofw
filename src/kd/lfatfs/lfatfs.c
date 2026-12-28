@@ -132,6 +132,21 @@ typedef struct {
     u32 unk1c;              /* +0x1c */
 } LflashHandle;
 
+/*
+ * Device-info structure returned by lflashDrvIoctl command 0x3d001. 68 bytes;
+ * only the geometry words are filled, the rest is zeroed. Retail stores the
+ * handle and device-geometry fields at the offsets named below.
+ */
+#define LFLASH_IOCTL_GET_INFO 0x3d001
+typedef struct {
+    u8  reserved00[0x10];   /* +0x00..0x0f */
+    u32 unk10;              /* +0x10 : handle +0x04 */
+    u32 sectorCount;        /* +0x14 : mapped region size, in 512-byte sectors */
+    u32 pageSize;           /* +0x18 : NAND page size in bytes */
+    u32 pageShift;          /* +0x1c : log2(pageSize) */
+    u8  reserved20[0x24];   /* +0x20..0x43 */
+} LflashDevInfo;
+
 /* lflash (logical block device) operations */
 static int   lflashDrvInit(SceIoDeviceEntry *dev);
 static int   lflashDrvExit(SceIoDeviceEntry *dev);
@@ -711,7 +726,37 @@ out:
         return ret;
     return result;
 }
-static int lflashDrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
+/*
+ * 0x8c88 : the lflash block device supports a single ioctl, command 0x3d001,
+ * which reports the mapped-region geometry into a 68-byte output buffer. All
+ * other commands, a short or missing output buffer are rejected.
+ */
+static int lflashDrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen)
+{
+    LflashHandle *h = (LflashHandle *)iob->i_private;
+    LflashDevInfo *info;
+
+    (void)indata;
+    (void)inlen;
+
+    if (lflashIobPermCheck(iob) != 0)
+        return SCE_ERROR_ERRNO_NO_PERM;
+
+    if (cmd != LFLASH_IOCTL_GET_INFO)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (outlen < sizeof(LflashDevInfo))
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (outdata == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    info = (LflashDevInfo *)outdata;
+    bzero(info, sizeof(*info));
+    info->unk10 = h->unk04;
+    info->sectorCount = h->sectorCount;
+    info->pageSize = g_lflashDev.pageSize;
+    info->pageShift = g_lflashDev.pageShift;
+    return 0;
+}
 /* 0x919c */
 static int lflashDrvRemove(SceIoIob *iob, char *path) { (void)iob; (void)path; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
 /* 0x91a8 */
