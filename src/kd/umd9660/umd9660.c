@@ -15,7 +15,8 @@
  * Reverse engineered from the retail 6.60 module; reconstruction in progress.
  * Field offsets and call order are kept byte-accurate against the 6.60 layout;
  * functions not yet reversed are marked as such and will be filled in by
- * cluster (see NOTES-umd9660.md: C1 lifecycle done here; C2..C6 pending).
+ * cluster (see NOTES-umd9660.md: C1 lifecycle and C2 driver-callback shells
+ * done here; the ISO9660/sector-IO workers C3..C5 are pending).
  */
 
 #include <common_imp.h>
@@ -37,11 +38,23 @@ SCE_SDK_VERSION(SDK_VERSION);
 /* ISO9660 Standard Identifier ("CD001"). */
 #define ISO9660_STANDARD_ID "CD001"
 
-/* Maximum number of files that can be open at once on the "umd" device. */
+/* Maximum file-unit number accepted by the "umd" device (iob->i_unit < 8). */
 #define UMD9660_MAX_FILES 8
 
+/* Value of Umd9660File.state for an open file handle. */
+#define UMD9660_FILE_OPEN 128
+
+/*
+ * sceUmdMan_driver entry points imported by this module but not declared in
+ * umdman.h; declared here with their observed ABI. The stub import library
+ * exports them under exactly these sceUmdMan_driver_<NID> symbol names.
+ */
+extern s32 sceUmdMan_driver_4FB913A3(void);     /* cache/media status bits */
+extern s32 sceUmdMan_driver_8FF7C13A(void);     /* cache/media status */
+extern s32 sceUmdMan_driver_B0A43DA7(void);     /* read-error notify */
+
 /**
- * Per-open-file descriptor (manager.files[]).
+ * Per-open-file descriptor (manager.files[]), pointed to by iob->i_private.
  *
  * 0x68 bytes (stride confirmed from the module_reboot_before array walk).
  * Only the fields used so far are named; see NOTES-umd9660.md.
@@ -49,7 +62,8 @@ SCE_SDK_VERSION(SDK_VERSION);
 typedef struct {
     u8 unk00[0x48];
     SceUID sema;            /* 0x48: access semaphore, deleted in module_reboot_before */
-    u8 unk4C[0x1C];         /* 0x4C: state (0x80 == open) + handle fields (RE in progress) */
+    s32 state;             /* 0x4c: UMD9660_FILE_OPEN when the handle is in use */
+    u8 unk50[0x18];        /* 0x50: sector position/size/flags (RE in progress, C5) */
 } Umd9660File;              /* 0x68 */
 
 /** Element of the secondary 2-entry pool at manager+0x1c40 (0x68 each). */
@@ -112,18 +126,31 @@ static Umd9660Ctx *umd9660GetCtx(void);               /* sub_1c50 */
 static Umd9660Pool *umd9660GetPool(s32 index);        /* sub_1c5c */
 static s32 umd9660InsertEjectCb(void);                /* retail callback @0x14c8 */
 
+/* Fully-reversed leaves used by the driver callbacks. */
+static s32 umd9660CheckOpenFlags(s32 flags);          /* sub_0d58 */
+static s32 umd9660CheckUserPtr(const void *ptr);      /* sub_0d74 */
+static s32 umd9660IsCacheReady(void);                 /* sub_4a98 */
+static s32 umd9660CloseFile(SceIoIob *iob);           /* sub_4470 */
+
 /*
- * Workers reached from the lifecycle path but belonging to later clusters
- * (ISO9660 mount / sector IO). Declared here and stubbed below; they are
- * replaced with their reversed bodies in clusters C3..C5.
+ * Workers reached from the lifecycle and driver-callback paths but belonging
+ * to later clusters (ISO9660 mount / sector IO). Declared here and stubbed
+ * below; they are replaced with their reversed bodies in clusters C3..C5.
  */
 static s32 umd9660_sub_4204(void);
 static s32 umd9660_sub_4750(void);
 static s32 umd9660_sub_4778(void);
 static s32 umd9660_sub_4bb0(void);
+static s32 umd9660_sub_4c10(SceIoIob *iob);
 static s32 umd9660_sub_4d98(void);
 static s32 umd9660_sub_59ec(void);
 static s32 umd9660_sub_6c2c(void);
+static int umd9660OpenFile(SceIoIob *iob, char *path, int flags, Umd9660Pool *unit);
+static SceSSize umd9660ReadFile(SceIoIob *iob, Umd9660File *handle, void *buf, SceSize size);
+static int umd9660IoctlInternal(SceIoIob *iob, int cmd, void *indata, SceSize inlen,
+                                void *outdata, SceSize outlen);
+static int umd9660DevctlInternal(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen,
+                                 void *outdata, SceSize outlen);
 
 /* Exported API used by the lifecycle (defined further below). */
 s32 sceUmd9660_driver_44FD6377(const char *dev);
@@ -175,18 +202,95 @@ static Umd9660Pool *umd9660GetPool(s32 index)
     return NULL;
 }
 
+/* sub_0d58: reject open flags that request writing (0xF02 mask). */
+static s32 umd9660CheckOpenFlags(s32 flags)
+{
+    return (flags & 0xF02) ? SCE_ERROR_ERRNO_INVALID_FLAG : 0;
+}
+
+/* sub_4a98: whether the UMD cache path is active for the current media. */
+static s32 umd9660IsCacheReady(void)
+{
+    if (sceUmdMan_driver_4FB913A3() & 4)
+        return 1;
+    return (sceUmdMan_driver_8FF7C13A() == 4) ? 1 : 0;
+}
+
+/*
+ * sub_0d74: returns non-zero when a user-mode caller passes a buffer inside
+ * the user memory partition while the cache path is active (such reads are
+ * rejected with SCE_UMD_ERROR_NOT_DEVICE_READY by df_read).
+ */
+static s32 umd9660CheckUserPtr(const void *ptr)
+{
+    u32 addr;
+
+    if (!umd9660IsCacheReady())
+        return 0;
+    if (!sceKernelIsUserModeThread())
+        return 0;
+    addr = ((u32)ptr) & ~(7u << 29);
+    if (sceKernelGetCompiledSdkVersion() <= 0x03000000)
+        return 0;
+    return (addr - g_umd9660.partInfo.startAddr) < g_umd9660.partInfo.memSize;
+}
+
+/* sub_4470: run the handle-close worker with interrupts disabled. */
+static s32 umd9660CloseFile(SceIoIob *iob)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = umd9660_sub_4c10(iob);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
 /* ------------------------------------------------------------------------- */
-/* TODO: reverse (clusters C2..C5). Placeholder bodies keep the lifecycle     */
-/* call order intact while the ISO9660/sector-IO code is reconstructed.       */
+/* TODO: reverse (clusters C3..C5). Placeholder bodies keep the lifecycle and */
+/* driver-callback call order intact while the ISO9660/sector-IO code is      */
+/* reconstructed.                                                             */
 /* ------------------------------------------------------------------------- */
 static s32 umd9660InsertEjectCb(void) { return 0; }
 static s32 umd9660_sub_4204(void) { return 0; }
 static s32 umd9660_sub_4750(void) { return 0; }
 static s32 umd9660_sub_4778(void) { return 0; }
 static s32 umd9660_sub_4bb0(void) { return 0; }
+static s32 umd9660_sub_4c10(SceIoIob *iob) { (void)iob; return 0; }
 static s32 umd9660_sub_4d98(void) { return 0; }
 static s32 umd9660_sub_59ec(void) { return 0; }
 static s32 umd9660_sub_6c2c(void) { return 0; }
+
+/* open-main @0x4a0: allocate a handle and resolve the path (ISO9660 lookup). */
+static int umd9660OpenFile(SceIoIob *iob, char *path, int flags, Umd9660Pool *unit)
+{
+    (void)iob; (void)path; (void)flags; (void)unit;
+    return 0;
+}
+
+/* read-inner @0x24c: clamp to the file size and read the sectors (via umdman). */
+static SceSSize umd9660ReadFile(SceIoIob *iob, Umd9660File *handle, void *buf, SceSize size)
+{
+    (void)iob; (void)handle; (void)buf; (void)size;
+    return 0;
+}
+
+/* df_ioctl dispatch @0x6a8. */
+static int umd9660IoctlInternal(SceIoIob *iob, int cmd, void *indata, SceSize inlen,
+                                void *outdata, SceSize outlen)
+{
+    (void)iob; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen;
+    return 0;
+}
+
+/* df_devctl dispatch @0x9d0. */
+static int umd9660DevctlInternal(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen,
+                                 void *outdata, SceSize outlen)
+{
+    (void)iob; (void)dev; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen;
+    return 0;
+}
 
 /* ========================================================================= */
 /* IoFileMgr driver callbacks                                                */
@@ -219,34 +323,102 @@ static int umd9660DrvExit(SceIoDeviceEntry *entry)
     return 0;
 }
 
+/* df_open @0x03fc. */
 static int umd9660DrvOpen(SceIoIob *iob, char *path, int flags, SceMode mode)
 {
-    (void)iob; (void)path; (void)flags; (void)mode;
-    return 0;   /* TODO: reverse (cluster C2) */
+    Umd9660Pool *unit;
+    s32 ret;
+
+    (void)mode;
+    if (iob == NULL || path == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (iob->i_unit >= UMD9660_MAX_FILES)
+        return SCE_ERROR_ERRNO_INVALID_UNIT_NUM;
+    unit = umd9660GetPool(iob->i_unit);     /* NULL unless unit is 0 or 1 */
+    if (unit == NULL)
+        return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
+    ret = umd9660CheckOpenFlags(flags);
+    if (ret != 0)
+        return ret;
+    return umd9660OpenFile(iob, path, flags, unit);
 }
 
+/* df_close @0x00e0. */
 static int umd9660DrvClose(SceIoIob *iob)
 {
-    (void)iob;
-    return 0;   /* TODO: reverse (cluster C2) */
+    Umd9660File *handle;
+    s32 ret;
+
+    if (iob == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    handle = iob->i_private;
+    if (handle == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (handle->state != UMD9660_FILE_OPEN)
+        return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
+
+    ret = sceKernelWaitSema(handle->sema, 1, NULL);
+    if (ret < 0)
+        return ret;
+    ret = umd9660CloseFile(iob);
+    if (ret == 0)
+        iob->i_private = NULL;
+    sceKernelSignalSema(handle->sema, 1);
+    return ret;
 }
 
+/* df_read @0x0190. */
 static SceSSize umd9660DrvRead(SceIoIob *iob, void *outdata, SceSize size)
 {
-    (void)iob; (void)outdata; (void)size;
-    return 0;   /* TODO: reverse (cluster C2) */
+    Umd9660File *handle;
+    SceSSize ret;
+
+    if (iob == NULL)
+        return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+    if (iob->i_private == NULL)
+        return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+    if (outdata == NULL || size == 0)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    handle = iob->i_private;
+    if (handle->state != UMD9660_FILE_OPEN)
+        return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
+    if (umd9660CheckUserPtr(outdata) != 0)
+        return SCE_UMD_ERROR_NOT_DEVICE_READY;
+
+    ret = sceKernelWaitSema(handle->sema, 1, NULL);
+    if (ret < 0) {
+        sceUmdMan_driver_B0A43DA7();
+        return ret;
+    }
+    ret = umd9660ReadFile(iob, handle, outdata, size);
+    sceKernelSignalSema(handle->sema, 1);
+    return ret;
 }
 
+/* df_ioctl @0x0608. */
 static int umd9660DrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen)
 {
-    (void)iob; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen;
-    return 0;   /* TODO: reverse (cluster C2) */
+    Umd9660File *handle;
+
+    if (iob == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    handle = iob->i_private;
+    if (handle == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (handle->state != UMD9660_FILE_OPEN)
+        return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
+    return umd9660IoctlInternal(iob, cmd, indata, inlen, outdata, outlen);
 }
 
+/* df_devctl @0x0968. */
 static int umd9660DrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen)
 {
-    (void)iob; (void)dev; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen;
-    return 0;   /* TODO: reverse (cluster C2) */
+    if (iob == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (iob->i_unit < 0 || iob->i_unit >= 3 || cmd < 1)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    return umd9660DevctlInternal(iob, dev, cmd, indata, inlen, outdata, outlen);
 }
 
 /* ========================================================================= */
