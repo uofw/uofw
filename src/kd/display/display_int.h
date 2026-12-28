@@ -1,0 +1,132 @@
+/* Copyright (C) The uOFW team
+   See the file COPYING for copying permission.
+*/
+
+/*
+ * uofw/src/kd/display/display_int.h
+ *
+ * Module-internal definitions for the display driver: the driver context,
+ * the VBLANK book-keeping block, prototypes for the non-exported helpers and
+ * declarations for the hardware-driver imports that do not yet have a uOFW
+ * header (PWM, LCDC, DMACPLUS and the NID-only SYSREG entry points).
+ */
+
+#ifndef DISPLAY_INT_H
+#define DISPLAY_INT_H
+
+#include <common_imp.h>
+
+/*
+ * A single deferred framebuffer/display command. The user-visible setters queue
+ * their request into one of these slots; the VBLANK worker later applies the
+ * pending slot to the hardware. 20 bytes, four of them live at the top of the
+ * driver context.
+ */
+typedef struct {
+    /** Bit 1 marks the slot as holding a change still to be applied. */
+    u32 flags; // 0
+    /** Framebuffer address requested by the setter. */
+    void *newFrameBuf; // 4
+    /** Framebuffer address currently programmed into the hardware. */
+    void *curFrameBuf; // 8
+    /** Requested buffer width / line stride (in pixels). */
+    s32 bufferWidth; // 12
+    /** Requested command/pixel-format type (initialised to 3). */
+    s32 type; // 16
+} SceDisplayFbCmd;
+
+/*
+ * The display driver context. A single static instance, memset at init time.
+ * Offsets that the reversed code touches directly are named; the remaining
+ * ranges are kept as reserved padding so the structure keeps its retail size
+ * (296 bytes) and field layout.
+ */
+typedef struct {
+    SceDisplayFbCmd fbCmd[4]; // 0x00
+    u8 reserved0x50[16]; // 0x50 framebuffer programming scratch
+    s32 initState; // 0x60
+    s8 apitype; // 0x64 application/foreground level (foreground when == 2)
+    s8 isHomebrew; // 0x65
+    s8 enable; // 0x66
+    s8 enableResume; // 0x67
+    s8 onState; // 0x68
+    s8 model; // 0x69
+    s8 reserved0x6A; // 0x6A
+    s8 pwmState; // 0x6B
+    s8 hasPwmInfo; // 0x6C
+    s8 reserved0x6D; // 0x6D
+    s16 pwmFreq; // 0x6E
+    u8 backlightSel; // 0x70
+    u8 brightnessTable[5]; // 0x71
+    u8 reserved0x76[98]; // 0x76
+    s32 brightness; // 0xD8
+    s32 lastBrightness; // 0xDC
+    s32 curModeIndex; // 0xE0
+    s32 newModeIndex; // 0xE4
+    s32 mode; // 0xE8
+    s32 modePayload; // 0xEC
+    s32 width; // 0xF0
+    s32 height; // 0xF4
+    s32 holdMode; // 0xF8
+    s32 resumeMode; // 0xFC
+    s32 switchDelay; // 0x100
+    s32 gpioPendingState; // 0x104
+    s32 reserved0x108; // 0x108
+    s32 brightnessInhibit; // 0x10C when != 0, setters do not push brightness to the hardware
+    s32 pendingMode; // 0x110
+    s32 modeChangeFlags; // 0x114
+    s32 reserved0x118; // 0x118
+    s32 endRequested; // 0x11C
+    s32 unk120; // 0x120 returned verbatim by sceDisplay_driver_996881D2
+    void *sm1Operations; // 0x124
+} SceDisplay;
+
+/*
+ * VBLANK state: interrupt book-keeping, the accumulated horizontal counter and
+ * the event flag used to wake WaitVblank* callers. 60 bytes.
+ */
+typedef struct {
+    s32 reserved0x00; // 0x00
+    s32 vblankCount; // 0x04 raised by the VBLANK sub-interrupt dispatcher
+    s32 hcountAdjust; // 0x08
+    s32 accHcountLow; // 0x0C
+    s32 accHcountHigh; // 0x10
+    s32 hSyncStart; // 0x14
+    s32 vSyncHeight; // 0x18
+    s32 hcountPerFrame; // 0x1C
+    s32 frameClock; // 0x20
+    s32 isSetup; // 0x24
+    s32 pseudoVsyncMode; // 0x28
+    s32 pseudoField; // 0x2C
+    s32 frameRateValid; // 0x30
+    SceUID ktlsId; // 0x34
+    SceUID eventFlagId; // 0x38
+} SceDisplayVblank;
+
+/* ----- Hardware-driver imports lacking a uOFW header. ----- */
+
+/* scePwm_driver */
+s32 scePwm_driver_12CCFDDD(s32 timer, s32 *pFreq, s32 *pDuty);
+s32 scePwm_driver_14FB5CD9(s32 timer, s32 freq, s32 duty);
+s32 scePwm_driver_94552DD4(s32 timer);
+s32 scePwm_driver_B99A9B50(s32 timer);
+
+/* sceLcdc_driver */
+s32 sceLcdc_driver_2D80BB2E(s32 *pHSyncStart, s32 *pVSyncHeight, s32 *pHcountPerFrame, s32 *pFrameClock);
+s32 sceLcdc_driver_9D4FB8B1(void);
+s32 sceLcdc_driver_E9DBD35F(s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
+
+/* sceDmacplus_driver */
+s32 sceDmacplus_driver_88ACB6F1(s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
+s32 sceDmacplus_driver_A3AA8D00(s32 arg0);
+
+/* sceSysreg_driver (NID-only exports). */
+s32 sceSysreg_driver_4841B2D2(s32 arg0);
+s32 sceSysreg_driver_4E5C86AA(s32 arg0);
+
+/* sceSysreg APB-timer clock control (friendly names, no header yet). */
+s32 sceSysregApbTimerClkEnable(s32 timer);
+s32 sceSysregApbTimerClkSelect(s32 timer, s32 sel);
+s32 sceSysregApbTimerClkDisable(s32 timer);
+
+#endif /* DISPLAY_INT_H */
