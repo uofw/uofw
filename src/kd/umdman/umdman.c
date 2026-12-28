@@ -60,6 +60,12 @@ static UmdManInsEjectCb g_insEjectCb[2];   /* v0xA3A8 */
 static s32    g_notifyState;               /* v0xA3C8 - gates detect-callback notify masking */
 static SceUID g_driveStatEvf;              /* v0x91C0 - drive-status change event flag */
 static s32    g_cachedPresence;            /* v0xA45C - cached media-presence flag */
+static s32    g_lpnWakeupHold;             /* v0xA260 - when set, LPNNegateWakeup leaves
+                                            * the Lepton wakeup line asserted (setter at
+                                            * 0x4bbc; TODO: confirm exact semantics) */
+
+/* GPIO line that drives the Lepton (UMD) wake-up request (bit 25) */
+#define UMDMAN_LPN_WAKEUP_GPIO 0x02000000
 
 s32   sceUmdManSPKRestart(s32 apitype);
 void *sceUmdManGetUmdDrive(s32 arg);
@@ -587,15 +593,38 @@ s32 sceUmdManExecAtaCmd(void)
     return 0;
 }
 
-// 0x7a28  0x02069e94  TODO: reverse
+/* 0x4bb0 - read the "hold wakeup asserted" flag (out-of-line to match the
+ * retail call site in sceUmdManLPNNegateWakeup) */
+static __attribute__((noinline)) s32 umdManGetLpnWakeupHold(void)
+{
+    return g_lpnWakeupHold;
+}
+
+/* 0x7a28  0x02069E94 - assert the Lepton wake-up GPIO line and spin until the
+ * hardware reflects it, with interrupts masked */
 s32 sceUmdManLPNAssertWakeup(void)
 {
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    while ((sceGpioPortRead() & UMDMAN_LPN_WAKEUP_GPIO) == 0)
+        sceGpioPortSet(UMDMAN_LPN_WAKEUP_GPIO);
+    sceKernelCpuResumeIntr(intr);
     return 0;
 }
 
-// 0x7aa8  0x736ae133  TODO: reverse
+/* 0x7aa8  0x736AE133 - negate the Lepton wake-up GPIO line (unless held) and
+ * spin until the hardware reflects it, with interrupts masked */
 s32 sceUmdManLPNNegateWakeup(void)
 {
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    if (umdManGetLpnWakeupHold() == 0) {
+        while ((sceGpioPortRead() & UMDMAN_LPN_WAKEUP_GPIO) != 0)
+            sceGpioPortClear(UMDMAN_LPN_WAKEUP_GPIO);
+    }
+    sceKernelCpuResumeIntr(intr);
     return 0;
 }
 
