@@ -40,24 +40,31 @@ SceSysEventHandler rtc_handler = {
 typedef struct rtcContext {
     u32 aUnk;           // 0x46F0
     u32 bUnk;           // 0x46F4
-    u32 cUnk;           // 0x46F8 - Timezone upper minutes?
-    u32 dUnk;           // 0x46FC - Timezone lower minutes?
-    u32 currPresent;    // 0x4700 - Current internal tick
-    u32 securePresent;  // 0x4704 - Current secure tick
-    // size flag?
-    u32 tickCleared;    // 0x4708 - Internal tick state?
-    u32 szStatus;       // 0x470C - Flag for size type?
-    u32 upperCTick;     // 0x4730 - Upper current tick
-    u32 lowerCTick;     // 0x4734 - Lower current tick
-    u32 upperSTick;     // 0x4738 - Upper secure tick
-    u32 lowerSTick;     // 0x473C - Lower secure tick
-    u32 upperUTick;     // 0x4740 - Upper unknown tick
-    u32 lowerUTick;     // 0x4744 - Lower unknown tick
-	u32 upperUnk;		// 0x4748 - Upper unknown
-	u32 lowerUnk;		// 0x474C - Lower unknown
+    u32 cUnk;           // 0x46F8 - Timezone offset minutes (upper), summed with dUnk
+    u32 dUnk;           // 0x46FC - Timezone offset minutes (lower), summed with cUnk
+    u32 currPresent;    // 0x4700 - Current internal tick present flag
+    u32 securePresent;  // 0x4704 - Secure tick present flag
+    u32 tickCleared;    // 0x4708 - Network tick present flag (set by sceRtc_508BA64B)
+    u32 szStatus;       // 0x470C - Alarm callback notify state (0/1/2)
+    u32 accumLo;        // 0x4710 - Tick accumulator (lo); reset on sceRtcSetCurrentTick
+    u32 accumHi;        // 0x4714 - Tick accumulator (hi)
+    u32 lastSysTimeLo;  // 0x4718 - System time (wide) sampled when the tick was last set (lo)
+    u32 lastSysTimeHi;  // 0x471C - System time (wide) sampled when the tick was last set (hi)
+    u32 setTickLo;      // 0x4720 - Absolute current tick last set; reference for the alarm (lo)
+    u32 setTickHi;      // 0x4724 - Absolute current tick last set (hi)
+    u32 secureAccumLo;  // 0x4728 - Secure tick accumulator (lo); updated when securePresent
+    u32 secureAccumHi;  // 0x472C - Secure tick accumulator (hi)
+    u32 upperCTick;     // 0x4730 - Current tick base offset (lo)
+    u32 lowerCTick;     // 0x4734 - Current tick base offset (hi)
+    u32 upperSTick;     // 0x4738 - Secure tick base offset (lo)
+    u32 lowerSTick;     // 0x473C - Secure tick base offset (hi)
+    u32 upperUTick;     // 0x4740 - Network tick base offset (lo)
+    u32 lowerUTick;     // 0x4744 - Network tick base offset (hi)
+    u32 upperUnk;       // 0x4748 - Alarm tick (lo)
+    u32 lowerUnk;       // 0x474C - Alarm tick (hi)
     u64 internalTick;   // 0x4750
     u32 tickUnk;        // 0x4758
-    SceUID rtc_cb;      // 0x475C
+    SceUID rtc_cb;      // 0x475C - Registered alarm callback UID (-1 = none)
 } rtcContext;
 
 rtcContext ctx;
@@ -77,7 +84,7 @@ s32 secondaryCallback (int size, u32 *unk, u32 *arg)
         // ASM OK!
         sceRtcGetCurrentTick((u64*)(s0 + 16));
         // ASM OK!
-        sceRtc_C2DDBEB5((u64*)(s0 + 24));
+        sceRtcGetAlarmTick((u64*)(s0 + 24));
 
         // status/enum type?
         // ASM OK!
@@ -86,8 +93,8 @@ s32 secondaryCallback (int size, u32 *unk, u32 *arg)
         }
         // ASM OK! - BRANCH PROPER.
         if (sceKernelApplicationType() == SCE_INIT_APPLICATION_GAME) {
-            sceRtc_C2DDBEB5(&ctx.internalTick);
-            sceRtc_7D1FBED3(0);
+            sceRtcGetAlarmTick(&ctx.internalTick);
+            sceRtcSetAlarmTick(0);
             return SCE_ERROR_OK;
         } else {
             return SCE_ERROR_OK;
@@ -185,53 +192,179 @@ s32 sceRtcSetCurrentSecureTick()
     return SCE_ERROR_OK;
 }
 
-// DONE! ASM seems OK :|
+/**
+ * Set the current network (NP) tick.
+ *
+ * Stores the offset between the supplied tick and the current system time so
+ * that ::sceRtcGetCurrentNetworkTick can later rebuild the tick as it advances
+ * with the system clock. A NULL or zero tick clears the network tick.
+ *
+ * @param tick Pointer to the u64 tick to install, or NULL/zero to clear it.
+ *
+ * @return SCE_ERROR_OK on success, SCE_ERROR_PRIV_REQUIRED on a bad pointer.
+ */
 // Subroutine sceRtc_508BA64B - Address 0x00000A54 - Aliases: sceRtc_driver_508BA64B
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtc_508BA64B(u64 *tick)
 {
-    u64 *oldTick = tick;
     int oldK1 = pspShiftK1();
     s32 res = SCE_ERROR_PRIV_REQUIRED;
     s32 intr;
 
-    if ((oldK1 & (int)tick) >= 0) {
+    if (pspK1PtrOk(tick)) {
         intr = sceKernelCpuSuspendIntr();
-        /* Validate pointer */
-        if (oldTick != NULL) {
-            /* Validate upper and lower unknown tick values */
-            if ((((u32 *)oldTick)[0] | ((u32 *)oldTick)[1]) == 0) {
-                s64 tWide = sceKernelGetSystemTimeWide();
-                ctx.tickCleared = 0;
-                ctx.upperUTick = ((u32 *)oldTick)[0] - ((u32 *)&tWide)[0];
-                ctx.lowerUTick = (((u32 *)oldTick)[1] - ((u32 *)&tWide)[1]) - (((u32 *)oldTick)[0] < ((u32 *)&tWide)[0]);
-            }
+        // 0xA94 - A NULL or all-zero tick simply clears the network tick.
+        if (tick != NULL && (((u32 *)tick)[0] | ((u32 *)tick)[1]) != 0) {
+            s64 tWide = sceKernelGetSystemTimeWide();
+            // 0xB00 - mark the network tick present
+            ctx.tickCleared = 1;
+            // 0xB14 - store (tick - systemTime) as a 64-bit offset
+            ctx.upperUTick = ((u32 *)tick)[0] - ((u32 *)&tWide)[0];
+            ctx.lowerUTick = (((u32 *)tick)[1] - ((u32 *)&tWide)[1])
+                             - (((u32 *)tick)[0] < ((u32 *)&tWide)[0]);
+        } else {
+            // 0xAB8
+            ctx.tickCleared = 0;
         }
-        ctx.tickCleared = 0;
         sceKernelCpuResumeIntr(intr);
+        res = SCE_ERROR_OK;
     }
 
     pspSetK1(oldK1);
     return res;
 }
 
-// TODO: Finish
+/**
+ * Set (or clear) the RTC alarm.
+ *
+ * Programs the syscon hardware alarm so that it fires at the supplied tick and
+ * remembers the alarm tick so ::sceRtcIsAlarmed and ::sceRtcGetAlarmTick can be
+ * answered. A NULL or zero tick, or a tick in the past, disables the alarm.
+ * The syscon alarm granularity is 500000 ticks (0.5 s) counted from the tick
+ * last set with ::sceRtcSetCurrentTick, and the alarm may be at most ~24 hours
+ * in the future for user-mode callers.
+ *
+ * @param tick Pointer to the u64 alarm tick, or NULL to clear the alarm.
+ *
+ * @return SCE_ERROR_OK on success, SCE_ERROR_PRIV_REQUIRED on a bad pointer,
+ *         SCE_ERROR_INVALID_VALUE when the alarm is too far in the future (or
+ *         already elapsed) for a user-mode caller, or a syscon error.
+ */
 // Subroutine sceRtc_7D1FBED3 - Address 0x00000B28 - Aliases: sceRtc_driver_E09880CF
 // Exported in sceRtc
 // Exported in sceRtc_driver
-s32 sceRtc_7D1FBED3(u64 *tick)
+s32 sceRtcSetAlarmTick(const u64 *tick)
 {
-    (void)tick;
+    int oldK1 = pspShiftK1();
+    s32 alarm = -1;   /* syscon alarm value; -1 disables the alarm */
+    s32 res;
+    s32 intr;
+
+    // 0xB30 - validate the pointer against the (shifted) $k1
+    if (!pspK1PtrOk(tick)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    // 0xB68/0xB7C - only compute an alarm value when an actual tick is given
+    // and a current tick has already been established (setTick != 0).
+    if (tick != NULL
+        && (((u32 *)tick)[0] | ((u32 *)tick)[1]) != 0
+        && (ctx.setTickLo | ctx.setTickHi) != 0) {
+
+        u64 curTick;
+        u32 tLo = ((u32 *)tick)[0];
+        u32 tHi = ((u32 *)tick)[1];
+        u32 cLo, cHi;
+        int future;
+
+        // 0xB94
+        sceRtcGetCurrentTick(&curTick);
+        cLo = ((u32 *)&curTick)[0];
+        cHi = ((u32 *)&curTick)[1];
+
+        // 0xBA4..0xD3C - is the requested tick in the future?
+        if (tHi != cHi)
+            future = (tHi > cHi);
+        else
+            future = (tLo >= cLo);
+
+        if (!future) {
+            // 0xD3C - alarm time already elapsed
+            if (pspK1IsUserMode()) {
+                pspSetK1(oldK1);
+                return SCE_ERROR_INVALID_VALUE;   // 0x800001FE
+            }
+            alarm = 0;   /* kernel caller: fire immediately */
+        } else {
+            u64 base, want, quot;
+
+            // 0xBC0 - user-mode alarms are limited to < ~24 hours ahead
+            if (pspK1IsUserMode()) {
+                u32 dLo = tLo - cLo;
+                u32 dHi = tHi - cHi - (tLo < cLo);
+                if (dHi > 20 || (dHi == 20 && dLo > 0x1DD75FFF)) {
+                    pspSetK1(oldK1);
+                    return SCE_ERROR_INVALID_VALUE;   // 0x800001FE
+                }
+            }
+
+            // 0xBF8 - value = (alarmTick - setTick) / 500000, clamped
+            base = ((u64)ctx.setTickHi << 32) | ctx.setTickLo;
+            want = ((u64)tHi << 32) | tLo;
+            quot = (want - base) / 500000ULL;
+            if ((quot >> 32) != 0 || (u32)quot >= 0xFF00)
+                alarm = -1;
+            else
+                alarm = (s32)(u32)quot;
+        }
+    }
+
+    // 0xC58 - arm szStatus so a callback firing during the syscon write is noticed
+    ctx.szStatus = 1;
+    res = sceSysconWriteAlarm(alarm);
+    if (res < 0) {
+        // 0xCF8
+        ctx.szStatus = 0;
+        pspSetK1(oldK1);
+        return res;
+    }
+
+    intr = sceKernelCpuSuspendIntr();
+    // 0xC94 - remember the alarm tick (0 when clearing)
+    if (tick != NULL) {
+        ctx.upperUnk = ((u32 *)tick)[0];
+        ctx.lowerUnk = ((u32 *)tick)[1];
+    } else {
+        ctx.upperUnk = 0;
+        ctx.lowerUnk = 0;
+    }
+    // 0xCA0 - if the alarm fired meanwhile (szStatus bumped to 2), notify now
+    if (ctx.szStatus != 1) {
+        ctx.szStatus = 0;
+        sceKernelNotifyCallback(ctx.rtc_cb, sceRtcIsAlarmed());
+    }
+    sceKernelCpuResumeIntr(intr);
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
-// DONE! ASM OK!
+/**
+ * Get the currently programmed alarm tick.
+ *
+ * @param tick Pointer to a u64 that receives the alarm tick (0 when no alarm
+ *             is set).
+ *
+ * @return SCE_ERROR_OK on success, SCE_ERROR_INVALID_POINTER when @p tick is
+ *         NULL, SCE_ERROR_PRIV_REQUIRED on a bad pointer.
+ */
 // Subroutine sceRtc_C2DDBEB5 - Address 0x00000D5C - Aliases:
 // sceRtc_driver_366669D6
 // Exported in sceRtc
 // Exported in sceRtc_driver
-s32 sceRtc_C2DDBEB5(u64 *tick)
+s32 sceRtcGetAlarmTick(u64 *tick)
 {
     s32 shiftedK1 = pspGetK1() << 11;
     u64 *oldTick = tick;
@@ -239,8 +372,8 @@ s32 sceRtc_C2DDBEB5(u64 *tick)
 
     if (oldTick != NULL) {
         if ((shiftedK1 & (int)tick) >= 0) {
-            ((u32 *)oldTick)[0] = ctx.upperUnk;
-            ((u32 *)oldTick)[1] = ctx.lowerUnk;
+            ((u32 *)oldTick)[0] = ctx.upperUnk;   // 0x4748 - alarm tick (lo)
+            ((u32 *)oldTick)[1] = ctx.lowerUnk;   // 0x474C - alarm tick (hi)
             res = SCE_ERROR_OK;
         } else {
             res = SCE_ERROR_PRIV_REQUIRED;
@@ -250,32 +383,37 @@ s32 sceRtc_C2DDBEB5(u64 *tick)
     return res;
 }
 
-// DONE! TODO: Revise useless assignments
+/**
+ * Query whether the RTC alarm has gone off.
+ *
+ * @return 1 when the alarm is set and the current tick has reached it, 0 when
+ *         no alarm is set or it has not fired yet, or a syscon error (< 0).
+ */
 // Subroutine sceRtc_81FCDA34 - Address 0x00000DA0 - Aliases: sceRtc_driver_CF76CFE5
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcIsAlarmed(void)
 {
-    u64 *tempTick = NULL;
-    int oldK1 = pspShiftK1();
+    int oldK1 = pspGetK1();
     s32 res = SCE_ERROR_OK;
 
+    // 0xDB4 - nothing to report unless an alarm tick is set
     if ((ctx.upperUnk | ctx.lowerUnk) != 0) {
         res = sceSysconIsAlarmed();
-        /* The PSP alarm was triggered */
+        // 0xDF4 - shift $k1 for the upcoming sceRtcGetCurrentTick
+        pspSetK1(oldK1 << 11);
+        /* The syscon alarm fired: confirm the current tick reached the alarm. */
         if (res == 1) {
-            sceRtcGetCurrentTick(tempTick);
-            if (((u32 *)tempTick)[1] < ctx.lowerUnk) {
-                res = SCE_ERROR_OK;
-            } else
-             if (ctx.lowerUnk != ((u32 *)tempTick)[1]){
-                res = SCE_ERROR_OK;
-            } else if (((u32 *)tempTick)[0] < ctx.upperUnk) {
-                res = SCE_ERROR_OK;
-            } else {
-                res = SCE_ERROR_OK;
-            }
-         }
+            u64 curTick;
+            sceRtcGetCurrentTick(&curTick);
+            if (((u32 *)&curTick)[1] < ctx.lowerUnk)
+                res = SCE_ERROR_OK;                 // 0 - alarm still in the future
+            else if (((u32 *)&curTick)[1] == ctx.lowerUnk
+                     && ((u32 *)&curTick)[0] < ctx.upperUnk)
+                res = SCE_ERROR_OK;                 // 0 - alarm still in the future
+            else
+                res = 1;                            // alarmed
+        }
     }
 
     pspSetK1(oldK1);
@@ -382,11 +520,18 @@ s32 sceRtcGetCurrentSecureTick(u64 *tick)
     return res;
 }
 
-// DONE! ASM OK!
+/**
+ * Get the current network (NP) tick.
+ *
+ * @param tick Pointer to a u64 that receives the network tick.
+ *
+ * @return SCE_ERROR_OK on success, SCE_ERROR_NOT_INITIALIZED (with @p tick set
+ *         to 0) when no network tick has been installed, or
+ *         SCE_ERROR_PRIV_REQUIRED on a bad pointer.
+ */
 // Subroutine sceRtc_F5FCC995 - Address 0x000010B8 - Aliases: sceRtc_driver_ED15334F
 // Exported in sceRtc
 // Exported in sceRtc_driver
-// sceClear(internal)Tick?
 s32 sceRtcGetCurrentNetworkTick(u64 *tick)
 {
     u64 *oldTick = tick;
@@ -394,11 +539,11 @@ s32 sceRtcGetCurrentNetworkTick(u64 *tick)
     s32 res = SCE_ERROR_PRIV_REQUIRED;
 
     if (pspK1PtrOk(tick)) {
-        // is curr/secure(Internal/Tick)cleared?
+        // 0x10EC - has a network tick been installed? (ctx.tickCleared flag)
         if (ctx.tickCleared == 0) {
             ((u32 *)oldTick)[0] = 0;
             ((u32 *)oldTick)[1] = 0;
-            res = SCE_ERROR_ERRNO_OPERATION_NOT_PERMITTED;
+            res = SCE_ERROR_NOT_INITIALIZED;
         } else {
             s64 tWide = sceKernelGetSystemTimeWide();
             ((u32 *)oldTick)[0] = ctx.upperUTick + ((u32 *)&tWide)[0];
@@ -473,7 +618,7 @@ s32 module_reboot_before(s32 argc, void *argp)
     (void)argc;
     (void)argp;
 
-    sceRtc_7D1FBED3(0);
+    sceRtcSetAlarmTick(0);
     //sceSysconSetsecondaryCallback(primaryCallback, NULL);
     sceKernelUnregisterSysEventHandler(&rtc_handler);
 

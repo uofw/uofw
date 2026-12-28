@@ -34,8 +34,27 @@ enum pspRtcCheckValidErrors {
  */
 u32 sceRtcGetTickResolution(void);
 
-s32 sceRtc_7D1FBED3(u64 *tick);
-s32 sceRtc_C2DDBEB5(u64 *tick);
+/**
+ * Set (or clear) the RTC alarm tick.
+ *
+ * @param tick - pointer to the u64 alarm tick, or NULL to clear the alarm
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcSetAlarmTick(const u64 *tick);
+
+/**
+ * Get the currently programmed alarm tick.
+ *
+ * @param tick - pointer to a u64 to receive the alarm tick (0 if none set)
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcGetAlarmTick(u64 *tick);
+
+/**
+ * Query whether the RTC alarm has gone off.
+ *
+ * @return 1 if alarmed, 0 if not, < 0 on error
+ */
 s32 sceRtcIsAlarmed(void);
 s32 sceRtcRegisterCallback(SceUID id);
 
