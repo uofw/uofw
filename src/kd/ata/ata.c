@@ -1006,7 +1006,70 @@ s32 sceAtaCheckDeviceReady(void) { return 0; }
 s32 sceAtaExecSetFeaturesCmd(void) { return 0; }
 s32 sceAtaExecPacketCmdTS(void) { return 0; }
 s32 sceAtaGetErrorCodeFromReqSense(void) { return 0; }
-s32 sceAtaCheckXferReadyIE(void) { return 0; }
+/**
+ * Interrupt-enabled transfer-ready poll. Like sceAtaCheckXferReady but without
+ * the bus-busy wait or handler servicing: it polls the task-file registers with
+ * its own timeout (3 s / 2 s / 50 ms) and, for xfer kinds 2 and 8, yields the
+ * CPU for 100 us between polls. A timeout maps to ETIMEDOUT. device is accepted
+ * for call-site symmetry but not used here.
+ */
+s32 sceAtaCheckXferReadyIE(s32 device, s32 waitMode, s32 xferKind)
+{
+    SceUID alarmId;
+
+    (void)device;
+
+    if (waitMode == 1) {
+        alarmId = ataStartTimeout(3000000);
+        if (alarmId < 0)
+            return alarmId;
+
+        for (;;) {
+            s8 st = (s8)ATA_HW8(ATA_REG_ALT_STATUS);
+
+            if (ATA_HW8(ATA_REG_ALT_STATUS) & ATA_STATUS_ERR) {
+                ataStopTimeout(alarmId);
+                return 0x8021100D;
+            }
+            if (ataTimedOut())
+                return SCE_ERROR_ERRNO_ETIMEDOUT;
+            if (st & ATA_STATUS_DRQ)
+                break;
+        }
+        ataStopTimeout(alarmId);
+        return 0;
+    }
+
+    if (waitMode == 2) {
+        s32 yield = (xferKind == 2 || xferKind == 8);
+
+        alarmId = ataStartTimeout(yield ? 50000 : 2000000);
+        if (alarmId < 0)
+            return alarmId;
+
+        for (;;) {
+            u8 reason = ATA_HW8(ATA_REG_INT_REASON);
+            s8 st = (s8)ATA_HW8(ATA_REG_ALT_STATUS);
+
+            if (st & ATA_STATUS_ERR) {
+                ataStopTimeout(alarmId);
+                return 0x8021100F;
+            }
+            if (ataTimedOut())
+                return SCE_ERROR_ERRNO_ETIMEDOUT;
+            if (yield)
+                sceKernelDelayThread(100);
+            if ((reason & ATA_INT_REASON_IO) && !(reason & ATA_INT_REASON_CD) &&
+                !(reason & ATA_INT_REASON_REL) && st >= 0 && (st & ATA_STATUS_DRQ))
+                break;
+        }
+        ataStopTimeout(alarmId);
+        return 0;
+    }
+
+    ataStopTimeout(0);
+    return 0;
+}
 s32 sceAtaAccessDataPortIE(void) { return 0; }
 s32 sceAtaAccessDataPortTS(void) { return 0; }
 s32 sceAtaAccessDataPort(void) { return 0; }
