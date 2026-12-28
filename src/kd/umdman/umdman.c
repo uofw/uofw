@@ -59,6 +59,15 @@ typedef struct {
 } UmdManInsEjectCb;
 
 static UmdManInsEjectCb g_insEjectCb[2];   /* v0xA3A8 */
+
+/*
+ * Impose callback - single registrant, retail globals at v0xA470/A474/A478.
+ * Like the insert/eject registry, the registrant's gp is saved so the
+ * dispatcher can invoke the callback with the registrant module's gp active.
+ */
+static s32    g_imposeCbGp;                /* v0xA470 - registrant's gp */
+static void  *g_imposeCbArg;               /* v0xA474 - user argument */
+static void  *g_imposeCb;                  /* v0xA478 - callback entry point */
 static s32    g_notifyState;               /* v0xA3C8 - gates detect-callback notify masking */
 static SceUID g_driveStatEvf;              /* v0x91C0 - drive-status change event flag */
 static s32    g_cachedPresence;            /* v0xA45C - cached media-presence flag */
@@ -780,15 +789,31 @@ s32 sceUmdMan_driver_57FDAC38(void)
     return 0;
 }
 
-// 0xb49c  0x80d31d5d  TODO: reverse
-s32 sceUmdManRegisterImposeCallBack(void)
+/* 0xb49c  0x80D31D5D - register the single impose callback (saving caller's gp) */
+s32 sceUmdManRegisterImposeCallBack(void *cb, void *cbArg)
 {
+    s32 intr;
+    s32 gp;
+
+    intr = sceKernelCpuSuspendIntr();
+    __asm__ __volatile__ ("move %0, $gp" : "=r" (gp));
+    g_imposeCbGp  = gp;
+    g_imposeCbArg = cbArg;
+    g_imposeCb    = cb;
+    sceKernelCpuResumeIntr(intr);
     return 0;
 }
 
-// 0xb4f4  0x34375db0  TODO: reverse
+/* 0xb4f4  0x34375DB0 - clear the impose callback registration */
 s32 sceUmdManUnRegisterImposeCallBack(void)
 {
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    g_imposeCbGp  = 0;
+    g_imposeCbArg = NULL;
+    g_imposeCb    = NULL;
+    sceKernelCpuResumeIntr(intr);
     return 0;
 }
 
