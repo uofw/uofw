@@ -164,7 +164,7 @@ Data Fields</h2></td></tr>
         </tr>
       </table>
 </div><div class="memdoc">
-<p>DS3 right analog x-axis. Filled with 0 if input source doesn't allow second analog input. </p>
+<p>Right analog stick X-axis offset (0 - 0xFF). Left = 0, Right = 0xFF. Always 0 here: the PSP's built-in controller has a single analog stick (aX/aY), and the internal update routine unconditionally clears rX/rY in this structure. Right-stick input from an external controller is provided only through <a class="el" href="structSceCtrlData2.html">SceCtrlData2</a>. </p>
 
 </div>
 </div>
@@ -179,7 +179,7 @@ Data Fields</h2></td></tr>
         </tr>
       </table>
 </div><div class="memdoc">
-<p>DS3 right analog y-axis. Filled with 0 if input source doesn't allow second analog input. </p>
+<p>Right analog stick Y-axis offset (0 - 0xFF). Up = 0, Down = 0xFF. Always 0 here; see rX. </p>
 
 </div>
 </div>
