@@ -17,6 +17,7 @@
  */
 
 #include <common_imp.h>
+#include <common/hardware.h>
 
 #include <interruptman.h>
 #include <modulemgr_init.h>
@@ -55,6 +56,10 @@ s32 sceDisplayInit(void);
 
 static s32 displaySysEventHandler(s32 eventId, char *eventName, void *param, s32 *result);
 static void setBrightnessInternal(void);
+static s32 readFrameClock(void);
+static s32 waitVblankStartCore(s32 count, s32 allowCallback);
+static s32 waitVblankCore(s32 allowCallback);
+static s32 setPseudoVsyncAlarm(s32 mode);
 
 /* .data - the system-event handler, registered while the driver is resident. */
 SceSysEventHandler g_displaySysEvent = {
@@ -371,24 +376,136 @@ s32 sceDisplayGetFramePerSec(void)
 /* VBLANK / hcount                                                           */
 /* ------------------------------------------------------------------------- */
 
-/* 0x0000229C - TODO: reverse. */
-int sceDisplayAdjustAccumulatedHcount(int arg0)
+/*
+ * 0x00002468
+ *
+ * Sample the frame-sync counters and return how far the scan-out is into the
+ * current frame, expressed in LCD horizontal-line units. The two hardware
+ * counters are read with a debounce (re-read until two successive reads agree)
+ * so a value that updates mid-read is never used; the read is bracketed by an
+ * interrupt-disabled window. The raw difference is masked to 27 bits and
+ * biased by 4, then, once the VBLANK book-keeping has been set up, folded back
+ * into a single frame and (in pseudo-VSYNC mode) into a single field.
+ */
+static s32 readFrameClock(void)
 {
-    (void)arg0;
+    s32 oldIntr;
+    s32 hcount;
+    s32 clock;
+    s32 clk;
+    s32 hcountPerFrame;
+    s32 i;
 
+    oldIntr = sceKernelCpuSuspendIntr();
+    for (i = 1; i < 4; i++) {
+        clock = HW(DISPLAY_SYNC_CLOCK);
+        hcount = HW(DISPLAY_SYNC_HCOUNT);
+        if (HW(DISPLAY_SYNC_HCOUNT) != hcount)
+            continue;
+        if (clock != HW(DISPLAY_SYNC_CLOCK))
+            continue;
+        break;
+    }
+    if (i >= 4) {
+        sceKernelCpuResumeIntr(oldIntr);
+        return SCE_ERROR_KERNEL_ERROR;
+    }
+    sceKernelCpuResumeIntr(oldIntr);
+
+    clk = (((hcount - clock) - 1) & 0x07FFFFFF) + 4;
+    hcountPerFrame = g_vblank.hcountPerFrame;
+    if (g_vblank.isSetup) {
+        if (clk >= hcountPerFrame)
+            clk -= hcountPerFrame;
+        if (g_vblank.pseudoVsyncMode > 0) {
+            s32 halfFrame = hcountPerFrame / 2;
+
+            if (clk > halfFrame)
+                clk = clk - halfFrame - 1;
+        }
+    }
+    return clk;
+}
+
+/* 0x0000229C */
+int sceDisplayAdjustAccumulatedHcount(int hcount)
+{
+    s32 oldIntr;
+    s32 cur;
+    s32 i;
+
+    if (hcount < 0)
+        return SCE_ERROR_INVALID_VALUE;
+
+    oldIntr = sceKernelCpuSuspendIntr();
+    for (i = 1; i < 4; i++) {
+        cur = HW(DISPLAY_SYNC_HCOUNT);
+        if (HW(DISPLAY_SYNC_HCOUNT) == cur)
+            break;
+    }
+    if (i >= 4) {
+        sceKernelCpuResumeIntr(oldIntr);
+        return SCE_ERROR_KERNEL_ERROR;
+    }
+
+    g_vblank.accHcountHigh = hcount;
+    g_vblank.hcountAdjust = hcount - cur;
+    g_vblank.accHcountLow = cur;
+    sceKernelCpuResumeIntr(oldIntr);
     return SCE_ERROR_OK;
 }
 
-/* 0x00002338 - TODO: reverse. */
+/* 0x00002338 */
 int sceDisplayGetAccumulatedHcount(void)
 {
-    return 0;
+    s32 oldIntr;
+    s32 hcount;
+    s32 rel;
+    s32 hcountPerFrame;
+    s32 result;
+    s32 i;
+
+    oldIntr = sceKernelCpuSuspendIntr();
+    for (i = 1; i < 4; i++) {
+        hcount = HW(DISPLAY_SYNC_HCOUNT);
+        if (HW(DISPLAY_SYNC_HCOUNT) == hcount)
+            break;
+    }
+    if (i >= 4) {
+        sceKernelCpuResumeIntr(oldIntr);
+        return SCE_ERROR_KERNEL_ERROR;
+    }
+
+    if (g_vblank.frameRateValid == 0) {
+        result = hcount + g_vblank.hcountAdjust;
+        sceKernelCpuResumeIntr(oldIntr);
+        return result & 0x7FFFFFFF;
+    }
+
+    hcountPerFrame = g_vblank.hcountPerFrame;
+    rel = hcount - g_vblank.accHcountLow;
+    if (rel >= hcountPerFrame) {
+        s32 frames = (rel >= hcountPerFrame * 2) ? (rel / hcountPerFrame) : 1;
+        s32 wholeHcount = frames * hcountPerFrame;
+
+        g_vblank.accHcountLow += wholeHcount;
+        g_vblank.accHcountHigh += frames * 286;
+        rel -= wholeHcount;
+    }
+    result = g_vblank.accHcountHigh + rel * 286 / hcountPerFrame;
+    sceKernelCpuResumeIntr(oldIntr);
+    return result & 0x7FFFFFFF;
 }
 
-/* 0x00002554 - TODO: reverse. */
+/* 0x00002554 */
 int sceDisplayGetCurrentHcount(void)
 {
-    return 0;
+    s32 hcount = readFrameClock();
+
+    if (g_vblank.frameRateValid == 0)
+        return hcount;
+
+    return hcount * 286 / g_vblank.hcountPerFrame;
 }
 
 /* 0x00002788 */
@@ -397,80 +514,212 @@ s32 sceDisplayGetVcount(void)
     return g_vblank.vblankCount & 0x7FFFFFFF;
 }
 
-/* 0x00002798 - TODO: reverse. */
+/* 0x00002798 */
 int sceDisplayIsVblank(void)
 {
-    return 0;
+    return sceDisplayGetCurrentHcount() < 14;
 }
 
-/* 0x000027B8 - TODO: reverse. */
+/* 0x000027B8 */
 s32 sceDisplayGetVblankRest(void)
 {
-    return 0;
+    s32 rest = 14 - sceDisplayGetCurrentHcount();
+
+    return (rest < -1) ? -1 : rest;
 }
 
-/* 0x000027E4 - TODO: reverse (sceDisplay_driver_8475E040). */
+/* 0x000027E4 - sceDisplay_driver_8475E040: lines left before the HSYNC window. */
 s32 sceDisplay_driver_8475E040(void)
 {
-    return SCE_ERROR_OK;
+    s32 rest = g_vblank.hSyncStart - readFrameClock();
+
+    return (rest < -1) ? -1 : rest;
 }
 
-/* 0x0000281C - TODO: reverse. */
+/* 0x0000281C */
 s32 sceDisplayIsVsync(void)
 {
-    return 0;
+    s32 clk = readFrameClock();
+
+    if (clk < g_vblank.hSyncStart)
+        return 0;
+
+    return clk < g_vblank.hSyncStart + g_vblank.vSyncHeight;
 }
 
-/* 0x00002860 - TODO: reverse. */
+/*
+ * 0x00002150
+ *
+ * Block the caller until at least `count` VBLANKs have elapsed by waiting on
+ * the VBLANK event flag. The per-thread KTLS slice keeps a small stack of the
+ * VBLANK counts seen at each nesting level so a wait started from inside a
+ * VBLANK callback still measures its interval from the right starting point.
+ */
+static s32 waitVblankStartCore(s32 count, s32 allowCallback)
+{
+    s32 oldK1;
+    s32 *ktls;
+    s32 level;
+    s32 startCount;
+    s32 lastCount;
+    u32 bits;
+    s32 ret;
+
+    if (count <= 0)
+        return SCE_ERROR_INVALID_VALUE;
+
+    oldK1 = pspShiftK1();
+    if (sceKernelIsIntrContext()) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_KERNEL_CANNOT_BE_CALLED_FROM_INTERRUPT;
+    }
+    ktls = sceKernelGetKTLS(g_vblank.ktlsId);
+    if (ktls == NULL) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_KERNEL_CANNOT_BE_CALLED_FROM_INTERRUPT;
+    }
+
+    lastCount = g_vblank.vblankCount & 0x7FFFFFFF;
+    level = ktls[0];
+    startCount = ktls[level + 1];
+    ktls[0] = level + 1;
+    if (level + 1 < 7)
+        ktls[level + 2] = startCount;
+
+    for (;;) {
+        if (allowCallback)
+            ret = sceKernelWaitEventFlagCB(g_vblank.eventFlagId, 0xFFFFFFFF, SCE_KERNEL_EW_OR, &bits, NULL);
+        else
+            ret = sceKernelWaitEventFlag(g_vblank.eventFlagId, 0xFFFFFFFF, SCE_KERNEL_EW_OR, &bits, NULL);
+        if (ret < 0)
+            break;
+        lastCount = (s32)(bits & 0x7FFFFFFF);
+        if (((u32)(lastCount - startCount) & 0x7FFFFFFF) >= (u32)count)
+            break;
+    }
+
+    level = ktls[0];
+    ktls[level] = lastCount;
+    ktls[0] = level - 1;
+
+    pspSetK1(oldK1);
+    return (ret < 0) ? ret : SCE_ERROR_OK;
+}
+
+/*
+ * 0x00002A74
+ *
+ * Wait for the next VBLANK. If the scan-out is already inside the VBLANK
+ * window this returns immediately after recording the current count; otherwise
+ * it defers to waitVblankStartCore() for a single VBLANK.
+ */
+static s32 waitVblankCore(s32 allowCallback)
+{
+    s32 oldK1;
+    s32 result;
+
+    oldK1 = pspShiftK1();
+    if (sceDisplayGetCurrentHcount() >= 14) {
+        result = waitVblankStartCore(1, allowCallback);
+    } else {
+        s32 *ktls = sceKernelGetKTLS(g_vblank.ktlsId);
+
+        result = 1;
+        if (ktls != NULL) {
+            s32 level = ktls[0];
+
+            if (level < 7)
+                ktls[level + 1] = g_vblank.vblankCount & 0x7FFFFFFF;
+        }
+    }
+    pspSetK1(oldK1);
+    return result;
+}
+
+/* 0x00002860 */
 s32 sceDisplayWaitVblank(void)
 {
-    return SCE_ERROR_OK;
+    return waitVblankCore(0);
 }
 
-/* 0x0000287C - TODO: reverse. */
+/* 0x0000287C */
 s32 sceDisplayWaitVblankCB(void)
 {
-    return SCE_ERROR_OK;
+    return waitVblankCore(1);
 }
 
-/* 0x00002898 - TODO: reverse. */
+/* 0x00002898 */
 int sceDisplayWaitVblankStart(void)
 {
-    return SCE_ERROR_OK;
+    return waitVblankStartCore(1, 0);
 }
 
-/* 0x000028B8 - TODO: reverse. */
+/* 0x000028B8 */
 s32 sceDisplayWaitVblankStartCB(void)
 {
-    return SCE_ERROR_OK;
+    return waitVblankStartCore(1, 1);
 }
 
-/* 0x000028D8 - TODO: reverse (sceDisplay_driver_A70066A1). */
+/* 0x000028D8 - sceDisplay_driver_A70066A1 */
 s32 sceDisplayWaitVblankStartMulti(s32 count)
 {
-    (void)count;
-
-    return SCE_ERROR_OK;
+    return waitVblankStartCore(count, 0);
 }
 
-/* 0x000028F4 - TODO: reverse (sceDisplay_driver_113958AE). */
+/* 0x000028F4 - sceDisplay_driver_113958AE */
 s32 sceDisplayWaitVblankStartMultiCB(s32 count)
 {
-    (void)count;
-
-    return SCE_ERROR_OK;
+    return waitVblankStartCore(count, 1);
 }
 
-/* 0x00002910 - TODO: reverse (sceDisplay_driver_CE8A328E). */
+/* 0x00002910 - sceDisplay_driver_CE8A328E: scan-out position in 286-line units. */
 int sceDisplay_driver_CE8A328E(void)
 {
+    s32 clk = readFrameClock();
+
+    if (g_vblank.hcountPerFrame == 286)
+        return clk;
+
+    return clk * 286 / g_vblank.hcountPerFrame;
+}
+
+/*
+ * 0x00002B14
+ *
+ * Arm or disarm APB timer 2, which drives the pseudo-VSYNC field interrupt
+ * used when the panel exposes no real VSYNC. A negative mode tears the timer
+ * down; otherwise the timer is clocked, loaded and its interrupt enabled.
+ */
+static s32 setPseudoVsyncAlarm(s32 mode)
+{
+    s32 oldIntr = sceKernelCpuSuspendIntr();
+
+    if (mode >= 0) {
+        sceSysregApbTimerClkDisable(2);
+        sceSysregApbTimerClkSelect(2, 4);
+        sceSysregApbTimerClkEnable(2);
+        HW(DISPLAY_PSEUDO_TIMER + 0x00) = 2212;
+        HW(DISPLAY_PSEUDO_TIMER + 0x1C) = 1;
+        HW(DISPLAY_PSEUDO_TIMER + 0x04) = 0;
+        HW(DISPLAY_PSEUDO_TIMER + 0x10) = mode;
+        HW(DISPLAY_PSEUDO_TIMER + 0x24) = 1;
+        sceKernelEnableIntr(50);
+    } else {
+        HW(DISPLAY_PSEUDO_TIMER + 0x00) = 0;
+        HW(DISPLAY_PSEUDO_TIMER + 0x1C) = 1;
+        sceKernelDisableIntr(50);
+        sceSysregApbTimerClkDisable(2);
+    }
+    sceKernelCpuResumeIntr(oldIntr);
     return SCE_ERROR_OK;
 }
 
-/* 0x0000295C - TODO: reverse. */
+/* 0x0000295C */
 s32 sceDisplaySetPseudoVsync(s32 mode)
 {
-    (void)mode;
+    g_vblank.pseudoVsyncMode = mode;
+    if (g_vblank.isSetup)
+        setPseudoVsyncAlarm(mode);
 
     return SCE_ERROR_OK;
 }

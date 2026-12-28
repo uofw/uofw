@@ -103,6 +103,21 @@ typedef struct {
     SceUID eventFlagId; // 0x38
 } SceDisplayVblank;
 
+/* ----- Display-controller MMIO registers (accessed through HW()). ----- */
+
+/*
+ * Frame-sync counter block. Two free-running counters are sampled (with a
+ * debounce read) to work out how far into the current frame the scan-out is.
+ */
+#define DISPLAY_SYNC_HCOUNT     0xBE740004
+#define DISPLAY_SYNC_CLOCK      0xBE740008
+
+/*
+ * APB timer 2. Programmed as the pseudo-VSYNC source: it raises interrupt 50
+ * once per simulated field when the LCD has no real VSYNC line.
+ */
+#define DISPLAY_PSEUDO_TIMER    0xBE780000
+
 /* ----- Hardware-driver imports lacking a uOFW header. ----- */
 
 /* scePwm_driver */
