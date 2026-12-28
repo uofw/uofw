@@ -43,7 +43,12 @@ typedef struct {
  */
 typedef struct {
     SceDisplayFbCmd fbCmd[4]; // 0x00
-    u8 reserved0x50[16]; // 0x50 framebuffer programming scratch
+    /* Shadow of the last framebuffer-programming request handed to the
+     * hardware by programFrameBufToHw(). */
+    s32 progWidth; // 0x50
+    s32 progHeight; // 0x54
+    s32 progSync; // 0x58
+    s32 progPixelFormat; // 0x5C
     s32 initState; // 0x60
     s8 apitype; // 0x64 application/foreground level (foreground when == 2)
     s8 isHomebrew; // 0x65
@@ -137,11 +142,15 @@ s32 scePwm_driver_B99A9B50(s32 timer);
 s32 sceLcdc_driver_2D80BB2E(s32 *pHSyncStart, s32 *pVSyncHeight, s32 arg2, s32 *pFrameClock, s32 *pHcountPerFrame);
 s32 sceLcdc_driver_9D4FB8B1(void);
 s32 sceLcdc_driver_BAF165CE(s32 modeIndex, s32 width, s32 height, s32 arg3);
-s32 sceLcdc_driver_E9DBD35F(s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
+/* The LCDC/DMACPLUS framebuffer-program argument layouts are inferred from the
+ * retail register usage in programFrameBufToHw(). */
+s32 sceLcdc_driver_E9DBD35F(s32 topAddr, s32 width, s32 height, s32 pixelFormat);
 
 /* sceDmacplus_driver */
-s32 sceDmacplus_driver_88ACB6F1(s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
+s32 sceDmacplus_driver_33CD36DD(s32 arg0, s32 *pReg0, s32 *pReg1);
+s32 sceDmacplus_driver_88ACB6F1(s32 width, s32 sync, s32 pixelFormat);
 s32 sceDmacplus_driver_A3AA8D00(s32 arg0);
+s32 sceDmacplus_driver_CCCF6069(s32 arg0);
 s32 sceDmacplus_driver_E9B746F9(void);
 s32 sceDmacplus_driver_ED849260(void);
 

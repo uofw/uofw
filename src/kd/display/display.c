@@ -28,6 +28,7 @@
 #include <sysmem_utils_kernel.h>
 #include <threadman_kernel.h>
 #include <lowio_gpio.h>
+#include <ge_kernel.h>
 
 #include <display.h>
 
@@ -66,6 +67,9 @@ static s32 frameClockReset(s32 resumeOnly);
 static void resetApbTimer1(void);
 static s32 readLcdcTimings(void);
 static s32 suspendFrameClock(void);
+static s32 programFrameBufToHw(s32 topAddr, s32 width, s32 height, s32 sync, s32 pixelFormat);
+s32 sceDisplayEnd(void);
+s32 sceDisplay_driver_3E17FE8D(s32 slot, s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
 
 s32 sceDisplayGetFrameBuf(void **topAddr, s32 *bufferWidth, s32 *pixelFormat, s32 sync);
 
@@ -98,13 +102,258 @@ s32 module_start(SceSize args, void *argp)
     return sceDisplayInit() < 0;
 }
 
-/* 0x00000000 - TODO: reverse (suspend/teardown path). */
+/*
+ * 0x00000000
+ *
+ * Firmware-reboot teardown. Depending on the active panel mode, the running
+ * application type and the hardware model, it decides which DMACPLUS display
+ * engine is live (engineSel) and whether the framebuffer must be preserved
+ * across the reboot (geomSel), then either clears the display slots, hands the
+ * framebuffer off to the next firmware, or copies it into eDRAM and rebinds the
+ * controller to that copy. Every path ends by resuming interrupts and calling
+ * sceDisplayEnd().
+ */
 s32 module_reboot_before(SceSize args, void *argp)
 {
+    SceDisplay *ctx = &g_display;
+    s32 oldIntr;
+    s32 engineSel = 0; /* which DMACPLUS display engine is active (0..3) */
+    s32 geomSel = 0;   /* framebuffer-preservation geometry (0..2) */
+    s32 mode;
+    s32 fbIndex = 0;
+    s32 edramAddr;
+    s32 cfb;
+    s32 ccc;
+    s32 reg0 = 0;
+    s32 reg1 = 0;
+    s32 i;
+    s32 lineBytes;
+    s32 srcStride;
+    s32 destStride;
+    s32 pixCode;
+    s32 (*sm1op)(s32);
+
     (void)args;
     (void)argp;
 
-    sceKernelUnregisterSysEventHandler(&g_displaySysEvent);
+    oldIntr = sceKernelCpuSuspendIntr();
+    if (ctx->holdMode != 0) {
+        geomSel = 1;
+        engineSel = 1;
+    }
+    mode = ctx->mode;
+    if (mode == 0x6D1 || mode == 0 || mode == 2001 || mode == 722
+        || mode == 978 || mode == 738)
+        goto L414;
+
+    if (sceKernelApplicationType() == 256) {
+        mode = ctx->mode;
+        geomSel = 2;
+        engineSel = 1;
+        if ((u32)(mode - 465) < 2)
+            goto Lsetup;
+        /* fall through to the foreground-type probe */
+    }
+    if (sceKernelApplicationType() == 768)
+        goto L3a8;
+    geomSel = 0;
+    engineSel = 0;
+    goto Lsetup;
+
+L3a8:
+    ccc = sceDmacplus_driver_CCCF6069(0);
+    if (ccc == 0) {
+        geomSel = 2;
+        engineSel = 1;
+        goto Lsetup;
+    }
+    ccc = sceDmacplus_driver_CCCF6069(0);
+    geomSel = 0;
+    if (((ccc >> 23) & 0x3F) != 8) {
+        engineSel = 0;
+        goto Lsetup;
+    }
+    if (((53 >> ((ccc >> 29) & 7)) & 1) == 0) {
+        engineSel = 0;
+        goto Lsetup;
+    }
+    geomSel = 2;
+    engineSel = 1;
+    goto Lsetup;
+
+L414:
+    ccc = sceDmacplus_driver_CCCF6069(mode);
+    cfb = (s32)ctx->fbCmd[2].curFrameBuf;
+    if (cfb == ccc)
+        goto L4c0;
+    if (ccc == 0) {
+        geomSel = 0;
+        engineSel = 0;
+        goto Lsetup;
+    }
+    if (ctx->holdMode != 2) {
+        engineSel = 0;
+        goto Lsetup;
+    }
+    geomSel = 0;
+    if (((ccc >> 23) & 0x3F) == 8) {
+        if (((53 >> ((ccc >> 29) & 7)) & 1) != 0)
+            goto L458; /* engineSel stays as the hold-mode default */
+    }
+    engineSel = 2;
+L458:
+    if (sceKernelGetModel() != 0)
+        goto Lsetup;
+    mode = ctx->mode;
+    if (mode == 722 || mode == 978) {
+        engineSel = 0;
+        goto Lsetup;
+    }
+    if (mode != 738)
+        goto Lsetup;
+    engineSel = 0;
+    goto Lsetup;
+
+L4c0:
+    if (((cfb >> 23) & 0x3F) != 8) {
+        geomSel = 0;
+        engineSel = 0;
+        goto Lsetup;
+    }
+    if (((53 >> ((cfb >> 29) & 7)) & 1) != 0)
+        goto Lsetup;
+    geomSel = 0;
+    engineSel = 0;
+    goto Lsetup;
+
+Lsetup:
+    if (engineSel == 0 || engineSel == 3) {
+        for (i = 0; i < 4; i++)
+            sceDisplay_driver_3E17FE8D(i, 0, 0, 3, 1);
+        sceKernelCpuResumeIntr(oldIntr);
+        sceDisplayWaitVblankStart();
+        oldIntr = sceKernelCpuSuspendIntr();
+        sceDmacplus_driver_A3AA8D00(0);
+    }
+    if (engineSel != 0)
+        goto L1bc;
+
+    /* engineSel == 0: reprogram the framebuffer for the mode we keep. */
+    if (ctx->endRequested == 0) {
+        fbIndex = ctx->newModeIndex;
+        goto L168;
+    }
+    mode = ctx->mode;
+    if (mode == 0) {
+        fbIndex = ctx->newModeIndex;
+        goto L168;
+    }
+    if (mode == 0x6D1 || mode == 2001 || mode == 722 || mode == 978
+        || mode == 738) {
+        fbIndex = ctx->newModeIndex;
+        goto L168;
+    }
+    fbIndex = 0;
+L168:
+    if (sceKernelGetModel() != 0)
+        goto L18c;
+    if (ctx->holdMode == 2)
+        fbIndex = 0;
+L18c:
+    programFrameBufToHw(fbIndex, 480, 272, 0, 3);
+    if (ctx->sm1Operations != NULL && fbIndex == 0) {
+        sm1op = *(s32 (**)(s32))((u8 *)ctx->sm1Operations + 0x24);
+        sm1op(3);
+    }
+
+L1bc:
+    edramAddr = sceGeEdramGetAddr();
+    if (geomSel == 0) {
+        s32 hw = sceGeEdramGetHwSize();
+        sceGeEdramSetSize(hw);
+        sceGeEdramSetAddrTranslation(1024);
+        sceKernelMemset32((void *)edramAddr, 0, hw);
+        sceKernelDcacheWritebackAll();
+        sceGeEdramSetSize(0x200000);
+    } else if (geomSel == 1) {
+        edramAddr += 0x1E0000;
+        sceKernelMemset32((void *)edramAddr, 0, 0x20000);
+        sceKernelDcacheWritebackAll();
+    }
+
+    if (engineSel == 0 || engineSel == 3) {
+        sceKernelDisableSubIntr(SCE_VBLANK_INT, 0x12);
+        sceDmacplus_driver_A3AA8D00(edramAddr);
+        goto Ldone;
+    }
+    if (engineSel != 2)
+        goto Ldone; /* engineSel == 1: nothing more to tear down */
+
+    /* engineSel == 2: snapshot the live framebuffer into eDRAM. */
+    sceDmacplus_driver_33CD36DD(0, &reg0, &reg1);
+    ccc = sceDmacplus_driver_CCCF6069(0);
+    edramAddr = sceGeEdramGetAddr();
+    if (reg1 != 0) {
+        lineBytes = 960;
+        destStride = 1024;
+        srcStride = reg0 << 1;
+    } else {
+        lineBytes = 1920;
+        destStride = 2048;
+        srcStride = reg0 << 2;
+    }
+    {
+        s32 src = ccc;
+        s32 dst = edramAddr;
+        for (i = 271; i >= 0; i--) {
+            memcpy((void *)dst, (void *)src, lineBytes);
+            src += srcStride;
+            dst += destStride;
+        }
+    }
+    sceKernelDcacheWritebackAll();
+    edramAddr = sceGeEdramGetAddr();
+    if ((u32)reg1 < 4)
+        pixCode = (147 >> (reg1 * 2)) & 3;
+    else
+        pixCode = (s32)0x80000108;
+    sceDisplay_driver_3E17FE8D(0, edramAddr, 512, pixCode, 1);
+    sceKernelCpuResumeIntr(oldIntr);
+    sceDisplayWaitVblankStart();
+    oldIntr = sceKernelCpuSuspendIntr();
+
+Ldone:
+    sceKernelCpuResumeIntr(oldIntr);
+    sceDisplayEnd();
+    return SCE_ERROR_OK;
+}
+
+/*
+ * 0x00001378
+ *
+ * Push one framebuffer configuration straight to the hardware: translate the
+ * pixel format to the LCDC code, remember the request in the driver context,
+ * then program the LCDC and DMACPLUS. Used by the reboot and resume paths that
+ * bypass the usual VBLANK-deferred command queue.
+ */
+static s32 programFrameBufToHw(s32 topAddr, s32 width, s32 height, s32 sync, s32 pixelFormat)
+{
+    s32 lcdcPixfmt;
+
+    if ((u32)pixelFormat < 4)
+        lcdcPixfmt = (57 >> (pixelFormat * 2)) & 3;
+    else
+        lcdcPixfmt = (s32)0x80000108;
+
+    g_display.progWidth = width;
+    g_display.progHeight = height;
+    g_display.progSync = sync;
+    g_display.progPixelFormat = pixelFormat;
+
+    sceLcdc_driver_E9DBD35F(topAddr, width, height, lcdcPixfmt);
+    sceDmacplus_driver_E9B746F9();
+    sceDmacplus_driver_88ACB6F1(width, sync, lcdcPixfmt);
+    sceDmacplus_driver_ED849260();
     return SCE_ERROR_OK;
 }
 
