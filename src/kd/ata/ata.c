@@ -30,13 +30,16 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define ATA_HW_BASE             0xBD700000
 #define ATA_AHB_BASE            0xBD600000
 
+#define ATA_REG_DATA            0x00    /* 16-bit PIO data port                  */
 #define ATA_REG_ERROR           0x01    /* error register (read)                 */
 #define ATA_REG_INT_REASON      0x02    /* ATAPI interrupt reason (sector count) */
 #define ATA_REG_DEVICE          0x06    /* device / head select                  */
 #define ATA_REG_STATUS          0x07    /* primary command / status register     */
+#define ATA_REG_DATA_RESET      0x08    /* UMD data-port reset strobe            */
 #define ATA_REG_ALT_STATUS      0x0E    /* alternate status / device control     */
 
 #define ATA_HW8(off)            (*(volatile u8 *)(ATA_HW_BASE + (off)))
+#define ATA_HW16(off)           (*(volatile u16 *)(ATA_HW_BASE + (off)))
 
 /*
  * AHB-side host-controller registers (32-bit) based at 0xBD600000. These drive
@@ -1099,22 +1102,191 @@ s32 sceAtaCheckXferReadyIE(s32 device, s32 waitMode, s32 xferKind)
     ataStopTimeout(0);
     return 0;
 }
-s32 sceAtaAccessDataPortIE(SceAtaCtx *ctx, s32 mode, s32 subMode, s32 lenBytes)
+/*
+ * PIO data-port movers. @p sel picks the active descriptor: 1 = desc1 (the
+ * buffer pointer is advanced only in a local register, so the descriptor is
+ * left untouched), 2 = desc2 (the descriptor's buffer pointer is advanced as
+ * data moves). @p count is the byte count for this chunk; it must be even and
+ * positive. Transfers are 16 bits wide at the data port.
+ */
+
+/** Read a chunk from the data port into the selected descriptor's buffer. */
+static s32 ataPioReadData(SceAtaCtx *ctx, s32 sel, s32 count)
 {
-    (void)ctx; (void)mode; (void)subMode; (void)lenBytes;
+    s32 n;
+
+    if (ctx == NULL)
+        return 0x80010016;
+    if ((count & 1) || count <= 0)
+        return 0x8021101A;
+
+    if (sel == 1) {
+        u16 *buf;
+
+        if (ctx->desc1 == NULL || ctx->desc1->buf == NULL)
+            return 0x8021100D;
+        buf = (u16 *)ctx->desc1->buf;
+        for (n = count / 2; n > 0; n--)
+            *buf++ = ATA_HW16(ATA_REG_DATA);
+        return 0;
+    }
+    if (sel == 2) {
+        if (ctx->desc2 == NULL || ctx->desc2->buf == NULL)
+            return 0x8021100F;
+        n = count / 2;
+        if (n <= 0)
+            return 0;
+        for (;;) {
+            *(u16 *)ctx->desc2->buf = ATA_HW16(ATA_REG_DATA);
+            if (--n == 0)
+                break;
+            ctx->desc2->buf = (u8 *)ctx->desc2->buf + 2;
+        }
+        return 0;
+    }
     return 0;
 }
 
+/** Write a chunk from the selected descriptor's buffer to the data port. */
+static s32 ataPioWriteData(SceAtaCtx *ctx, s32 sel, s32 count)
+{
+    s32 n;
+
+    if (ctx == NULL)
+        return 0x80010016;
+    if ((count & 1) || count <= 0)
+        return 0x8021101A;
+
+    if (sel == 1) {
+        u16 *buf;
+
+        if (ctx->desc1 == NULL || ctx->desc1->buf == NULL)
+            return 0x80211008;
+        buf = (u16 *)ctx->desc1->buf;
+        for (n = count / 2; n > 0; n--)
+            ATA_HW16(ATA_REG_DATA) = *buf++;
+
+        if (sceAtaIsUmdDrive())
+            ATA_HW8(ATA_REG_DATA_RESET) = 0;
+        if (ATA_HW8(ATA_REG_ALT_STATUS) & ATA_STATUS_ERR)
+            return 0x8021100D;
+        return 0;
+    }
+    if (sel == 2) {
+        if (ctx->desc2 == NULL || ctx->desc2->buf == NULL)
+            return 0x80211009;
+        for (n = count / 2; n > 0; n--) {
+            ATA_HW16(ATA_REG_DATA) = *(u16 *)ctx->desc2->buf;
+            ctx->desc2->buf = (u8 *)ctx->desc2->buf + 2;
+        }
+
+        if (sceAtaIsUmdDrive())
+            ATA_HW8(ATA_REG_DATA_RESET) = 0;
+        if (ATA_HW8(ATA_REG_ALT_STATUS) & ATA_STATUS_ERR)
+            return 0x8021100F;
+        return 0;
+    }
+    return 0;
+}
+
+/*
+ * Common data-port transfer orchestrator for sceAtaAccessDataPort and its
+ * variants. @p mode selects direction (2 = read, 4 = write, 128 = single
+ * locked write); @p subMode picks the descriptor (and is the wait mode handed
+ * to the transfer-ready poll); @p lenBytes is the total length. When @p ie is
+ * set the interrupt-enabled transfer-ready poll and bus-busy wait are used and
+ * the busy drain is delegated to them, otherwise the polled variants are used
+ * with an escalating back-off drain.
+ */
+static s32 ataAccessDataPort(SceAtaCtx *ctx, s32 mode, s32 subMode,
+    s32 lenBytes, s32 ie)
+{
+    s32 (*mover)(SceAtaCtx *, s32, s32);
+    s32 transferred;
+    s32 r;
+
+    if (ctx == NULL)
+        return 0x80010016;
+
+    if (mode == 2) {
+        mover = ataPioReadData;
+    } else if (mode == 4) {
+        mover = ataPioWriteData;
+    } else if (mode == 128) {
+        s32 intr = sceKernelCpuSuspendIntr();
+
+        r = ataPioWriteData(ctx, subMode, lenBytes);
+        sceKernelCpuResumeIntr(intr);
+        return r;
+    } else {
+        return 0x80211006;
+    }
+
+    for (transferred = 0; transferred < lenBytes; ) {
+        s32 chunk;
+
+        r = ie ? sceAtaCheckXferReadyIE(ctx->device, subMode, mode)
+               : sceAtaCheckXferReady(ctx->device, subMode, mode);
+        if (r != 0)
+            return r;
+
+        chunk = ctx->chunk;
+        if (chunk > lenBytes - transferred)
+            chunk = lenBytes - transferred;
+
+        r = mover(ctx, subMode, chunk);
+        if (r != 0)
+            return r;
+
+        transferred += chunk;
+    }
+
+    if (ie) {
+        r = sceAtaWaitBusBusyIE();
+        if (r != 0)
+            return r;
+        (void)ATA_HW8(ATA_REG_ALT_STATUS);
+        if (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR)
+            return 0x8021100F;
+        return sceAtaWaitBusBusyIE();
+    } else {
+        s32 iter;
+
+        for (iter = 0; iter < 500; iter++) {
+            s8 st = (s8)ATA_HW8(ATA_REG_ALT_STATUS);
+            s32 idx;
+
+            if (st >= 0)                        /* BSY clear */
+                break;
+            idx = iter / 15;
+            sceKernelDelayThread(idx < 14 ? g_ataBusyDelay[idx] : 100000);
+        }
+        if (iter >= 500) {
+            (void)ATA_HW8(ATA_REG_ALT_STATUS);
+            return SCE_ERROR_ERRNO_ETIMEDOUT;
+        }
+        (void)ATA_HW8(ATA_REG_ALT_STATUS);
+        if (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR)
+            return 0x8021100F;
+        sceAtaWaitBusBusy2();
+        return 0;
+    }
+}
+
+s32 sceAtaAccessDataPortIE(SceAtaCtx *ctx, s32 mode, s32 subMode, s32 lenBytes)
+{
+    return ataAccessDataPort(ctx, mode, subMode, lenBytes, 1);
+}
+
+/* The retail base and TS entry points are byte-for-byte identical. */
 s32 sceAtaAccessDataPortTS(SceAtaCtx *ctx, s32 mode, s32 subMode, s32 lenBytes)
 {
-    (void)ctx; (void)mode; (void)subMode; (void)lenBytes;
-    return 0;
+    return ataAccessDataPort(ctx, mode, subMode, lenBytes, 0);
 }
 
 s32 sceAtaAccessDataPort(SceAtaCtx *ctx, s32 mode, s32 subMode, s32 lenBytes)
 {
-    (void)ctx; (void)mode; (void)subMode; (void)lenBytes;
-    return 0;
+    return ataAccessDataPort(ctx, mode, subMode, lenBytes, 0);
 }
 /**
  * Probe the controller's data/status mirror for an ATAPI device signature and,
