@@ -255,10 +255,13 @@ s32 sceRtcTickAddMonths(u64 *destTick, const u64 *srcTick, int numMonths);
 s32 sceRtcTickAddYears(u64 *destTick, const u64 *srcTick, int numYears);
 
 //s32 sceRtcSetTime_t(pspTime* date, const time_t time);
-//s32 sceRtcGetTime_t(const pspTime* date, time_t *time);
+s32 sceRtcGetTime_t(const pspTime *date, u32 *time);
+s32 sceRtcGetTime64_t(const pspTime *date, u64 *time);
+s32 sceRtcSetTime_t(pspTime *date, u32 time);
+s32 sceRtcSetTime64_t(pspTime *date, u64 time);
 s32 sceRtcSetDosTime(pspTime *date, u32 dosTime);
-s32 sceRtcGetDosTime(pspTime *date, u32 dosTime);
-s32 sceRtcSetWin32FileTime(pspTime *date, u64 *win32Time);
+s32 sceRtcGetDosTime(pspTime *date, u32 *dosTime);
+s32 sceRtcSetWin32FileTime(pspTime *date, u64 win32Time);
 s32 sceRtcGetWin32FileTime(pspTime *date, u64 *win32Time);
 
 s32 sceRtcParseDateTime(u64 *destTick, const char *dateString);

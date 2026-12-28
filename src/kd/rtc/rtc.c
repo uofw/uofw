@@ -33,6 +33,12 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define RTC_DEFAULT_TICK_LO  0xB3A14000
 #define RTC_DEFAULT_TICK_HI  0x00DDDEF8
 
+/* Ticks between the RTC epoch (0001-01-01) and the Unix epoch (1970-01-01):
+   62135596800 seconds * 1000000 microseconds. */
+#define RTC_UNIX_EPOCH_TICKS   0x00DCBFFEFF2BC000ULL
+/* Ticks between the RTC epoch and the Win32 FILETIME epoch (1601-01-01). */
+#define RTC_WIN32_EPOCH_TICKS  0x00B36168B6A58000ULL
+
 static s32 secondaryCallback(s32 eventId, char *eventName, void *param, s32 *result);
 s32 sceRtc_driver_852255B8(void);
 s32 sceRtcSetCurrentTick(const u64 *tick);
@@ -1302,32 +1308,180 @@ s32 sceRtcCheckValid(const pspTime *date)
     return SCE_ERROR_OK;
 }
 
+/**
+ * Convert a date to a packed MS-DOS date/time.
+ *
+ * The result is (dosDate << 16) | dosTime, with
+ * dosDate = ((year - 1980) << 9) | (month << 5) | day and
+ * dosTime = (hour << 11) | (minutes << 5) | (seconds / 2).
+ *
+ * @param date    The date to convert (year must be 1980..2107).
+ * @param dosTime Receives the packed value.
+ *
+ * @return SCE_ERROR_OK, SCE_ERROR_PRIV_REQUIRED on a bad pointer, or -1 if the
+ *         year is out of the representable 1980..2107 range (in which case
+ *         @p dosTime is set to 0 or to the saturated maximum).
+ */
 // Subroutine sceRtc_36075567 - Address 0x00001938 - Aliases: sceRtc_driver_A4A5BF1B
 // Exported in sceRtc
 // Exported in sceRtc_driver
-s32 sceRtcGetDosTime(pspTime *date, u32 dosTime)
+s32 sceRtcGetDosTime(pspTime *date, u32 *dosTime)
 {
-    (void)date;
-    (void)dosTime;
+    s32 oldK1 = pspShiftK1();
+    u32 year;
+
+    if (!pspK1PtrOk(date) || !pspK1PtrOk(dosTime)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    year = date->year;
+    if (year < 1980) {
+        if (dosTime != NULL)
+            *dosTime = 0;
+        pspSetK1(oldK1);
+        return -1;
+    }
+    if (year >= 2108) {
+        if (dosTime != NULL)
+            *dosTime = 0xFF9FBF7D;       /* saturated 2107-12-31 23:59:58 */
+        pspSetK1(oldK1);
+        return -1;
+    }
+
+    if (dosTime != NULL) {
+        u32 dosDate = (((year - 1980) & 0x7F) << 9)
+                    | ((u32)(date->month & 0xF) << 5)
+                    | (date->day & 0x1F);
+        u32 dosTm   = ((u32)(date->hour & 0x1F) << 11)
+                    | ((u32)(date->minutes & 0x3F) << 5)
+                    | ((date->seconds >> 1) & 0x1F);
+        *dosTime = (dosDate << 16) | dosTm;
+    }
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
+/**
+ * Convert a date to a Win32 FILETIME (100-ns intervals since 1601-01-01).
+ *
+ * @param date      The date to convert.
+ * @param win32Time Receives the FILETIME value.
+ *
+ * @return SCE_ERROR_OK, SCE_ERROR_PRIV_REQUIRED on a bad pointer, or
+ *         SCE_ERROR_INVALID_VALUE when @p date precedes 1601 (then
+ *         @p win32Time is set to 0).
+ */
+// Subroutine sceRtc_CF561893 - Address 0x00001A14
+// Exported in sceRtc
+s32 sceRtcGetWin32FileTime(pspTime *date, u64 *win32Time)
+{
+    s32 oldK1 = pspShiftK1();
+    u64 tick;
+
+    if (!pspK1PtrOk(date) || !pspK1PtrOk(win32Time)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    sceRtcGetTick(date, &tick);
+    if (tick < RTC_WIN32_EPOCH_TICKS) {
+        if (win32Time != NULL)
+            *win32Time = 0;
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_VALUE;
+    }
+
+    if (win32Time != NULL)
+        *win32Time = (tick - RTC_WIN32_EPOCH_TICKS) * 10;
+
+    pspSetK1(oldK1);
+    return SCE_ERROR_OK;
+}
+
+/**
+ * Convert a date to a 64-bit Unix time (seconds since 1970-01-01).
+ *
+ * @param date The date to convert.
+ * @param time Receives the seconds count.
+ *
+ * @return SCE_ERROR_OK, SCE_ERROR_PRIV_REQUIRED on a bad pointer, or
+ *         SCE_ERROR_INVALID_VALUE when @p date precedes the Unix epoch (then
+ *         @p time is set to 0).
+ */
 // Subroutine sceRtc_E1C93E47 - Address 0x00001B34 - Aliases: sceRtc_driver_94225550
 // Exported in sceRtc
 // Exported in sceRtc_driver
-s32 sceRtcGetTime64_t(void)
+s32 sceRtcGetTime64_t(const pspTime *date, u64 *time)
 {
+    s32 oldK1 = pspShiftK1();
+    u64 tick;
+
+    if (!pspK1PtrOk(date) || !pspK1PtrOk(time)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    sceRtcGetTick(date, &tick);
+    if (tick < RTC_UNIX_EPOCH_TICKS) {
+        if (time != NULL)
+            *time = 0;
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_VALUE;
+    }
+
+    if (time != NULL)
+        *time = (tick - RTC_UNIX_EPOCH_TICKS) / TICKS_PER_SECOND;
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
+/**
+ * Convert a date to a 32-bit Unix time (seconds since 1970-01-01).
+ *
+ * @param date The date to convert.
+ * @param time Receives the seconds count.
+ *
+ * @return SCE_ERROR_OK, SCE_ERROR_PRIV_REQUIRED on a bad pointer, or
+ *         SCE_ERROR_INVALID_VALUE when @p date is out of the representable
+ *         1970..2038 range (then @p time is clamped to 0 or INT_MAX).
+ */
 // Subroutine sceRtc_27C4594C - Address 0x00001C3C - Aliases: sceRtc_driver_E86D8FC0
 // Exported in sceRtc
 // Exported in sceRtc_driver
-//s32 sceRtcGetTime_t(const pspTime *date, time_t *time) {
-//    (void)date;
-//    (void)time;
-//    return SCE_ERROR_OK;
-//}
+s32 sceRtcGetTime_t(const pspTime *date, u32 *time)
+{
+    s32 oldK1 = pspShiftK1();
+    u64 tick;
+
+    if (!pspK1PtrOk(date) || !pspK1PtrOk(time)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    sceRtcGetTick(date, &tick);
+    if (tick < RTC_UNIX_EPOCH_TICKS) {
+        if (time != NULL)
+            *time = 0;
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_VALUE;
+    }
+    /* epoch + INT_MAX seconds, i.e. 2038-01-19 03:14:07 */
+    if (tick > 0x00E4611EFF2BBFFFULL) {
+        if (time != NULL)
+            *time = 0x7FFFFFFF;
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_VALUE;
+    }
+
+    if (time != NULL)
+        *time = (u32)((tick - RTC_UNIX_EPOCH_TICKS) / TICKS_PER_SECOND);
+
+    pspSetK1(oldK1);
+    return SCE_ERROR_OK;
+}
 
 /**
  * Convert a tick to a broken-down date.
@@ -1576,31 +1730,67 @@ s32 sceRtcGetDayOfWeek(int year, int month, int day)
             + yearAdj + yearAdj / 4 - yearAdj / 100 + yearAdj / 400) % 7;
 }
 
+/**
+ * Fill a date from a packed MS-DOS date/time (inverse of ::sceRtcGetDosTime).
+ *
+ * @param date    Receives the unpacked date (microseconds set to 0).
+ * @param dosTime The packed MS-DOS value.
+ *
+ * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED on a bad @p date pointer.
+ */
 // Subroutine sceRtc_F006F264 - Address 0x000025D4 - Aliases: sceRtc_driver_74772CCC
 // Exported in sceRtc
 // Exported in sceRtc_driver
-/*
-s32 sceRtcSetDosTime(pspTime *date, u32 dosTime) {
-    (void)date;
-    (void)dosTime;
+s32 sceRtcSetDosTime(pspTime *date, u32 dosTime)
+{
+    s32 oldK1 = pspShiftK1();
+    u32 dosDate = dosTime >> 16;
+    u32 dosTm   = dosTime & 0xFFFF;
+
+    if (!pspK1PtrOk(date)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    date->year        = (u16)((dosDate >> 9) + 1980);
+    date->month       = (u16)((dosDate >> 5) & 0xF);
+    date->day         = (u16)(dosDate & 0x1F);
+    date->hour        = (u16)(dosTm >> 11);
+    date->minutes     = (u16)((dosTm >> 5) & 0x3F);
+    date->seconds     = (u16)((dosTm & 0x1F) << 1);
+    date->microseconds = 0;
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
-*/
 
+/**
+ * Fill a date from a Win32 FILETIME (100-ns intervals since 1601-01-01).
+ *
+ * @param date      Receives the converted date.
+ * @param win32Time The FILETIME value.
+ *
+ * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED on a bad @p date pointer.
+ */
 // Subroutine sceRtc_7ACE4C04 - Address 0x00002638 - Aliases: sceRtc_driver_CEF8FE8E
 // Exported in sceRtc
 // Exported in sceRtc_driver
-/*
-s32 sceRtcSetWin32FileTime(pspTime *date, u64 *win32Time) {
-    (void)date;
-    (void)win32Time;
+s32 sceRtcSetWin32FileTime(pspTime *date, u64 win32Time)
+{
+    s32 oldK1 = pspShiftK1();
+    u64 tick;
+
+    if (!pspK1PtrOk(date)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+
+    tick = win32Time / 10 + RTC_WIN32_EPOCH_TICKS;
+    sceRtcSetTick(date, &tick);
+
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
-*/
-
-/* Ticks between the RTC epoch (0001-01-01) and the Unix epoch (1970-01-01):
-   62135596800 seconds, i.e. 62135596800 * 1000000 microseconds. */
-#define RTC_UNIX_EPOCH_TICKS  0x00DCBFFEFF2BC000ULL
 
 /**
  * Fill a broken-down date from a 64-bit Unix time (seconds since 1970).
