@@ -57,6 +57,7 @@ s32 sceRtcGetAlarmTick(u64 *tick);
  */
 s32 sceRtcIsAlarmed(void);
 s32 sceRtcRegisterCallback(SceUID id);
+s32 sceRtcUnregisterCallback(SceUID id);
 
 /**
  * Get the tick at the last SetCurrentTick, before the periodic half-second
@@ -81,6 +82,51 @@ s32 sceRtcGetLastAdjustedTime(u64 *tick);
  * @return the 64-bit tick
  */
 s64 sceRtcGetAccumulativeTime(void);
+
+/** Same function as ::sceRtcGetAccumulativeTime, exported under a second (misspelled) name. */
+s64 sceRtcGetAccumlativeTime(void);
+
+/**
+ * Rebuild the clock state from the syscon scratchpad, clock and alarm.
+ *
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcSynchronize(void);
+
+/**
+ * Forget the current, secure and network ticks until they are set again.
+ *
+ * @return 0
+ */
+s32 sceRtcReset(void);
+
+/**
+ * Store the four configuration words. The last two are time zone offsets in
+ * minutes whose sum is used for local time.
+ *
+ * @return 0
+ */
+s32 sceRtcSetConf(u32 a0, u32 a1, u32 a2, u32 a3);
+
+s32 sceRtcSetCurrentTick(const u64 *tick);
+s32 sceRtcSetCurrentSecureTick(const u64 *tick);
+s32 sceRtcGetCurrentSecureTick(u64 *tick);
+
+/**
+ * Set the network tick, or clear it when @p tick is NULL or zero.
+ *
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcSetCurrentNetworkTick(u64 *tick);
+s32 sceRtcGetCurrentNetworkTick(u64 *tick);
+
+/**
+ * Module entry points exported by the driver library.
+ */
+s32 sceRtcInit(void);
+s32 sceRtcEnd(void);
+s32 sceRtcSuspend(void);
+s32 sceRtcResume(void);
 
 /**
  * Get current tick count

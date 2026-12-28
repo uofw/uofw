@@ -40,10 +40,6 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define RTC_WIN32_EPOCH_TICKS  0x00B36168B6A58000ULL
 
 static s32 secondaryCallback(s32 eventId, char *eventName, void *param, s32 *result);
-s32 sceRtc_driver_852255B8(void);
-s32 sceRtcSetCurrentTick(const u64 *tick);
-s32 sceRtcSetCurrentSecureTick(const u64 *tick);
-s32 sceRtcSetTime_t(pspTime *date, u32 time);
 
 // .data - 0x000046B0 - flags 0x0003
 SceSysEventHandler rtc_handler = {
@@ -65,7 +61,7 @@ typedef struct rtcContext {
     u32 dUnk;           // 0x46FC - Timezone offset minutes (lower), summed with cUnk
     u32 currPresent;    // 0x4700 - Current internal tick present flag
     u32 securePresent;  // 0x4704 - Secure tick present flag
-    u32 tickCleared;    // 0x4708 - Network tick present flag (set by sceRtc_508BA64B)
+    u32 tickCleared;    // 0x4708 - Network tick present flag (set by sceRtcSetCurrentNetworkTick)
     u32 szStatus;       // 0x470C - Alarm callback notify state (0/1/2)
     u32 accumLo;        // 0x4710 - Tick accumulator (lo); reset on sceRtcSetCurrentTick
     u32 accumHi;        // 0x4714 - Tick accumulator (hi)
@@ -132,7 +128,7 @@ static s32 secondaryCallback(s32 eventId, char *eventName, void *param, s32 *res
     if (eventId == SCE_SYSTEM_RESUME_EVENT_PHASE1_0) {
         SceSysEventResumePayload *pl = (SceSysEventResumePayload *)param;
 
-        sceRtc_driver_852255B8();
+        sceRtcSynchronize();
         // 0x74 - resume from suspend (wakeUpFactor 0x80000000): re-arm the alarm
         if (((u32 *)pl->pResumeInfo)[1] == 0x80000000) {
             sceRtcSetAlarmTick(&ctx.internalTick);
@@ -193,9 +189,9 @@ void primaryCallback(s32 enable, void *argp)
  * @return SCE_ERROR_OK, or a negative syscon error if a scratchpad/clock/alarm
  *         access fails.
  */
-// Subroutine sceRtc_driver_852255B8 - Address 0x0000016C
+// Subroutine sceRtcSynchronize - Address 0x0000016C
 // Exported in sceRtc_driver
-s32 sceRtc_driver_852255B8(void)
+s32 sceRtcSynchronize(void)
 {
     s32 res;
     s32 intr;
@@ -348,9 +344,8 @@ s32 sceRtc_driver_852255B8(void)
  * @return SCE_ERROR_OK on success, SCE_ERROR_INVALID_POINTER when @p tick is
  *         NULL, SCE_ERROR_PRIV_REQUIRED on a bad pointer, or a syscon error.
  */
-// Subroutine sceRtc_driver_929620CE - Address 0x0000054C - Aliases: sceRtcSetCurrentTick (0x9763C138)
+// Subroutine sceRtcSetCurrentTick - Address 0x0000054C
 // Exported in sceRtc_driver
-// Exported in sceRtc
 s32 sceRtcSetCurrentTick(const u64 *tick)
 {
     int oldK1;
@@ -478,9 +473,6 @@ fail:
     return res;
 }
 
-// 0x929620CE is the driver-table alias of sceRtcSetCurrentTick.
-s32 sceRtc_driver_929620CE(const u64 *tick) __attribute__((alias("sceRtcSetCurrentTick")));
-
 /**
  * Set the current secure tick.
  *
@@ -498,7 +490,7 @@ s32 sceRtc_driver_929620CE(const u64 *tick) __attribute__((alias("sceRtcSetCurre
  *         SCE_ERROR_INVALID_VALUE when @p tick is below the minimum, or a
  *         syscon error.
  */
-// Subroutine sceRtc_driver_17C26C00 - Address 0x00000858 - Aliases: sceRtc_driver_66054C2A
+// Subroutine sceRtcSetCurrentSecureTick - Address 0x00000858
 // Exported in sceRtc_driver
 s32 sceRtcSetCurrentSecureTick(const u64 *tick)
 {
@@ -579,9 +571,6 @@ fail:
     return res;
 }
 
-// 0x66054C2A is the driver-table alias of sceRtcSetCurrentSecureTick.
-s32 sceRtc_driver_66054C2A(const u64 *tick) __attribute__((alias("sceRtcSetCurrentSecureTick")));
-
 /**
  * Set the current network (NP) tick.
  *
@@ -593,10 +582,10 @@ s32 sceRtc_driver_66054C2A(const u64 *tick) __attribute__((alias("sceRtcSetCurre
  *
  * @return SCE_ERROR_OK on success, SCE_ERROR_PRIV_REQUIRED on a bad pointer.
  */
-// Subroutine sceRtc_508BA64B - Address 0x00000A54 - Aliases: sceRtc_driver_508BA64B
+// Subroutine sceRtcSetCurrentNetworkTick - Address 0x00000A54
 // Exported in sceRtc
 // Exported in sceRtc_driver
-s32 sceRtc_508BA64B(u64 *tick)
+s32 sceRtcSetCurrentNetworkTick(u64 *tick)
 {
     int oldK1 = pspShiftK1();
     s32 res = SCE_ERROR_PRIV_REQUIRED;
@@ -641,7 +630,7 @@ s32 sceRtc_508BA64B(u64 *tick)
  *         SCE_ERROR_INVALID_VALUE when the alarm is too far in the future (or
  *         already elapsed) for a user-mode caller, or a syscon error.
  */
-// Subroutine sceRtc_7D1FBED3 - Address 0x00000B28 - Aliases: sceRtc_driver_E09880CF
+// Subroutine sceRtcSetAlarmTick - Address 0x00000B28
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcSetAlarmTick(const u64 *tick)
@@ -750,8 +739,7 @@ s32 sceRtcSetAlarmTick(const u64 *tick)
  * @return SCE_ERROR_OK on success, SCE_ERROR_INVALID_POINTER when @p tick is
  *         NULL, SCE_ERROR_PRIV_REQUIRED on a bad pointer.
  */
-// Subroutine sceRtc_C2DDBEB5 - Address 0x00000D5C - Aliases:
-// sceRtc_driver_366669D6
+// Subroutine sceRtcGetAlarmTick - Address 0x00000D5C
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetAlarmTick(u64 *tick)
@@ -779,7 +767,7 @@ s32 sceRtcGetAlarmTick(u64 *tick)
  * @return 1 when the alarm is set and the current tick has reached it, 0 when
  *         no alarm is set or it has not fired yet, or a syscon error (< 0).
  */
-// Subroutine sceRtc_81FCDA34 - Address 0x00000DA0 - Aliases: sceRtc_driver_CF76CFE5
+// Subroutine sceRtcIsAlarmed - Address 0x00000DA0
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcIsAlarmed(void)
@@ -810,7 +798,7 @@ s32 sceRtcIsAlarmed(void)
     return res;
 }
 
-// Subroutine sceRtc_FB3B18CD - Address 0x00000E54 - Aliases: sceRtc_driver_530A903E
+// Subroutine sceRtcRegisterCallback - Address 0x00000E54
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcRegisterCallback(SceUID id)
@@ -862,7 +850,7 @@ s32 sceRtcRegisterCallback(SceUID id)
  *         to the default epoch tick) when no tick has been set, or
  *         SCE_ERROR_PRIV_REQUIRED on a bad pointer.
  */
-// Subroutine sceRtc_3F7AD767 - Address 0x00000F40 - Aliases: sceRtc_driver_3F7AD767
+// Subroutine sceRtcGetCurrentTick - Address 0x00000F40
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetCurrentTick(u64 *tick)
@@ -901,8 +889,7 @@ s32 sceRtcGetCurrentTick(u64 *tick)
  *         to the default epoch tick) when no secure tick has been set, or
  *         SCE_ERROR_PRIV_REQUIRED on a bad pointer.
  */
-// Subroutine sceRtc_driver_B44BDAED - Address 0x00000FFC - Aliases: sceRtc_driver_CEEF238F
-// Exported in sceRtc
+// Subroutine sceRtcGetCurrentSecureTick - Address 0x00000FFC
 // Exported in sceRtc_driver
 s32 sceRtcGetCurrentSecureTick(u64 *tick)
 {
@@ -937,7 +924,7 @@ s32 sceRtcGetCurrentSecureTick(u64 *tick)
  *         to 0) when no network tick has been installed, or
  *         SCE_ERROR_PRIV_REQUIRED on a bad pointer.
  */
-// Subroutine sceRtc_F5FCC995 - Address 0x000010B8 - Aliases: sceRtc_driver_ED15334F
+// Subroutine sceRtcGetCurrentNetworkTick - Address 0x000010B8
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetCurrentNetworkTick(u64 *tick)
@@ -964,7 +951,7 @@ s32 sceRtcGetCurrentNetworkTick(u64 *tick)
     return res;
 }
 
-// Subroutine sceRtc_203CEB0D - Address 0x0000116C - Aliases: sceRtc_driver_7C6E9610
+// Subroutine sceRtcGetLastReincarnatedTime - Address 0x0000116C
 // Exported in sceRtc
 // Exported in sceRtc_driver
 // Doesnt use stack at all.
@@ -992,7 +979,7 @@ s32 sceRtcGetLastReincarnatedTime(u64 *tick)
     return SCE_ERROR_OK;
 }
 
-// Subroutine sceRtc_62685E98 - Address 0x00001250 - Aliases: sceRtc_driver_E98FEC46
+// Subroutine sceRtcGetLastAdjustedTime - Address 0x00001250
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetLastAdjustedTime(u64 *tick)
@@ -1027,7 +1014,7 @@ s32 module_start(s32 argc, void *argp)
     memset(rtc, 0, sizeof(rtcContext));
     ctx.rtc_cb = -1;
 
-    sceRtc_driver_852255B8();
+    sceRtcSynchronize();
     registerFunctions();
     sceSysconSetAlarmCallback(primaryCallback, NULL);
     sceKernelRegisterSysEventHandler(&rtc_handler);
@@ -1055,7 +1042,7 @@ s32 module_reboot_before(s32 argc, void *argp)
 }
 
 // DONE!
-// Subroutine sceRtc_driver_912BEE56 - Address 0x000013E4
+// Subroutine sceRtcInit - Address 0x000013E4
 // Exported in sceRtc_driver
 s32 sceRtcInit(void)
 {
@@ -1065,7 +1052,7 @@ s32 sceRtcInit(void)
     memset(rtc, 0, sizeof(rtcContext));
     ctx.rtc_cb = -1;
 
-    sceRtc_driver_852255B8();
+    sceRtcSynchronize();
     registerFunctions();
     sceSysconSetAlarmCallback(primaryCallback, NULL);
     sceKernelRegisterSysEventHandler(&rtc_handler);
@@ -1073,7 +1060,7 @@ s32 sceRtcInit(void)
     return SCE_ERROR_OK;
 }
 
-// Subroutine sceRtc_driver_CE27DE2F - Address 0x00001464
+// Subroutine sceRtcEnd - Address 0x00001464
 // Exported in sceRtc_driver
 s32 sceRtcEnd(void)
 {
@@ -1083,7 +1070,7 @@ s32 sceRtcEnd(void)
 }
 
 // DONE! ASM OK! - Guess it was never implemented :(
-// Subroutine sceRtc_driver_9CC2797E - Address 0x00001494
+// Subroutine sceRtcSuspend - Address 0x00001494
 // Exported in sceRtc_driver
 s32 sceRtcSuspend(void)
 {
@@ -1091,11 +1078,11 @@ s32 sceRtcSuspend(void)
 }
 
 // DONE!
-// Subroutine sceRtc_driver_48D07D70 - Address 0x0000149C
+// Subroutine sceRtcResume - Address 0x0000149C
 // Exported in sceRtc_driver
 s32 sceRtcResume(void)
 {
-    sceRtc_driver_852255B8();
+    sceRtcSynchronize();
     return SCE_ERROR_OK;
 }
 
@@ -1103,9 +1090,9 @@ s32 sceRtcResume(void)
  * Clear the "tick present" flags, forcing the next tick query to report the
  * default epoch tick until a tick is installed again.
  */
-// Subroutine sceRtc_driver_1C1859DF - Address 0x000014BC
+// Subroutine sceRtcReset - Address 0x000014BC
 // Exported in sceRtc_driver
-s32 sceRtc_driver_1C1859DF(void)
+s32 sceRtcReset(void)
 {
     ctx.currPresent = 0;
     ctx.securePresent = 0;
@@ -1114,10 +1101,9 @@ s32 sceRtc_driver_1C1859DF(void)
 }
 
 // DONE! ASM OK!
-// Subroutine sceRtc_driver_DFF30673 - Address 0x000014D8
+// Subroutine sceRtcSetConf - Address 0x000014D8
 // Exported in sceRtc_driver
-//sceRtc(set)(flags/(upper/lower)ticks)?
-s32 sceRtc_driver_DFF30673(u32 a0, u32 a1, u32 a2, u32 a3)
+s32 sceRtcSetConf(u32 a0, u32 a1, u32 a2, u32 a3)
 {
     s32 intr = sceKernelCpuSuspendIntr();
     ctx.cUnk = a3;
@@ -1129,7 +1115,7 @@ s32 sceRtc_driver_DFF30673(u32 a0, u32 a1, u32 a2, u32 a3)
 }
 
 // DONE! ASM OK! - Branch invertion won't matter here.
-// Subroutine sceRtc_6A676D2D - Address 0x00001544 - Aliases: sceRtc_driver_7D8E37E1
+// Subroutine sceRtcUnregisterCallback - Address 0x00001544
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcUnregisterCallback(SceUID cb)
@@ -1144,7 +1130,7 @@ s32 sceRtcUnregisterCallback(SceUID cb)
 }
 
 // DONE!
-// Subroutine sceRtc_4CFA57B0 - Address 0x00001574 - Aliases: sceRtc_driver_4CFA57B0
+// Subroutine sceRtcGetCurrentClock - Address 0x00001574
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetCurrentClock(pspTime *time, int tz)
@@ -1167,7 +1153,7 @@ s32 sceRtcGetCurrentClock(pspTime *time, int tz)
 }
 
 // DONE!
-// Subroutine sceRtc_E7C27D1B - Address 0x00001604 - Aliases: sceRtc_driver_9012B140
+// Subroutine sceRtcGetCurrentClockLocalTime - Address 0x00001604
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetCurrentClockLocalTime(pspTime *time)
@@ -1184,7 +1170,7 @@ s32 sceRtcGetCurrentClockLocalTime(pspTime *time)
     return sceRtcGetCurrentClock(time, ctx.cUnk + ctx.dUnk);
 }
 
-// Subroutine sceRtc_011F03C1 - Address 0x00001660 - Aliases: sceRtc_029CA3B3, sceRtc_driver_011F03C1, sceRtc_driver_C0F36B91
+// Subroutine sceRtcGetAccumulativeTime - Address 0x00001660 - Aliases: sceRtcGetAccumlativeTime
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s64 sceRtcGetAccumulativeTime(void)
@@ -1199,8 +1185,10 @@ s64 sceRtcGetAccumulativeTime(void)
                   - (((u64)ctx.lastSysTimeHi << 32) | ctx.lastSysTimeLo)));
 }
 
+s64 sceRtcGetAccumlativeTime(void) __attribute__((alias("sceRtcGetAccumulativeTime")));
+
 // DONE!
-// Subroutine sceRtc_34885E0D - Address 0x000016F8 - Aliases: sceRtc_driver_4E267E02
+// Subroutine sceRtcConvertUtcToLocalTime - Address 0x000016F8
 // Exported in sceRtc
 // Exported in sceRtc_driver
 void sceRtcConvertUtcToLocalTime(u64 *tickUTC, const u64 *tickLocal)
@@ -1210,7 +1198,7 @@ void sceRtcConvertUtcToLocalTime(u64 *tickUTC, const u64 *tickLocal)
 }
 
 // DONE!
-// Subroutine sceRtc_779242A2 - Address 0x00001734 - Aliases: sceRtc_driver_3E66CB7E
+// Subroutine sceRtcConvertLocalTimeToUTC - Address 0x00001734
 // Exported in sceRtc
 // Exported in sceRtc_driver
 void sceRtcConvertLocalTimeToUTC(const u64 *tickLocal, u64 *tickUTC)
@@ -1236,7 +1224,7 @@ static const s8 g_daysInMonth[24] = {
  * @return 1 if @p year is a leap year, 0 if not, SCE_ERROR_INVALID_ARGUMENT if
  *         @p year is not positive.
  */
-// Subroutine sceRtc_42307A17 - Address 0x00001774 - Aliases: sceRtc_driver_00F66D06
+// Subroutine sceRtcIsLeapYear - Address 0x00001774
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcIsLeapYear(int year)
@@ -1261,7 +1249,7 @@ s32 sceRtcIsLeapYear(int year)
  * @return The day count (28-31), or SCE_ERROR_INVALID_ARGUMENT if @p year or
  *         @p month is out of range.
  */
-// Subroutine sceRtc_05EF322C - Address 0x000017DC - Aliases: sceRtc_driver_1DAB3CF3
+// Subroutine sceRtcGetDaysInMonth - Address 0x000017DC
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetDaysInMonth(int year, int month)
@@ -1285,7 +1273,7 @@ s32 sceRtcGetDaysInMonth(int year, int month)
  * @return SCE_ERROR_OK if every field is in range, otherwise the matching
  *         ::pspRtcCheckValidErrors code for the first field that is not.
  */
-// Subroutine sceRtc_4B1B5E82 - Address 0x0000184C - Aliases: sceRtc_driver_4B1B5E82
+// Subroutine sceRtcCheckValid - Address 0x0000184C
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcCheckValid(const pspTime *date)
@@ -1328,7 +1316,7 @@ s32 sceRtcCheckValid(const pspTime *date)
  *         year is out of the representable 1980..2107 range (in which case
  *         @p dosTime is set to 0 or to the saturated maximum).
  */
-// Subroutine sceRtc_36075567 - Address 0x00001938 - Aliases: sceRtc_driver_A4A5BF1B
+// Subroutine sceRtcGetDosTime - Address 0x00001938
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetDosTime(pspTime *date, u32 *dosTime)
@@ -1379,8 +1367,9 @@ s32 sceRtcGetDosTime(pspTime *date, u32 *dosTime)
  *         SCE_ERROR_INVALID_VALUE when @p date precedes 1601 (then
  *         @p win32Time is set to 0).
  */
-// Subroutine sceRtc_CF561893 - Address 0x00001A14
+// Subroutine sceRtcGetWin32FileTime - Address 0x00001A14
 // Exported in sceRtc
+// Exported in sceRtc_driver
 s32 sceRtcGetWin32FileTime(pspTime *date, u64 *win32Time)
 {
     s32 oldK1 = pspShiftK1();
@@ -1416,7 +1405,7 @@ s32 sceRtcGetWin32FileTime(pspTime *date, u64 *win32Time)
  *         SCE_ERROR_INVALID_VALUE when @p date precedes the Unix epoch (then
  *         @p time is set to 0).
  */
-// Subroutine sceRtc_E1C93E47 - Address 0x00001B34 - Aliases: sceRtc_driver_94225550
+// Subroutine sceRtcGetTime64_t - Address 0x00001B34
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetTime64_t(const pspTime *date, u64 *time)
@@ -1454,7 +1443,7 @@ s32 sceRtcGetTime64_t(const pspTime *date, u64 *time)
  *         SCE_ERROR_INVALID_VALUE when @p date is out of the representable
  *         1970..2038 range (then @p time is clamped to 0 or INT_MAX).
  */
-// Subroutine sceRtc_27C4594C - Address 0x00001C3C - Aliases: sceRtc_driver_E86D8FC0
+// Subroutine sceRtcGetTime_t - Address 0x00001C3C
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetTime_t(const pspTime *date, u32 *time)
@@ -1503,7 +1492,7 @@ s32 sceRtcGetTime_t(const pspTime *date, u32 *time)
  * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED if a user-mode caller
  *         passed a kernel pointer.
  */
-// Subroutine sceRtc_7ED29E40 - Address 0x00001D74 - Aliases: sceRtc_driver_7ED29E40, sceRtc_driver_E7B3ABF4
+// Subroutine sceRtcSetTick - Address 0x00001D74
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcSetTick(pspTime *date, const u64 *tick)
@@ -1587,7 +1576,7 @@ s32 sceRtcSetTick(pspTime *date, const u64 *tick)
  * @return SCE_ERROR_OK, SCE_ERROR_PRIV_REQUIRED if a user-mode caller passed a
  *         kernel pointer, or SCE_ERROR_INVALID_VALUE if the year is out of range.
  */
-// Subroutine sceRtc_6FF40ACC - Address 0x000020B0 - Aliases: sceRtc_driver_6FF40ACC
+// Subroutine sceRtcGetTick - Address 0x000020B0
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetTick(const pspTime *date, u64 *tick)
@@ -1642,7 +1631,7 @@ s32 sceRtcGetTick(const pspTime *date, u64 *tick)
  * day would overflow the new month (e.g. the 31st rolled into February) it is
  * clamped to the last day of that month.
  */
-// Subroutine sceRtc_DBF74F1B - Address 0x00002354 - Aliases: sceRtc_driver_E45726F6
+// Subroutine sceRtcTickAddMonths - Address 0x00002354
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddMonths(u64 *destTick, const u64 *srcTick, int numMonths)
@@ -1679,7 +1668,7 @@ s32 sceRtcTickAddMonths(u64 *destTick, const u64 *srcTick, int numMonths)
  * Only the year changes; a February 29th that lands in a common year is
  * clamped to the 28th.
  */
-// Subroutine sceRtc_42842C77 - Address 0x00002450 - Aliases: sceRtc_driver_AAAE90FF
+// Subroutine sceRtcTickAddYears - Address 0x00002450
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddYears(u64 *destTick, const u64 *srcTick, int numYears)
@@ -1708,7 +1697,7 @@ s32 sceRtcTickAddYears(u64 *destTick, const u64 *srcTick, int numYears)
 }
 
 // DONE! ASM OK!
-// Subroutine sceRtc_C41C2853 - Address 0x00002500 - Aliases: sceRtc_driver_C41C2853, sceRtc_driver_C66D9686
+// Subroutine sceRtcGetTickResolution - Address 0x00002500
 // Exported in sceRtc
 // Exported in sceRtc_driver
 u32 sceRtcGetTickResolution(void)
@@ -1716,7 +1705,7 @@ u32 sceRtcGetTickResolution(void)
     return TICKS_PER_SECOND;
 }
 
-// Subroutine sceRtc_57726BC1 - Address 0x0000250C - Aliases: sceRtc_driver_321A839A
+// Subroutine sceRtcGetDayOfWeek - Address 0x0000250C
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcGetDayOfWeek(int year, int month, int day)
@@ -1744,7 +1733,7 @@ s32 sceRtcGetDayOfWeek(int year, int month, int day)
  *
  * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED on a bad @p date pointer.
  */
-// Subroutine sceRtc_F006F264 - Address 0x000025D4 - Aliases: sceRtc_driver_74772CCC
+// Subroutine sceRtcSetDosTime - Address 0x000025D4
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcSetDosTime(pspTime *date, u32 dosTime)
@@ -1778,7 +1767,7 @@ s32 sceRtcSetDosTime(pspTime *date, u32 dosTime)
  *
  * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED on a bad @p date pointer.
  */
-// Subroutine sceRtc_7ACE4C04 - Address 0x00002638 - Aliases: sceRtc_driver_CEF8FE8E
+// Subroutine sceRtcSetWin32FileTime - Address 0x00002638
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcSetWin32FileTime(pspTime *date, u64 win32Time)
@@ -1807,7 +1796,7 @@ s32 sceRtcSetWin32FileTime(pspTime *date, u64 win32Time)
  * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED if a user-mode caller
  *         passed a kernel pointer in @p date.
  */
-// Subroutine sceRtc_1909C99B - Address 0x000026DC - Aliases: sceRtc_driver_CF4E0EE0
+// Subroutine sceRtcSetTime64_t - Address 0x000026DC
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcSetTime64_t(pspTime *date, u64 time)
@@ -1835,7 +1824,7 @@ s32 sceRtcSetTime64_t(pspTime *date, u64 time)
  *
  * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED on a bad @p date pointer.
  */
-// Subroutine sceRtc_3A807CC8 - Address 0x00002778 - Aliases: sceRtc_driver_40B07E72
+// Subroutine sceRtcSetTime_t - Address 0x00002778
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcSetTime_t(pspTime *date, u32 time)
@@ -1853,7 +1842,7 @@ s32 sceRtcSetTime_t(pspTime *date, u32 time)
  * @return SCE_ERROR_OK on success, SCE_ERROR_PRIV_REQUIRED if a user-mode
  *         caller passed a kernel pointer.
  */
-// Subroutine sceRtc_44F45E05 - Address 0x00002798 - Aliases: sceRtc_driver_44F45E05
+// Subroutine sceRtcTickAddTicks - Address 0x00002798
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddTicks(u64 *destTick, const u64 *srcTick, u64 numTicks)
@@ -1879,7 +1868,7 @@ s32 sceRtcTickAddTicks(u64 *destTick, const u64 *srcTick, u64 numTicks)
  * Add a number of microseconds to a tick. A tick is one microsecond, so this
  * is equivalent to ::sceRtcTickAddTicks.
  */
-// Subroutine sceRtc_26D25A5D - Address 0x000027F4 - Aliases: sceRtc_driver_B84AC7D7
+// Subroutine sceRtcTickAddMicroseconds - Address 0x000027F4
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddMicroseconds(u64 *destTick, const u64 *srcTick, u64 numMS)
@@ -1890,7 +1879,7 @@ s32 sceRtcTickAddMicroseconds(u64 *destTick, const u64 *srcTick, u64 numMS)
 /**
  * Add a number of seconds to a tick.
  */
-// Subroutine sceRtc_F2A4AFE5 - Address 0x00002810 - Aliases: sceRtc_driver_89FA4262, sceRtc_driver_F2A4AFE5
+// Subroutine sceRtcTickAddSeconds - Address 0x00002810
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddSeconds(u64 *destTick, const u64 *srcTick, u64 numSecs)
@@ -1901,7 +1890,7 @@ s32 sceRtcTickAddSeconds(u64 *destTick, const u64 *srcTick, u64 numSecs)
 /**
  * Add a number of minutes to a tick.
  */
-// Subroutine sceRtc_E6605BCA - Address 0x00002848 - Aliases: sceRtc_driver_77138347
+// Subroutine sceRtcTickAddMinutes - Address 0x00002848
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddMinutes(u64 *destTick, const u64 *srcTick, u64 numMins)
@@ -1912,7 +1901,7 @@ s32 sceRtcTickAddMinutes(u64 *destTick, const u64 *srcTick, u64 numMins)
 /**
  * Add a (signed) number of hours to a tick.
  */
-// Subroutine sceRtc_26D7A24A - Address 0x00002880 - Aliases: sceRtc_driver_8413CADC
+// Subroutine sceRtcTickAddHours - Address 0x00002880
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddHours(u64 *destTick, const u64 *srcTick, int numHours)
@@ -1923,7 +1912,7 @@ s32 sceRtcTickAddHours(u64 *destTick, const u64 *srcTick, int numHours)
 /**
  * Add a (signed) number of days to a tick.
  */
-// Subroutine sceRtc_E51B4B7A - Address 0x000028C0 - Aliases: sceRtc_driver_CB0538FD
+// Subroutine sceRtcTickAddDays - Address 0x000028C0
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddDays(u64 *destTick, const u64 *srcTick, int numDays)
@@ -1934,7 +1923,7 @@ s32 sceRtcTickAddDays(u64 *destTick, const u64 *srcTick, int numDays)
 /**
  * Add a (signed) number of weeks to a tick.
  */
-// Subroutine sceRtc_CF3A2CA8 - Address 0x00002914 - Aliases: sceRtc_driver_80F21937
+// Subroutine sceRtcTickAddWeeks - Address 0x00002914
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcTickAddWeeks(u64 *destTick, const u64 *srcTick, int numWeeks)
@@ -1947,7 +1936,7 @@ s32 sceRtcTickAddWeeks(u64 *destTick, const u64 *srcTick, int numWeeks)
  *
  * @return -1 if @p tick1 is earlier than @p tick2, 1 if later, 0 if equal.
  */
-// Subroutine sceRtc_9ED0AE87 - Address 0x00002968 - Aliases: sceRtc_driver_281144FE
+// Subroutine sceRtcCompareTick - Address 0x00002968
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcCompareTick(const u64 *tick1, const u64 *tick2)
@@ -2138,7 +2127,7 @@ static const char *rtcParseNumber(const char *s, s32 *out)
  * @return SCE_ERROR_OK, -1 on a malformed string, or SCE_ERROR_PRIV_REQUIRED
  *         on a bad pointer.
  */
-// Subroutine sceRtc_28E1E988 - Address 0x00002F24 - Aliases: sceRtc_driver_BDA60897
+// Subroutine sceRtcParseRFC3339 - Address 0x00002F24
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcParseRFC3339(u64 *destTick, const char *dateString)
@@ -2242,7 +2231,7 @@ s32 sceRtcParseRFC3339(u64 *destTick, const char *dateString)
  * @return SCE_ERROR_OK, -1 on a malformed string, or SCE_ERROR_PRIV_REQUIRED
  *         on a bad pointer.
  */
-// Subroutine sceRtc_DFBC5F16 - Address 0x000029D4 - Aliases: sceRtc_driver_C3A806EE
+// Subroutine sceRtcParseDateTime - Address 0x000029D4
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcParseDateTime(u64 *destTick, const char *dateString)
@@ -2503,7 +2492,7 @@ static const char rtcMonthNames[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
  *
  * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED on a bad pointer.
  */
-// Subroutine sceRtc_C663B3B9 - Address 0x000034D4 - Aliases: sceRtc_driver_1A86F5FD
+// Subroutine sceRtcFormatRFC2822 - Address 0x000034D4
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcFormatRFC2822(char *pszDateTime, const u64 *pUtc, int iTimeZoneMinutes)
@@ -2579,7 +2568,7 @@ s32 sceRtcFormatRFC2822(char *pszDateTime, const u64 *pUtc, int iTimeZoneMinutes
  *
  * @return SCE_ERROR_OK, or SCE_ERROR_PRIV_REQUIRED on a bad pointer.
  */
-// Subroutine sceRtc_0498FB3C - Address 0x00003770 - Aliases: sceRtc_driver_1FCE9E23
+// Subroutine sceRtcFormatRFC3339 - Address 0x00003770
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcFormatRFC3339(char *pszDateTime, const u64 *pUtc, int iTimeZoneMinutes)
@@ -2660,7 +2649,7 @@ static char *rtcFormatFourDigits(char *dst, s32 value)
     return dst + 4;
 }
 
-// Subroutine sceRtc_7DE6711B - Address 0x00003A70 - Aliases: sceRtc_driver_27FAEC90
+// Subroutine sceRtcFormatRFC2822LocalTime - Address 0x00003A70
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcFormatRFC2822LocalTime(char *pszDateTime, const u64 *pUtc)
@@ -2680,7 +2669,7 @@ s32 sceRtcFormatRFC2822LocalTime(char *pszDateTime, const u64 *pUtc)
 }
 
 // DONE! ASM OK!
-// Subroutine sceRtc_27F98543 - Address 0x00003AD8 - Aliases: sceRtc_driver_8DED141A
+// Subroutine sceRtcFormatRFC3339LocalTime - Address 0x00003AD8
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcFormatRFC3339LocalTime(char *pszDateTime, const u64 *pUtc)
