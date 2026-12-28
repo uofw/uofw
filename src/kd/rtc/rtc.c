@@ -984,32 +984,53 @@ s32 sceRtcGetCurrentNetworkTick(u64 *tick)
     return res;
 }
 
-// TODO: Finish
 // Subroutine sceRtc_203CEB0D - Address 0x0000116C - Aliases: sceRtc_driver_7C6E9610
 // Exported in sceRtc
 // Exported in sceRtc_driver
 // Doesnt use stack at all.
 s32 sceRtcGetLastReincarnatedTime(u64 *tick)
 {
-    //u64 *oldTick = tick;
-    int oldK1 = pspShiftK1();
-    s32 res;
+    /* Stackless pointer check: (k1 << 11) & tick must be non-negative. */
+    if ((((int)pspGetK1() << 11) & (int)tick) < 0)
+        return SCE_ERROR_PRIV_REQUIRED;
 
-    if ((oldK1 & (int)tick) < 0) {
-        res = SCE_ERROR_PRIV_REQUIRED;
-    } else if (ctx.tickCleared == 0) {
-
+    if (ctx.currPresent == 0) {
+        /* Never set: hand back the 1980-01-01 00:00:00 default tick. */
+        *tick = 0x00DDDEF8B3A14000ULL;
+        return SCE_ERROR_NOT_INITIALIZED;
     }
 
-    pspSetK1(oldK1);
-    return res;
+    /*
+     * The tick at the last SetCurrentTick, without the half-second steps that
+     * the periodic adjustment has since applied: base + elapsed - accumulator
+     * - tickUnk * 500000.
+     */
+    *tick = (((u64)ctx.lowerCTick << 32) | ctx.upperCTick)
+          + (((u64)ctx.lastSysTimeHi << 32) | ctx.lastSysTimeLo)
+          - (((u64)ctx.accumHi << 32) | ctx.accumLo)
+          - (u64)ctx.tickUnk * 500000;
+    return SCE_ERROR_OK;
 }
 
 // Subroutine sceRtc_62685E98 - Address 0x00001250 - Aliases: sceRtc_driver_E98FEC46
 // Exported in sceRtc
 // Exported in sceRtc_driver
-s32 sceRtcGetLastAdjustedTime()
+s32 sceRtcGetLastAdjustedTime(u64 *tick)
 {
+    /* Stackless pointer check: (k1 << 11) & tick must be non-negative. */
+    if ((((int)pspGetK1() << 11) & (int)tick) < 0)
+        return SCE_ERROR_PRIV_REQUIRED;
+
+    if (ctx.currPresent == 0) {
+        /* Never set: hand back the 1980-01-01 00:00:00 default tick. */
+        *tick = 0x00DDDEF8B3A14000ULL;
+        return SCE_ERROR_NOT_INITIALIZED;
+    }
+
+    /* The tick at the last adjustment: base + elapsed - accumulator. */
+    *tick = (((u64)ctx.lowerCTick << 32) | ctx.upperCTick)
+          + (((u64)ctx.lastSysTimeHi << 32) | ctx.lastSysTimeLo)
+          - (((u64)ctx.accumHi << 32) | ctx.accumLo);
     return SCE_ERROR_OK;
 }
 
@@ -1183,14 +1204,19 @@ s32 sceRtcGetCurrentClockLocalTime(pspTime *time)
     return sceRtcGetCurrentClock(time, ctx.cUnk + ctx.dUnk);
 }
 
-// TODO: Finish.
 // Subroutine sceRtc_011F03C1 - Address 0x00001660 - Aliases: sceRtc_029CA3B3, sceRtc_driver_011F03C1, sceRtc_driver_C0F36B91
 // Exported in sceRtc
 // Exported in sceRtc_driver
-s32 sceRtcGetAccumulativeTime(void)
+s64 sceRtcGetAccumulativeTime(void)
 {
-    //s64 tWide = sceKernelGetSystemTimeWide();
-    return SCE_ERROR_OK;
+    /*
+     * The current tick reconstructed live from the accumulator state:
+     * tickUnk * 500000 + accumulator + (system time now - sampled system time).
+     */
+    return (s64)((u64)ctx.tickUnk * 500000
+               + (((u64)ctx.accumHi << 32) | ctx.accumLo)
+               + ((u64)sceKernelGetSystemTimeWide()
+                  - (((u64)ctx.lastSysTimeHi << 32) | ctx.lastSysTimeLo)));
 }
 
 // DONE! TODO: Verify

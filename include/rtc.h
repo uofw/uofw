@@ -59,6 +59,30 @@ s32 sceRtcIsAlarmed(void);
 s32 sceRtcRegisterCallback(SceUID id);
 
 /**
+ * Get the tick at the last SetCurrentTick, before the periodic half-second
+ * adjustments the clock has applied since.
+ *
+ * @param tick - pointer to a u64 to receive the tick
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcGetLastReincarnatedTime(u64 *tick);
+
+/**
+ * Get the tick as of the last periodic adjustment.
+ *
+ * @param tick - pointer to a u64 to receive the tick
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcGetLastAdjustedTime(u64 *tick);
+
+/**
+ * Get the accumulated current tick, reconstructed live from the system timer.
+ *
+ * @return the 64-bit tick
+ */
+s64 sceRtcGetAccumulativeTime(void);
+
+/**
  * Get current tick count
  *
  * @param tick - pointer to u64 to receive tick count
