@@ -68,7 +68,7 @@ SCE_SDK_VERSION(SDK_VERSION);
 /* clk/io enable selector bits (see ata.h). */
 
 /**
- * Per-drive block returned by sceAta_driver_D225B43E. 0x40 bytes; only the
+ * Per-drive block returned by sceAtaGetAtaDrive. 0x40 bytes; only the
  * status word at offset 0x04 is understood so far.
  */
 typedef struct {
@@ -95,7 +95,7 @@ typedef struct {
 typedef struct {
     s32 unk00;              /* 0x00 - initialised to -1                          */
     u8  reserved04[0x3C];   /* 0x04                                              */
-    SceAtaDrive drive;      /* 0x40 - per-drive block (sceAta_driver_D225B43E)   */
+    SceAtaDrive drive;      /* 0x40 - per-drive block (sceAtaGetAtaDrive)   */
     s32 clkIoRefCount;      /* 0x80 - clk/io acquisition count                   */
     void *handlerFunc;      /* 0x84 - handler (B13F6489 set / A6EF2040 clear)    */
     s32   handlerGp;        /* 0x88 - gp for the handler                         */
@@ -174,7 +174,7 @@ s32 sceAtaDisableClkIo(s32 flags)
  * Return the per-drive context block for the given device, or NULL for any
  * device other than 0.
  */
-void *sceAta_driver_D225B43E(s32 device)
+void *sceAtaGetAtaDrive(s32 device)
 {
     if (device == 0)
         return &g_ata.drive;
@@ -185,14 +185,14 @@ void *sceAta_driver_D225B43E(s32 device)
  * Acquire the ATA controller: if it was not already powered, enable every
  * clock/I/O block and hand back the drive context.
  */
-void *sceAta_driver_93380AE8(s32 device)
+void *sceAtaStart(s32 device)
 {
     void *drive = NULL;
 
     if (g_ata.clkIoRefCount <= 0) {
         g_ata.clkIoRefCount++;
         if (sceAtaEnableClkIo(SCE_ATA_CLKIO_ALL) == 0)
-            drive = sceAta_driver_D225B43E(device);
+            drive = sceAtaGetAtaDrive(device);
     }
     return drive;
 }
@@ -200,7 +200,7 @@ void *sceAta_driver_93380AE8(s32 device)
 /**
  * Release the ATA controller: on the final release the clocks/I/O are disabled.
  */
-s32 sceAta_driver_59FCB60A(s32 flags)
+s32 sceAtaStop(s32 flags)
 {
     s32 count = g_ata.clkIoRefCount;
 
@@ -299,7 +299,7 @@ s32 sceAtaSelectDevice(s32 device)
 void sceAtaSetDriveStat(s32 device, u32 stat)
 {
     s32 intr = sceKernelCpuSuspendIntr();
-    SceAtaDrive *drive = sceAta_driver_D225B43E(device);
+    SceAtaDrive *drive = sceAtaGetAtaDrive(device);
 
     if (drive != NULL)
         drive->stat |= stat;
@@ -311,7 +311,7 @@ void sceAtaSetDriveStat(s32 device, u32 stat)
 void sceAtaClearDriveStat(s32 device, u32 stat)
 {
     s32 intr = sceKernelCpuSuspendIntr();
-    SceAtaDrive *drive = sceAta_driver_D225B43E(device);
+    SceAtaDrive *drive = sceAtaGetAtaDrive(device);
 
     if (drive != NULL)
         drive->stat &= ~stat;
@@ -468,7 +468,7 @@ static s32 ataAhbBusUnsupported(u32 cmd)                /* retail @0x22b8 */
 
 /**
  * Program the host controller's bus timing from the descriptor previously
- * stored by sceAta_driver_682ADF9A. Selects transfer-mode, DMA, PIO and I/O
+ * stored by sceAtaAhbSetAtaBlock. Selects transfer-mode, DMA, PIO and I/O
  * timings according to the descriptor's command / flag words.
  */
 s32 sceAtaAhbSetupBus(void)
@@ -500,7 +500,7 @@ s32 sceAtaAhbSetupBus(void)
 /* ------------------------------------------------------------------------- */
 
 /** Store the bus-setup descriptor used by sceAtaAhbSetupBus. */
-void sceAta_driver_682ADF9A(u32 arg0, u32 arg1, u32 arg2, u32 arg3,
+void sceAtaAhbSetAtaBlock(u32 arg0, u32 arg1, u32 arg2, u32 arg3,
     u32 arg4, u32 arg5)
 {
     g_ata.ahbD0 = arg0;
@@ -512,7 +512,7 @@ void sceAta_driver_682ADF9A(u32 arg0, u32 arg1, u32 arg2, u32 arg3,
 }
 
 /** Return a pointer to the bus-setup descriptor block. */
-void *sceAta_driver_489DDBE8(void)
+void *sceAtaAhbGetAtaBlock(void)
 {
     return &g_ata.ahbCmd;
 }
@@ -534,7 +534,7 @@ void sceAta_driver_4D225674(void)
 }
 
 /** Set the controller interrupt mask (high 16 bits = inverted argument). */
-void sceAta_driver_BE6261DA(u32 mask)
+void sceAtaAhbEnableIntr(u32 mask)
 {
     pspSync();
     ATA_AHB(ATA_AHB_INTMASK) = ~mask & 0xFFFF0000;
@@ -582,7 +582,7 @@ s32 sceAta_driver_A52D77C0(s32 enable)
 /* ------------------------------------------------------------------------- */
 
 /** OR bits into the interrupt-state flag word (interrupts disabled). */
-void sceAta_driver_96B01017(u32 flags)
+void sceAtaSetIntrStateFlag(u32 flags)
 {
     s32 intr = sceKernelCpuSuspendIntr();
     g_ata.intrStateFlag |= flags;
@@ -598,31 +598,31 @@ void sceAtaClearIntrStateFlag(u32 flags)
 }
 
 /** Read the interrupt-state flag word. */
-u32 sceAta_driver_3F4388F8(void)
+u32 sceAtaGetIntrStateFlag(void)
 {
     return g_ata.intrStateFlag;
 }
 
 /** Return a pointer to the handler/callback registration table (0x84). */
-void *sceAta_driver_0DE2AB0F(void)
+void *sceAtaGetAtaCallBack(void)
 {
     return &g_ata.handlerFunc;
 }
 
 /** Store the context field at 0xC4. */
-void sceAta_driver_1C81BDE8(s32 value)
+void sceAtaSetIntrFlag(s32 value)
 {
     g_ata.unkC4 = value;
 }
 
 /** Read the context field at 0xC4. */
-s32 sceAta_driver_24AD2A7A(void)
+s32 sceAtaGetIntrFlag(void)
 {
     return g_ata.unkC4;
 }
 
 /** No-op in the retail driver. */
-void sceAta_driver_250C0EAE(void)
+void sceAtaDisplayReqSense(void)
 {
 }
 
@@ -647,7 +647,7 @@ void sceAta_driver_A6EF2040(void)
 }
 
 /** Register event callback 0 (func + arg + gp), interrupts disabled. */
-s32 sceAta_driver_01B3A40B(void *func, s32 arg)
+s32 sceAtaSetDeviceIntr(void *func, s32 arg)
 {
     s32 intr = sceKernelCpuSuspendIntr();
     g_ata.cb[0].func = func;
@@ -658,7 +658,7 @@ s32 sceAta_driver_01B3A40B(void *func, s32 arg)
 }
 
 /** Register event callback 1 (func + arg + gp), interrupts disabled. */
-s32 sceAta_driver_5E3C6F4E(void *func, s32 arg)
+s32 sceAtaSetDescriptorTableIntr(void *func, s32 arg)
 {
     s32 intr = sceKernelCpuSuspendIntr();
     g_ata.cb[1].func = func;
@@ -680,7 +680,7 @@ s32 sceAta_driver_649D9DC2(void *func, s32 arg)
 }
 
 /** Register event callback 3 (func + arg + gp), interrupts disabled. */
-s32 sceAta_driver_0DBF2E8B(void *func, s32 arg)
+s32 sceAtaSetBusErrorIntr(void *func, s32 arg)
 {
     s32 intr = sceKernelCpuSuspendIntr();
     g_ata.cb[3].func = func;
@@ -697,29 +697,29 @@ s32 sceAta_driver_0DBF2E8B(void *func, s32 arg)
 s32 sceAtaScanDevice(void) { return 0; }
 s32 sceAtaExecPacketCmd(void) { return 0; }
 
-s32 sceAta_driver_137694B8(void) { return 0; }
-s32 sceAta_driver_2F774AE3(void) { return 0; }
-s32 sceAta_driver_2F7BE141(void) { return 0; }
-s32 sceAta_driver_30BFEDC3(void) { return 0; }
-s32 sceAta_driver_3265D064(void) { return 0; }
-s32 sceAta_driver_33E53775(void) { return 0; }
-s32 sceAta_driver_47B8CD42(void) { return 0; }
-s32 sceAta_driver_51844CB6(void) { return 0; }
-s32 sceAta_driver_52F330AB(void) { return 0; }
-s32 sceAta_driver_591F4A01(void) { return 0; }
-s32 sceAta_driver_5DBACD0F(void) { return 0; }
-s32 sceAta_driver_61368F99(void) { return 0; }
-s32 sceAta_driver_8B32C14C(void) { return 0; }
-s32 sceAta_driver_AAAE466C(void) { return 0; }
-s32 sceAta_driver_AC5755D8(void) { return 0; }
-s32 sceAta_driver_B4D5F4FE(void) { return 0; }
-s32 sceAta_driver_B624B950(void) { return 0; }
+s32 sceAtaGetByteLimitCount(void) { return 0; }
+s32 sceAtaCheckPacketCmdCompleteIE(void) { return 0; }
+s32 sceAtaWaitBusBusyIE(void) { return 0; }
+s32 sceAtaCheckXferReady(void) { return 0; }
+s32 sceAtaCheckPacketCmdComplete(void) { return 0; }
+s32 sceAtaExecPacketCmdIE(void) { return 0; }
+s32 sceAtaGetDriveStat(void) { return 0; }
+s32 sceAtaCheckDeviceReady(void) { return 0; }
+s32 sceAtaExecSetFeaturesCmd(void) { return 0; }
+s32 sceAtaIsNormalDriveStat(void) { return 0; }
+s32 sceAtaExecPacketCmdTS(void) { return 0; }
+s32 sceAtaGetErrorCodeFromReqSense(void) { return 0; }
+s32 sceAtaIsDvdDrive(void) { return 0; }
+s32 sceAtaCheckXferReadyIE(void) { return 0; }
+s32 sceAtaIsReadableDriveStat(void) { return 0; }
+s32 sceAtaAccessDataPortIE(void) { return 0; }
+s32 sceAtaAccessDataPortTS(void) { return 0; }
 s32 sceAta_driver_C144826E(void) { return 0; }
-s32 sceAta_driver_C344D497(void) { return 0; }
-s32 sceAta_driver_D530C7D2(void) { return 0; }
-s32 sceAta_driver_E0851D1A(void) { return 0; }
-s32 sceAta_driver_EE230A74(void) { return 0; }
-s32 sceAta_driver_FB95A220(void) { return 0; }
+s32 sceAtaAccessDataPort(void) { return 0; }
+s32 sceAtaSetupAtaBlock(void) { return 0; }
+s32 sceAtaIsUmdDrive(void) { return 0; }
+s32 sceAtaDoSoftResetBit(void) { return 0; }
+s32 sceAtaDisplayIPD(void) { return 0; }
 
 s32 module_start(SceSize args, void *argp);
 
