@@ -254,27 +254,128 @@ s32 sceDisplayGetMode(s32 *pMode, s32 *pWidth, s32 *pHeight)
 /* Framebuffer                                                               */
 /* ------------------------------------------------------------------------- */
 
-/* 0x00001814 - TODO: reverse (deferred framebuffer command engine). */
-s32 sceDisplay_driver_3E17FE8D(s32 cmd, s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync)
+/*
+ * 0x00001814
+ *
+ * The framebuffer command engine behind sceDisplaySetFrameBuf(). It validates
+ * the requested framebuffer address, stride and pixel format, then records the
+ * request in one of the four deferred command slots. With sync != 0 the change
+ * is queued (flag bit 1) for the VBLANK worker to apply; with sync == 0 the new
+ * address is handed to DMACPLUS immediately, but only when it keeps the pixel
+ * format and stride already programmed into that slot.
+ *
+ * (The retail build passes the fifth argument in $t0; uOFW uses the ordinary
+ * calling convention, so both this function and its caller agree on the stack.)
+ */
+s32 sceDisplay_driver_3E17FE8D(s32 slot, s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync)
 {
-    (void)cmd;
-    (void)topAddr;
-    (void)bufferWidth;
-    (void)pixelFormat;
-    (void)sync;
+    s32 oldK1;
+    s32 oldIntr;
+    SceDisplayFbCmd *cmd;
 
+    if ((u32)slot >= 4)
+        return SCE_ERROR_INVALID_INDEX;
+    if ((u32)sync >= 2)
+        return SCE_ERROR_INVALID_MODE;
+
+    if (topAddr != 0) {
+        u32 addr = (u32)topAddr;
+        s32 valid;
+
+        if ((addr & 0xF) != 0)
+            return SCE_ERROR_INVALID_POINTER;
+        /* The framebuffer must live in an addressable VRAM/RAM window. */
+        if (((addr >> 23) & 0x3F) == 8 && ((53 >> ((addr >> 29) & 7)) & 1))
+            valid = 1;
+        else
+            valid = (0x220202 >> ((addr >> 27) & 0x1F)) & 1;
+        if (!valid)
+            return SCE_ERROR_INVALID_POINTER;
+        if ((bufferWidth & 0x3F) != 0 || bufferWidth == 0)
+            return SCE_ERROR_INVALID_SIZE;
+    } else if ((bufferWidth & 0x3F) != 0) {
+        return SCE_ERROR_INVALID_SIZE;
+    }
+
+    if ((u32)pixelFormat >= 4)
+        return SCE_ERROR_INVALID_FORMAT;
+
+    oldK1 = pspShiftK1();
+    oldIntr = sceKernelCpuSuspendIntr();
+    cmd = &g_display.fbCmd[slot];
+
+    if (sync != 0) {
+        cmd->newFrameBuf = (void *)topAddr;
+        if (cmd->bufferWidth != bufferWidth || cmd->type != pixelFormat)
+            cmd->flags |= 2;
+        else
+            cmd->flags |= 1;
+        cmd->type = pixelFormat;
+        cmd->bufferWidth = bufferWidth;
+    } else {
+        if (cmd->type != pixelFormat || cmd->bufferWidth != bufferWidth) {
+            sceKernelCpuResumeIntr(oldIntr);
+            pspSetK1(oldK1);
+            return SCE_ERROR_INVALID_MODE;
+        }
+        cmd->curFrameBuf = (void *)topAddr;
+        if ((cmd->flags & 2) == 0) {
+            cmd->newFrameBuf = (void *)topAddr;
+            if (g_display.apitype == slot)
+                sceDmacplus_driver_A3AA8D00(topAddr);
+        }
+    }
+
+    sceKernelCpuResumeIntr(oldIntr);
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
-/* 0x00001A24 - TODO: reverse (framebuffer query engine). */
-s32 sceDisplay_driver_F338AAE0(s32 cmd, s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync)
+/*
+ * 0x00001A24
+ *
+ * The query engine behind sceDisplayGetFrameBuf(). It reports the framebuffer
+ * address, stride and pixel format recorded in a command slot. With sync == 1
+ * and a change pending it returns the queued (new) address; otherwise it
+ * returns the address currently scanned out, except for homebrew callers which
+ * always see the queued address.
+ */
+s32 sceDisplay_driver_F338AAE0(s32 slot, void **pTopAddr, s32 *pBufferWidth, s32 *pPixelFormat, s32 sync)
 {
-    (void)cmd;
-    (void)topAddr;
-    (void)bufferWidth;
-    (void)pixelFormat;
-    (void)sync;
+    s32 oldK1;
+    s32 oldIntr;
+    SceDisplayFbCmd *cmd;
 
+    if ((u32)slot >= 4)
+        return SCE_ERROR_INVALID_INDEX;
+
+    oldK1 = pspShiftK1();
+    if (!pspK1PtrOk(pTopAddr) || !pspK1PtrOk(pBufferWidth) || !pspK1PtrOk(pPixelFormat)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+    if (pTopAddr == NULL) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_POINTER;
+    }
+
+    oldIntr = sceKernelCpuSuspendIntr();
+    cmd = &g_display.fbCmd[slot];
+
+    if (sync == 1 && cmd->flags != 0) {
+        *pTopAddr = cmd->newFrameBuf;
+    } else {
+        *pTopAddr = cmd->curFrameBuf;
+        if (g_display.isHomebrew)
+            *pTopAddr = cmd->newFrameBuf;
+    }
+    if (pBufferWidth != NULL)
+        *pBufferWidth = cmd->bufferWidth;
+    if (pPixelFormat != NULL)
+        *pPixelFormat = cmd->type;
+
+    sceKernelCpuResumeIntr(oldIntr);
+    pspSetK1(oldK1);
     return SCE_ERROR_OK;
 }
 
@@ -285,9 +386,9 @@ s32 sceDisplaySetFrameBuf(void *topAddr, s32 bufferWidth, s32 pixelFormat, s32 s
 }
 
 /* 0x00001B94 */
-s32 sceDisplayGetFrameBuf(void *topAddr, s32 *bufferWidth, s32 *pixelFormat, s32 sync)
+s32 sceDisplayGetFrameBuf(void **topAddr, s32 *bufferWidth, s32 *pixelFormat, s32 sync)
 {
-    return sceDisplay_driver_F338AAE0(2, (s32)topAddr, (s32)bufferWidth, (s32)pixelFormat, sync);
+    return sceDisplay_driver_F338AAE0(2, topAddr, bufferWidth, pixelFormat, sync);
 }
 
 /* ------------------------------------------------------------------------- */
