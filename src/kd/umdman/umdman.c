@@ -40,7 +40,9 @@ SCE_SDK_VERSION(SDK_VERSION);
 static SceUID g_umdManMutex;            /* v0xA594 - driver mutex, lock count 1 */
 static s32    g_queuedTasks;            /* v0xA580 - bitmap of queued task types */
 static s32   *g_umdDev;                 /* v0xA4A0 - device object pointer */
-static s32    g_alarmFired;             /* v0xA3A4 - alarm "fired" flag */
+static s32    g_cmdTimerExpired;        /* v0xA3A4 - command-timeout alarm fired flag */
+static s32    g_bootFrom;               /* v0xA25C - BootFrom media kind (from init) */
+static s32    g_errorStatus;            /* v0x91C8 - last error status word */
 
 /*
  * Insert/eject UMD callback registry - retail table at v0xA3A8, two 16-byte
@@ -73,6 +75,15 @@ void *sceUmdManGetUmdDrive(s32 arg);
 /* sceUmd export used by the notify path, not declared in mediaman_kernel.h */
 extern SceUID sceUmdGetDetectUMDCallBackId(void);
 
+/*
+ * sceAta_driver imports resolved by NID (no published name). These thin query
+ * helpers take no arguments and return an s32 status/flag.
+ */
+extern s32 sceAta_driver_3F4388F8(void);   /* interrupt state flag */
+extern s32 sceAta_driver_8B32C14C(void);   /* drive is a DVD drive */
+extern s32 sceAta_driver_E0851D1A(void);   /* drive is a UMD drive */
+extern s32 sceAta_driver_61368F99(void);
+
 static s32 umdManNotifyDriveStatus(s32 status);
 static s32 umdManDispatchInsEject(s32 event, s32 arg2);
 
@@ -85,7 +96,7 @@ static SceUInt umdManAlarmHandler(void *common)
 
     (void)common;
     intr = sceKernelCpuSuspendIntr();
-    g_alarmFired = 1;
+    g_cmdTimerExpired = 1;
     sceKernelCpuResumeIntr(intr);
     return 0;
 }
@@ -139,7 +150,7 @@ SceUID sceUmdManSetAlarm(SceUInt usec)
     s32 intr;
 
     intr = sceKernelCpuSuspendIntr();
-    g_alarmFired = 0;
+    g_cmdTimerExpired = 0;
     sceKernelCpuResumeIntr(intr);
     return sceKernelSetAlarm(usec, umdManAlarmHandler, NULL);
 }
@@ -150,7 +161,7 @@ s32 sceUmdManCancelAlarm(SceUID alarmId)
     s32 intr;
 
     intr = sceKernelCpuSuspendIntr();
-    g_alarmFired = 0;
+    g_cmdTimerExpired = 0;
     sceKernelCpuResumeIntr(intr);
     return sceKernelCancelAlarm(alarmId);
 }
@@ -437,10 +448,10 @@ s32 sceUmdManValidateUMD(void)
     return 0;
 }
 
-// 0x4b20  0x40be225b  TODO: reverse
+/* 0x4b20  0x40BE225B - return the last recorded error status word */
 s32 sceUmdManGetErrorStatus(void)
 {
-    return 0;
+    return g_errorStatus;
 }
 
 // 0x4bc8  0x0d3ea203  TODO: reverse
@@ -449,16 +460,16 @@ s32 sceUmdManTerm(void)
     return 0;
 }
 
-// 0x4c2c  0x81e5e7be  TODO: reverse
+/* 0x4c2c  0x81E5E7BE - return the BootFrom media kind latched at init */
 s32 sceUmdManGetBootFrom(void)
 {
-    return 0;
+    return g_bootFrom;
 }
 
-// 0x4c38  0xc8d137fa  TODO: reverse
+/* 0x4c38  0xC8D137FA - thin wrapper over an ATA query */
 s32 sceUmdMan_driver_C8D137FA(void)
 {
-    return 0;
+    return sceAta_driver_61368F99();
 }
 
 // 0x55f0  0x2cbe959b  TODO: reverse
@@ -703,16 +714,16 @@ s32 sceUmdManUnRegisterInsertEjectUMDCallBack(s32 id)
     return err;
 }
 
-// 0x96d8  0x4fb913a3  TODO: reverse
+/* 0x96d8  0x4FB913A3 - return the ATA interrupt state flag */
 s32 sceUmdManGetIntrStateFlag(void)
 {
-    return 0;
+    return sceAta_driver_3F4388F8();
 }
 
-// 0x9808  0x2ce918b1  TODO: reverse
+/* 0x9808  0x2CE918B1 - return the command-timeout alarm flag */
 s32 sceUmdManGetCommandTimerFlag(void)
 {
-    return 0;
+    return g_cmdTimerExpired;
 }
 
 // 0xa240  0x1f9afff4  TODO: reverse
@@ -733,10 +744,10 @@ s32 sceUmdManGetDiscInfo4VSH(void)
     return 0;
 }
 
-// 0xa718  0x921e7b7d  TODO: reverse
+/* 0xa718  0x921E7B7D - return the cached media-ready flag */
 s32 sceUmdManGetReadyFlag(void)
 {
-    return 0;
+    return g_cachedPresence;
 }
 
 // 0xa724  0xd1478023  TODO: reverse
@@ -781,10 +792,10 @@ s32 sceUmdManUnRegisterImposeCallBack(void)
     return 0;
 }
 
-// 0xb534  0x65e2b3e0  TODO: reverse
+/* 0xb534  0x65E2B3E0 - query whether the drive is a DVD drive (via ATA) */
 s32 sceUmdManIsDvdDrive(void)
 {
-    return 0;
+    return sceAta_driver_8B32C14C();
 }
 
 // 0xc8a4  0x17f40d76  TODO: reverse
@@ -799,10 +810,10 @@ s32 sceUmdManSoftReset(void)
     return 0;
 }
 
-// 0xc8e4  0x3a05ac3c  TODO: reverse
+/* 0xc8e4  0x3A05AC3C - query whether the drive is a UMD drive (via ATA) */
 s32 sceUmdManIsUmdDrive(void)
 {
-    return 0;
+    return sceAta_driver_E0851D1A();
 }
 
 // 0xe288  0x291ae376  TODO: reverse
