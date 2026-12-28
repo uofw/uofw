@@ -55,7 +55,7 @@ SCE_SDK_VERSION(SDK_VERSION);
 s32 sceDisplayInit(void);
 
 static s32 displaySysEventHandler(s32 eventId, char *eventName, void *param, s32 *result);
-static void setBrightnessInternal(void);
+static void setBrightnessInternal(s32 level);
 static s32 readFrameClock(void);
 static s32 waitVblankStartCore(s32 count, s32 allowCallback);
 static s32 waitVblankCore(s32 allowCallback);
@@ -294,9 +294,40 @@ s32 sceDisplayGetFrameBuf(void *topAddr, s32 *bufferWidth, s32 *pixelFormat, s32
 /* Brightness / backlight                                                    */
 /* ------------------------------------------------------------------------- */
 
-/* 0x000012A8 - TODO: reverse (push brightness to the PWM backlight). */
-static void setBrightnessInternal(void)
+/*
+ * 0x000012A8
+ *
+ * Push a brightness level (0..100) to the PWM backlight channel. The level is
+ * scaled to a 0..25 duty step; on panels that report PWM info the duty is
+ * inverted. A transition to or from zero starts or stops the PWM channel,
+ * otherwise only the duty cycle is refreshed. (The scePwm_driver argument
+ * layout is inferred from the retail register usage.)
+ */
+static void setBrightnessInternal(s32 level)
 {
+    s32 duty;
+    s32 prevLevel;
+
+    duty = level / 4;
+    if (duty == 0 && level != 0)
+        duty = 1;
+    if (g_display.hasPwmInfo)
+        duty = 25 - duty;
+    duty &= 0xFFFF;
+
+    prevLevel = g_display.lastBrightness;
+    g_display.lastBrightness = level;
+
+    if (prevLevel == 0 && level != 0) {
+        scePwm_driver_94552DD4(0, g_display.pwmFreq);
+        g_display.pwmState = 2;
+    } else if (prevLevel != 0 && level == 0) {
+        g_display.pwmState = 0;
+        scePwm_driver_B99A9B50(1);
+        scePwm_driver_B99A9B50(0);
+    } else {
+        scePwm_driver_14FB5CD9(0, 1, duty);
+    }
 }
 
 /* 0x00001C18 - sceDisplay_driver_60112E07 */
@@ -309,7 +340,7 @@ s32 sceDisplaySetBrightness(s32 level, s32 arg1)
 
     g_display.brightness = level;
     if (g_display.brightnessInhibit == 0)
-        setBrightnessInternal();
+        setBrightnessInternal(level);
 
     return SCE_ERROR_OK;
 }
