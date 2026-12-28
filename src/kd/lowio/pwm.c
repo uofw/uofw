@@ -93,7 +93,7 @@ static s32 pwmSysEventHandler(s32 eventId, char *eventName __attribute__((unused
 }
 
 /* Subroutine scePwm_driver_94552DD4 - Address 0x000039C0 */
-s32 scePwm_driver_94552DD4(u32 channel, u32 clock, u16 period, u16 duty)
+s32 scePwm_driver_94552DD4(u32 channel, u32 clock, u32 period, u32 duty)
 {
     s32 state;
 
@@ -112,8 +112,8 @@ s32 scePwm_driver_94552DD4(u32 channel, u32 clock, u16 period, u16 duty)
 
     g_pwmState[channel] = PWM_STATE_RUNNING;
     HW_PWM_CTRL(channel) = clock & 0x3F;
-    HW_PWM_PERIOD(channel) = period;
-    HW_PWM_DUTY(channel) = duty;
+    HW_PWM_PERIOD(channel) = period & 0xFFFF;
+    HW_PWM_DUTY(channel) = duty & 0xFFFF;
     HW_PWM_UPDATE(channel) = 1;
     HW_PWM_ENABLE(channel) = 1;
 
@@ -147,7 +147,7 @@ s32 scePwm_driver_B99A9B50(u32 channel)
 }
 
 /* Subroutine scePwm_driver_14FB5CD9 - Address 0x00003AE8 */
-s32 scePwm_driver_14FB5CD9(u32 channel, u16 period, u16 duty)
+s32 scePwm_driver_14FB5CD9(u32 channel, u32 period, u32 duty)
 {
     if (channel >= PWM_CHANNEL_COUNT)
         return SCE_ERROR_INVALID_INDEX;
@@ -155,8 +155,8 @@ s32 scePwm_driver_14FB5CD9(u32 channel, u16 period, u16 duty)
     if (g_pwmState[channel] == PWM_STATE_STOPPING)
         return SCE_ERROR_BUSY;
 
-    HW_PWM_PERIOD(channel) = period;
-    HW_PWM_DUTY(channel) = duty;
+    HW_PWM_PERIOD(channel) = period & 0xFFFF;
+    HW_PWM_DUTY(channel) = duty & 0xFFFF;
     HW_PWM_UPDATE(channel) = 1;
 
     return 0;
