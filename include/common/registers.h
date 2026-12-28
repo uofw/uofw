@@ -20,6 +20,10 @@ static inline int pspGetK0(void)
  */
 register int g_k1 __asm__("$27");
 
+/*
+ * PARITY-Q146: pspGetK1 is a macro reading g_k1 directly (was a static inline), and pspK1PtrOk
+ * reads it into a local first. Shared include/common change, approved by the user.
+ */
 #define pspGetK1() (g_k1)
 
 static inline void pspSetK1(int k1)
@@ -73,16 +77,23 @@ static inline int pspSetGp(int gp)
     return oldGp;
 }
 
+static inline int pspGetFp(void)
+{
+    int fp;
+    asm("move %0, $fp" : "=r" (fp));
+    return fp;
+}
+
 static inline int pspGetSp(void)
 {
     int sp;
-    asm("move %0, $sp" : "=r" (sp));
+    asm __volatile__ ("move %0, $sp" : "=r" (sp));
     return sp;
 }
 
 static inline void pspSetSp(int sp)
 {
-    asm("move $sp, %0" : : "r" (sp));
+    asm __volatile__ ("move $sp, %0" : : "r" (sp));
 }
 
 static inline int pspGetRa(void)

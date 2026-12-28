@@ -101,6 +101,14 @@ s32 sceKernelGetThreadId(void);
 s32 sceKernelCheckThreadStack(void);
 
 /**
+ * Checks how much stack space is left for the current thread, from the user-mode thread data when it is
+ * available, otherwise (or when less than 64 bytes are left) through sceKernelCheckThreadStack().
+ *
+ * @return The current thread's stack space available, otherwise <0 on error.
+ */
+s32 _sceKernelCheckThreadStack(void);
+
+/**
  * Gets a tls address.
  *
  * @param uid Unique tls identifier.
@@ -192,17 +200,17 @@ s32 sceKernelUnlockLwMutex(SceLwMutex *mutex, s32 count);
  *
  * @return The mutex's lock count, otherwise <0 on error.
  */
-s32 Kernel_Library_3AD10D4D(SceLwMutex *mutex);
+s32 sceKernelQueryLwMutexLockCount(SceLwMutex *mutex);
 
 /**
- * \fixme Refers the lightweight mutex's status.
+ * Refers the lightweight mutex's status.
  *
  * @param mutex Pointer to a lightweight mutex structure.
- * @param addr Unknown.
+ * @param info Receives the status (info->size must be set).
  *
- * @return Unknown, may be SCE_ERROR_OK on success and <0 on error.
+ * @return SCE_ERROR_OK on success, otherwise <0 on error.
  */
-s32 sceKernelReferLwMutexStatus(SceLwMutex *mutex, u32 *addr);
+s32 sceKernelReferLwMutexStatus(SceLwMutex *mutex, SceKernelLwMutexInfo *info);
 
 /* Memory */
 

@@ -17,6 +17,13 @@
 #define MODULE_VERSION_NUMBER_CATEGORY_SIZE     (2) /* current number category size */
 
 /** Module Info section data. */
+/* Marks a char array that need not be NUL-terminated (GCC >= 8 warns otherwise when a string fills it). */
+#if defined(__GNUC__) && __GNUC__ >= 8
+#define SCE_NONSTRING __attribute__((nonstring))
+#else
+#define SCE_NONSTRING
+#endif
+
 typedef struct  {
     /** 
      * The attributes of a module. Bitwise OR'ed values from ::SceModuleAttribute 
@@ -25,8 +32,8 @@ typedef struct  {
     u16 modAttribute;
     /** The module version. Contains two number categories, minor, major. */
     u8 modVersion[MODULE_VERSION_NUMBER_CATEGORY_SIZE];
-    /** The name of the module. */
-    char modName[SCE_MODULE_NAME_LEN];
+    /** The name of the module. A name of SCE_MODULE_NAME_LEN characters is terminated by terminal only. */
+    char modName[SCE_MODULE_NAME_LEN] SCE_NONSTRING;
     /** String terminator (always '\0'). */
     s8 terminal;
     /** The global pointer of the module. */

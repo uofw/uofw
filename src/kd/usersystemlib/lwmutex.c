@@ -170,7 +170,7 @@ s32 sceKernelUnlockLwMutex(SceLwMutex *mutex, s32 count)
 
     mutex->lockCount = 0;
 
-    if (pspLl(&mutex->unk3) != 0) {
+    if (pspLl(&mutex->numWaitThreads) != 0) {
         mutex->lockCount = prevCount;
         // ThreadManForUser_BEED3A47
         return _sceKernelUnlockLwMutex(mutex, count);
@@ -185,8 +185,8 @@ s32 sceKernelUnlockLwMutex(SceLwMutex *mutex, s32 count)
     return SCE_ERROR_OK;
 }
 
-// Kernel_Library_3AD10D4D
-s32 Kernel_Library_3AD10D4D(SceLwMutex *mutex)
+// sceKernelQueryLwMutexLockCount
+s32 sceKernelQueryLwMutexLockCount(SceLwMutex *mutex)
 {
     if (g_thread == NULL) {
         // 0x80020064
@@ -210,8 +210,8 @@ s32 Kernel_Library_3AD10D4D(SceLwMutex *mutex)
 }
 
 // Kernel_Library_C1734599
-s32 sceKernelReferLwMutexStatus(SceLwMutex *mutex, u32 *addr)
+s32 sceKernelReferLwMutexStatus(SceLwMutex *mutex, SceKernelLwMutexInfo *info)
 {
     // ThreadManForUser_4C145944
-    return sceKernelReferLwMutexStatusByID(mutex->id, addr);
+    return sceKernelReferLwMutexStatusByID(mutex->id, info);
 }

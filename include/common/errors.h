@@ -116,6 +116,7 @@
 #define SCE_ERROR_ILLEGAL_CONTEXT                               0x80000030
 #define SCE_ERROR_CPUDI                                         0x80000031
 #define SCE_ERROR_SEMAPHORE                                     0x80000041
+#define SCE_ERROR_EVENT_FLAG                                    0x80000042
 #define SCE_ERROR_INVALID_ID                                    0x80000100
 #define SCE_ERROR_INVALID_NAME                                  0x80000101
 #define SCE_ERROR_INVALID_INDEX                                 0x80000102
