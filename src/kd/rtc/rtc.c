@@ -1054,55 +1054,97 @@ void sceRtcConvertLocalTimeToUTC(const u64 *tickLocal, u64 *tickUTC)
     sceRtcTickAddMinutes(tickUTC, tickLocal, res);
 }
 
-// TODO: Finish
+/*
+ * Number of days in each month, for a common year (indices 0-11) and a leap
+ * year (indices 12-23). Address 0x000043B4 in the retail module.
+ */
+static const s8 g_daysInMonth[24] = {
+    31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,   /* common year */
+    31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31,   /* leap year */
+};
+
+/**
+ * Test whether a year is a leap year.
+ *
+ * @param year The (proleptic Gregorian) year, must be positive.
+ *
+ * @return 1 if @p year is a leap year, 0 if not, SCE_ERROR_INVALID_ARGUMENT if
+ *         @p year is not positive.
+ */
 // Subroutine sceRtc_42307A17 - Address 0x00001774 - Aliases: sceRtc_driver_00F66D06
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcIsLeapYear(int year)
 {
-    //int oldYear = year >> 31;
-    /* Validate the year */
-    if (year <= 0) {
+    if (year <= 0)
         return SCE_ERROR_INVALID_ARGUMENT;
-    }
-    year *= 1374389535;
 
-    return SCE_ERROR_OK;
+    if (year % 400 == 0)
+        return 1;
+    if (year % 100 == 0)
+        return 0;
+
+    return (year % 4 == 0);
 }
 
-// DONE! TODO: Fix pointer ref.
+/**
+ * Get the number of days in a month.
+ *
+ * @param year  The year the month falls in (leap years have a 29-day February).
+ * @param month The month, 1 (January) to 12 (December).
+ *
+ * @return The day count (28-31), or SCE_ERROR_INVALID_ARGUMENT if @p year or
+ *         @p month is out of range.
+ */
 // Subroutine sceRtc_05EF322C - Address 0x000017DC - Aliases: sceRtc_driver_1DAB3CF3
 // Exported in sceRtc
 // Exported in sceRtc_driver
-s32 sceRtcGetDaysInMonth (int year, int month)
+s32 sceRtcGetDaysInMonth(int year, int month)
 {
-    int oldMonth = month;
-    s32 res;
+    if (year < 1 || month < 1 || month >= 13)
+        return SCE_ERROR_INVALID_ARGUMENT;
 
-    // Confirm ASM.
-    if ((year < 1 || oldMonth < 1) != 0) {
-        res = SCE_ERROR_INVALID_ARGUMENT;
-    } else if (oldMonth < 13) {
-        //if (sceRtcIsLeapYear(?) == SCE_ERROR_OK) {
-            //res = *((s8*) (oldMonth + 0x000043B4))[11];
-        //}
-    }
+    if (sceRtcIsLeapYear(year))
+        return g_daysInMonth[month + 11];
 
-    return res;
+    return g_daysInMonth[month - 1];
 }
 
-// TODO: Finish and verify.
+/**
+ * Validate a broken-down date.
+ *
+ * Fields are checked in order; the first invalid one determines the result.
+ *
+ * @param date The date to check.
+ *
+ * @return SCE_ERROR_OK if every field is in range, otherwise the matching
+ *         ::pspRtcCheckValidErrors code for the first field that is not.
+ */
 // Subroutine sceRtc_4B1B5E82 - Address 0x0000184C - Aliases: sceRtc_driver_4B1B5E82
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcCheckValid(const pspTime *date)
 {
-    const pspTime *pDate = date;
+    int days;
 
-    /* Validate the year */
-    if (pDate->year == 0) {
-        return -1;
-    }
+    if (date->year == 0 || date->year >= 10000)
+        return PSP_TIME_INVALID_YEAR;
+    if (date->month == 0 || date->month >= 13)
+        return PSP_TIME_INVALID_MONTH;
+
+    days = sceRtcIsLeapYear(date->year) ? g_daysInMonth[date->month + 11]
+                                        : g_daysInMonth[date->month - 1];
+    if (date->day == 0 || (s32)date->day > days)
+        return PSP_TIME_INVALID_DAY;
+
+    if (date->hour >= 24)
+        return PSP_TIME_INVALID_HOUR;
+    if (date->minutes >= 60)
+        return PSP_TIME_INVALID_MINUTES;
+    if (date->seconds >= 60)
+        return PSP_TIME_INVALID_SECONDS;
+    if (date->microseconds > 999999)
+        return PSP_TIME_INVALID_MICROSECONDS;
 
     return SCE_ERROR_OK;
 }
@@ -1200,10 +1242,19 @@ u32 sceRtcGetTickResolution(void)
 // Exported in sceRtc_driver
 s32 sceRtcGetDayOfWeek(int year, int month, int day)
 {
-    (void)year;
-    (void)month;
-    (void)day;
-    return SCE_ERROR_OK;
+    int monthAdj, yearAdj;
+
+    /* Treat January and February as months 13 and 14 of the previous year. */
+    if (month <= 2) {
+        monthAdj = month + 12;
+        yearAdj = year - 1;
+    } else {
+        monthAdj = month;
+        yearAdj = year;
+    }
+
+    return (day + (13 * monthAdj + 8) / 5
+            + yearAdj + yearAdj / 4 - yearAdj / 100 + yearAdj / 400) % 7;
 }
 
 // Subroutine sceRtc_F006F264 - Address 0x000025D4 - Aliases: sceRtc_driver_74772CCC
