@@ -826,45 +826,41 @@ s32 sceRtcIsAlarmed(void)
     return res;
 }
 
-// TODO: Fix this. Needs to be revised.
 // Subroutine sceRtc_FB3B18CD - Address 0x00000E54 - Aliases: sceRtc_driver_530A903E
 // Exported in sceRtc
 // Exported in sceRtc_driver
 s32 sceRtcRegisterCallback(SceUID id)
 {
     int oldK1 = pspShiftK1();
-    //SceUID *oldID = (SceUID *)id;
-    s32 res = SCE_ERROR_OK;
-    //s16 temp = 2;
-    //SceSysmemUidCB **cbUID;
-    //s32 intr;
+    SceSysmemUidCB *cb;
+    s32 intr;
+    s32 res;
 
-    //if (sceKernelGetThreadmanIdType() != SCE_KERNEL_TMID_Callback) {
-        res = SCE_ERROR_INVALID_ID;
-    //} else {
-        //SceUID uid = sceKernelGetUIDcontrolBlock(id, cbUID);
-        //a1 = pspGetK1() >> 31;
-        //a0 = 2;
-        //if (uid != SCE_ERROR_OK) {
-        //    res = SCE_ERROR_PRIV_REQUIRED;
-        //} else {
-            if ((pspGetK1() >> 31) != 0) {
-                //temp = (u16)id[11] & 2;
-            } else {
-                res = SCE_ERROR_ALREADY;
-            }
+    /* The id must name a callback object. */
+    if (sceKernelGetThreadmanIdType(id) != SCE_KERNEL_TMID_Callback) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_ID;
+    }
+    /* Resolve its control block. */
+    if (sceKernelGetUIDcontrolBlock(id, &cb) != SCE_ERROR_OK) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
+    /* A user-mode caller must own a callback flagged for kernel access. */
+    if (pspK1IsUserMode() && (cb->attr & 2) == 0) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_PRIV_REQUIRED;
+    }
 
-            //intr = sceKernelCpuSuspendIntr();
-
-            if (ctx.rtc_cb < 0) {
-                ctx.rtc_cb = id;
-                res = SCE_ERROR_OK;
-                //sceKernelNotifyCallback(oldID, sceRtcIsAlarmed());
-            }
-
-            //sceKernelCpuResumeIntr(intr);
-        //}
-    //}
+    res = SCE_ERROR_ALREADY;
+    intr = sceKernelCpuSuspendIntr();
+    /* Only one alarm callback may be registered at a time. */
+    if (ctx.rtc_cb < 0) {
+        ctx.rtc_cb = id;
+        sceKernelNotifyCallback(id, sceRtcIsAlarmed());
+        res = SCE_ERROR_OK;
+    }
+    sceKernelCpuResumeIntr(intr);
 
     pspSetK1(oldK1);
     return res;
