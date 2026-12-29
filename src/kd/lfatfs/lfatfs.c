@@ -3522,7 +3522,138 @@ static int lfatfsDrvMkdir(SceIoIob *iob, char *path, SceMode mode)
     sceKernelPowerUnlockForUser(0);
     return ret;
 }
-static int lfatfsDrvRmdir(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
+/* argument block for the Rmdir request run on the extended kernel stack */
+typedef struct {
+    SceIoIob   *iob;        /* +0x00 */
+    const char *path;       /* +0x04 */
+} LfatfsRmdirArg;
+
+/*
+ * 0x4b08 : remove a directory. The path must name a directory other than "."
+ * or ".." and the directory must be empty (only "." / ".." / deleted slots and
+ * volume labels tolerated). Its entry is removed and its cluster chain freed.
+ */
+static int lfatfsRealRmdir(SceIoIob *iob, const char *path)
+{
+    LfatfsFs   *fs = &g_lfatfsFs;
+    LfatfsUnit *unit;
+    LfatfsNode *node = NULL;
+    u8   entry[32];
+    const char *sep, *base;
+    int  idx, ret, fret, n;
+
+    idx = iob->i_unit;
+    if (idx < 0 || idx >= fs->unitCount)
+        return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+    unit = &fs->units[idx];
+    if (!(unit->flags & 1))
+        return SCE_ERROR_KERNEL_NO_SUCH_DEVICE;
+
+    ret = lfatfsResolvePath(iob, &node, unit, path, NULL);
+    if (ret < 0)
+        return ret;
+
+    if (!(node->dirEntry[0x0b] & 0x10)) {           /* not a directory */
+        ret = SCE_ERROR_ERRNO_NOT_A_DIRECTORY;
+        goto finish;
+    }
+
+    /* the final path component ("." / ".." cannot be removed) */
+    sep = strrchr((char *)path, '/');
+    if (sep != NULL) {
+        base = sep + 1;
+    } else {
+        sep = strrchr((char *)path, ':');
+        base = (sep != NULL) ? sep + 1 : path;
+    }
+    if (strcmp(base, ".") == 0 || strcmp(base, "..") == 0) {
+        ret = SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        goto finish;
+    }
+
+    /* the directory must hold nothing but "." / ".." / deleted / label slots */
+    for (;;) {
+        n = lfatfsReadReal(node, entry, 32, 1);
+        if (n < 0) {
+            ret = n;
+            goto finish;
+        }
+        if (n < 32)
+            break;                                  /* reached the end */
+        if (entry[0] == 0xe5)                       /* deleted slot */
+            continue;
+        if (entry[0] == 0)                          /* end-of-directory marker */
+            break;
+        if (entry[0x0b] & 0x08)                     /* volume label */
+            continue;
+        if (!(entry[0x0b] & 0x10)) {                /* a file: not empty */
+            ret = SCE_ERROR_ERRNO_DIRECTORY_IS_NOT_EMPTY;
+            goto finish;
+        }
+        if (memcmp(entry, ".          ", 11) == 0)
+            continue;
+        if (memcmp(entry, "..         ", 11) == 0)
+            continue;
+        ret = SCE_ERROR_ERRNO_DIRECTORY_IS_NOT_EMPTY;   /* a sub-directory */
+        goto finish;
+    }
+
+    ret = lfatfsDeleteDirEntry(node);
+    if (ret < 0)
+        goto finish;
+    ret = lfatfsTruncate(unit, (int)node->startCluster);
+    if (ret < 0)
+        goto finish;
+    ret = 0;
+
+finish:
+    if (node != NULL)
+        lfatfsFreeNode(node);
+    fret = lfatfsFlushUnit(unit);
+    if (fret < 0)
+        return fret;
+    if (unit->unk58 != 0) {
+        u32 info[2];
+
+        info[0] = (u32)unit->unk5c;
+        info[1] = unit->unk60;
+        lfatfsWriteRange(unit, (int)(unit->unk58 << unit->sectorShift) + 488, info, 8);
+    }
+    return ret;
+}
+
+/* 0x3454 : unpack the Rmdir request and run it on the extended kernel stack */
+static s32 lfatfsRmdirWorker(void *argp)
+{
+    LfatfsRmdirArg *arg = (LfatfsRmdirArg *)argp;
+
+    return lfatfsRealRmdir(arg->iob, arg->path);
+}
+
+/*
+ * 0x2144 : the rmdir device op. Checks write permission, then removes the
+ * directory under the power lock and driver mutex on an extended kernel stack.
+ */
+static int lfatfsDrvRmdir(SceIoIob *iob, char *path)
+{
+    LfatfsRmdirArg arg;
+    int ret;
+
+    ret = lfatfsCheckWritePerm(iob);
+    if (ret != 0)
+        return ret;
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    arg.iob = iob;
+    arg.path = path;
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsRmdirWorker, &arg);
+    lfatfsFlush();
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
 /* argument block for the Dopen request run on the extended kernel stack */
 typedef struct {
     SceIoIob   *iob;        /* +0x00 */
