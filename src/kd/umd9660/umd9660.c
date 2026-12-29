@@ -179,6 +179,16 @@ typedef struct {
 } Umd9660Ctx;               /* 0x18 */
 
 /**
+ * One slot of the read-ahead cache directory: a 16-aligned block address plus
+ * a valid flag. The driver keeps two of these rings (see Umd9660Mgr).
+ */
+typedef struct {
+    u8  valid;              /* 0x00: 1 when the slot holds a cached block address */
+    u8  pad[3];             /* 0x01 */
+    u32 addr;               /* 0x04: 16-aligned block address */
+} Umd9660CacheBlock;        /* 0x08 */
+
+/**
  * Module-wide manager state (single global instance).
  *
  * The data segment is one dominant global (seg1 memsz 0x1d14). Because the
@@ -220,9 +230,20 @@ typedef struct {
     u8 unk1440[0x1480 - 0x1440];            /* 0x1440 */
     s32 lastReadTimeLo;                     /* 0x1480: sceKernelGetSystemTimeWide low word */
     s32 lastReadTimeHi;                     /* 0x1484: sceKernelGetSystemTimeWide high word */
-    u8 unk1488[0x1c40 - 0x1488];            /* 0x1488 */
+    s32 unk1488;                            /* 0x1488 */
+    s32 unk148C;                            /* 0x148c */
+    s32 unk1490;                            /* 0x1490 */
+    s32 unk1494;                            /* 0x1494 */
+    /* Read-ahead cache directory: two block-address rings and their indices. */
+    s32 blockCountA;                        /* 0x1498: ring index into blocksA[] */
+    s32 blockCountB;                        /* 0x149c: ring index into blocksB[] */
+    s32 prefetchBase;                       /* 0x14a0: base address for the prefetch sizer */
+    s32 prefetchCount;                      /* 0x14a4: block-list length for the prefetch sizer */
+    u8 unk14A8[0x14c0 - 0x14a8];            /* 0x14a8 */
+    Umd9660CacheBlock blocksA[232];         /* 0x14c0 .. 0x1c00 */
+    Umd9660CacheBlock blocksB[8];           /* 0x1c00 .. 0x1c40 */
     Umd9660Pool pool[2];                    /* 0x1c40 .. 0x1d10 */
-    u8 unk1d10[0x1d14 - 0x1d10];            /* 0x1d10 .. 0x1d14 */
+    s32 unk1D10;                            /* 0x1d10: prefetch sizer scratch */
 } Umd9660Mgr;
 
 static Umd9660Mgr g_umd9660;
@@ -548,10 +569,134 @@ static s32 umd9660_sub_5d4c(u32 lbn, s32 sectors, s32 flagA, s32 flagB, s32 *out
     return 0;
 }
 
-/* sub_6d48: read-ahead prefetch worker (stubbed until the C3 leaf pass). */
-static s32 umd9660_sub_6d48(u32 lbn, s32 sectors, s32 flagA, s32 flagB)
+/*
+ * sub_70b0: split the byte range [start, start+len) into 16-aligned blocks.
+ * Returns the number of 16-byte blocks covering the range and reports the
+ * aligned-down start and aligned-up end through the out pointers.
+ */
+static s32 umd9660_sub_70b0(u32 start, u32 len, u32 *alignedStart, u32 *alignedEnd)
 {
-    (void)lbn; (void)sectors; (void)flagA; (void)flagB;
+    u32 base = start & ~0xFu;
+    u32 lastBlock = (start + len - 1) & ~0xFu;
+
+    *alignedStart = base;
+    *alignedEnd = lastBlock + 16;
+    if (base < lastBlock)
+        return (s32)((lastBlock - base) >> 4) + 1;
+    return 1;
+}
+
+/*
+ * Append up to `count` consecutive 16-aligned block addresses (base, base+16,
+ * ...) to one cache-directory ring. A free slot, if any, takes the first block;
+ * otherwise insertion starts at the current ring index and overwrites. The ring
+ * index is left pointing one past the last slot written.
+ *
+ * Retail inlines this identical loop once per ring (blocksA/blocksB); it is
+ * factored here into a single helper.
+ */
+static void umd9660AddCacheBlocks(Umd9660CacheBlock *blocks, s32 cap, s32 *index,
+                                  u32 base, s32 count)
+{
+    s32 i;
+    s32 slot;
+    s32 placed;
+    u32 off;
+
+    for (i = 0; i < cap; i++) {
+        if (blocks[i].valid != 1)
+            break;
+    }
+    if (i < cap) {
+        slot = i;           /* free slot found */
+        placed = 0;
+    } else {
+        slot = *index;      /* ring full: overwrite from the current index */
+        placed = 1;
+    }
+
+    off = 0;
+    for (i = 0; i < count; i++) {
+        if (slot >= cap)
+            slot = 0;
+        *index = slot;
+        if (!placed) {
+            if (blocks[slot].valid != 1) {
+                blocks[slot].valid = 1;
+                blocks[slot].addr = base + off;
+                off += 16;
+                placed = 1;
+            }
+        } else {
+            blocks[slot].addr = base + off;
+            blocks[slot].valid = 1;
+            off += 16;
+        }
+        if (i + 1 < count)
+            slot++;
+    }
+    *index = slot + 1;
+}
+
+/*
+ * sub_6ef8: add a run of 16-aligned block addresses to one of the two cache
+ * directory rings. A non-zero `ring` selects the small ring (blocksB[8]); zero
+ * selects the large ring (blocksA[232]).
+ */
+static void umd9660_sub_6ef8(u32 base, s32 count, s32 ring)
+{
+    if (ring != 0)
+        umd9660AddCacheBlocks(g_umd9660.blocksB, 8, &g_umd9660.blockCountB, base, count);
+    else
+        umd9660AddCacheBlocks(g_umd9660.blocksA, 232, &g_umd9660.blockCountA, base, count);
+}
+
+/*
+ * sub_70e8 / sub_7118: size the read-ahead prefetch for the current run and
+ * queue it. The block count is derived from the 64-bit value
+ * (prefetchCount:prefetchBase) - 40000 divided by 8000, biased by 64 and
+ * clamped to 1008; the clamped byte count is recorded in unk1D10 and the
+ * corresponding block count (/16) is inserted at `blockEnd`.
+ */
+static s32 umd9660_sub_70e8(u32 blockEnd, s32 ring)
+{
+    s32 count = g_umd9660.prefetchCount;    /* 0x14a4 */
+    s32 base  = g_umd9660.prefetchBase;     /* 0x14a0 */
+    s32 clamped;
+
+    if (count > 0 || (count == 0 && (u32)base > 39999)) {
+        u64 span = ((((u64)(u32)count) << 32) | (u32)base) - 40000;
+        s32 scaled = (s32)(span / 8000) + 64;
+        clamped = (scaled < 1008) ? scaled : 1008;
+    } else {
+        clamped = 64;
+    }
+
+    g_umd9660.unk1D10 = clamped;
+    umd9660_sub_6ef8(blockEnd, clamped / 16, ring);
+    return 0;
+}
+
+/*
+ * sub_6d48: queue a read-ahead prefetch for the byte range [start, start+len).
+ * The range is split into 16-aligned blocks (sub_70b0) which are inserted into
+ * the directory; when `ring` is zero the aligned end is also sized and queued
+ * through the prefetch sizer. The third argument is dead in retail.
+ */
+static s32 umd9660_sub_6d48(u32 start, s32 len, s32 unused, s32 ring)
+{
+    u32 alignedStart;
+    u32 alignedEnd;
+    s32 count;
+
+    (void)unused;
+    g_umd9660.unk1D10 = 0;
+    count = umd9660_sub_70b0(start, (u32)len, &alignedStart, &alignedEnd);
+    umd9660_sub_6ef8(alignedStart, count, ring);
+    if (ring == 0)
+        umd9660_sub_70e8(alignedEnd, 0);
+    else
+        g_umd9660.unk1D10 = 0;
     return 0;
 }
 
