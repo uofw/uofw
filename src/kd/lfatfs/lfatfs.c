@@ -25,6 +25,7 @@
 #include <iofilemgr_kernel.h>
 #include <lowio_nand.h>
 #include <lowio_sysreg.h>
+#include <modulemgr_init.h>
 #include <sysmem_kdebug.h>
 #include <sysmem_sysclib.h>
 #include <threadman_kernel.h>
@@ -154,9 +155,12 @@ typedef struct {
     LflashZone *zones;      /* +0x34 : per-zone translation table */
     u32 geomIndex;          /* +0x38 : selected g_flashGeometry row */
     const u32 *geomRow;     /* +0x3c : &g_flashGeometry[geomIndex][0] */
-    u32 dirty;              /* +0x40 */
-    u8  reserved44[0x10];   /* +0x44..0x53 */
-    u32 unk54;              /* +0x54 */
+    u32 mountCount;         /* +0x40 : mount reference count (lflashMount/lflashSync) */
+    u32 unk44;              /* +0x44 */
+    SceUID zonePool;        /* +0x48 : fixed-pool (Fpl) for the zone descriptor array */
+    SceUID descPool;        /* +0x4c : fixed-pool (Fpl) for the data/spare/page buffers */
+    SceUID tempPool;        /* +0x50 : fixed-pool (Fpl) for the open scratch buffer */
+    SceUID lptPool;         /* +0x54 : fixed-pool (Fpl) for the per-zone LPTs */
     SceUID nodePool;        /* +0x58 : fixed-pool (Fpl) for LflashFreeNode */
     u8  reserved5c[0x04];   /* +0x5c..0x5f */
     LflashHandle handles[16];   /* +0x60..0x25f : per-open handle / scramble table */
@@ -178,6 +182,17 @@ typedef struct {
     u32 pageShift;          /* +0x1c : log2(pageSize) */
     u8  reserved20[0x24];   /* +0x20..0x43 */
 } LflashDevInfo;
+
+/*
+ * Fixed-pool option block passed to sceKernelCreateFpl by the mount path. The
+ * uofw header's SceKernelFplOptParam carries only the size word, but retail
+ * passes an 8-byte block whose second word is the 64-byte allocation alignment,
+ * so the closure uses this two-word local and casts it.
+ */
+typedef struct {
+    SceSize size;           /* +0x00 : 8 */
+    u32 align;              /* +0x04 : 0x40 */
+} LflashFplOptParam;
 
 /* lflash (logical block device) operations */
 static int   lflashDrvInit(SceIoDeviceEntry *dev);
@@ -237,6 +252,25 @@ static int   lflashCacheFill(LflashDev *dev, u32 physBlock, u32 scramble);      
 static void  lflashCacheStore(LflashDev *dev, u32 pageInBlock, const void *data); /* 0x7f68 */
 static int   lflashCacheWritePage(LflashDev *dev, u32 sector, const void *data);  /* 0x971c */
 static int   lflashSync(LflashDev *dev);                            /* 0x9dfc */
+/* lflash mount / open closure (DrvOpen). */
+static void *lflashFplAlloc(const char *name, LflashDev *dev, SceUID *outUID, u32 size); /* 0x9244 */
+static void  lflashFreeZonePool(LflashDev *dev);                    /* 0x92b4 */
+static void  lflashFreeTempPool(LflashDev *dev);                    /* 0x92f8 */
+static void  lflashDeriveScramble(LflashHandle *h, u32 fuseLow, u32 fuseHigh, int index); /* 0x8e20 */
+static int   lflashMount(LflashDev *dev);                           /* 0xa62c */
+static int   lflashZoneDescAlloc(LflashDev *dev);                   /* 0x7f9c */
+static int   lflashBuildZones(LflashDev *dev);                      /* 0x7d6c */
+static int   lflashZoneFinalizeAll(LflashDev *dev);                 /* 0x7ee4 */
+static int   lflashZoneInit(LflashDev *dev, LflashZone *zone, u32 zoneIndex); /* 0x9878 */
+static int   lflashZoneScan(LflashDev *dev, u32 zoneIndex, LflashZone *zone); /* 0x9958 */
+static int   lflashZoneFinalize(LflashDev *dev, LflashZone *zone);  /* 0x9b40 */
+static int   lflashParseSummary(LflashDev *dev, const u8 *hdr);     /* 0x80d0 */
+static int   lflashSummaryChecksum(const u8 *hdr);                  /* 0x9e98 */
+static int   lflashReadSpare(LflashDev *dev, u32 pageBase, u8 *spareDst, u32 scramble); /* 0xa394 */
+static int   lflashOpenWorker(SceIoIob *iob, const char *path, int flags, SceMode mode, void *buf); /* 0xa038 */
+static int   lflashBindHandles(LflashDev *dev, u8 *buf, int flag);  /* 0xa758 */
+static int   lflashParsePath(const char *path, int *partNum, int *partIdx, int *single); /* 0xaa9c */
+static const char *lflashStrtol(const char *str, int *out);         /* 0xabc8 */
 int          lfatfsAuthorize(void);                       /* 0xacec / export BED8D616 */
 
 /*
@@ -674,7 +708,7 @@ static int lflashInitGeometry(LflashDev *dev)
     dev->blockSize = pageSize * pagesPerBlock;
     dev->unk2c = dev->geomRow[1] * pagesPerBlock;
     dev->unk30 = dev->geomRow[5] * pagesPerBlock;
-    dev->dirty = 0;
+    dev->mountCount = 0;
     return 0;
 }
 
@@ -727,7 +761,42 @@ static int lflashDrvExit(SceIoDeviceEntry *dev)
     (void)dev;
     return (lfatfsPermCheck() != 0) ? SCE_ERROR_ERRNO_NO_PERM : 0;
 }
-static int lflashDrvOpen(SceIoIob *iob, char *path, int flags, SceMode mode) { (void)iob; (void)path; (void)flags; (void)mode; return 0; }
+/*
+ * 0x853c : open a partition on the lflash block device. Allocates a scratch
+ * buffer for the partition-table scan, runs the mount/bind worker under the
+ * device semaphore and frees the scratch buffer. The worker's result is
+ * intentionally discarded by retail, so a successful semaphore cycle always
+ * reports success; the scratch buffer is leaked only if the semaphore itself
+ * fails (matching retail's early returns).
+ */
+static int lflashDrvOpen(SceIoIob *iob, char *path, int flags, SceMode mode)
+{
+    LflashDev *dev = &g_lflashDev;
+    void *buf;
+    int ret;
+
+    if (lflashIobPermCheck(iob) != 0)
+        return SCE_ERROR_ERRNO_NO_PERM;
+
+    buf = lflashFplAlloc("SceLflashArea", dev, &dev->tempPool, 4096);
+    if (buf == NULL)
+        return SCE_ERROR_ERRNO_NO_MEMORY;
+
+    ret = sceKernelWaitSema(dev->sema, 1, NULL);
+    if (ret < 0)
+        return ret;
+
+    /* Retail clamps the worker's result against the (zero) permission code and
+       then discards it: the open outcome is decided by the handle bind inside. */
+    (void)lflashOpenWorker(iob, path, flags, mode, buf);
+
+    ret = sceKernelSignalSema(dev->sema, 1);
+    if (ret < 0)
+        return ret;
+
+    lflashFreeTempPool(dev);
+    return 0;
+}
 /*
  * 0x9dfc : flush the write-back cache and drop one reference on the pending-sync
  * count. The flush result is intentionally discarded, so the call always
@@ -736,8 +805,8 @@ static int lflashDrvOpen(SceIoIob *iob, char *path, int flags, SceMode mode) { (
 static int lflashSync(LflashDev *dev)
 {
     lflashFlush(dev);
-    if (dev->dirty != 0)
-        dev->dirty--;
+    if (dev->mountCount != 0)
+        dev->mountCount--;
     return 0;
 }
 
@@ -785,11 +854,796 @@ static int lflashDrvClose(SceIoIob *iob)
     ret = sceKernelSignalSema(dev->sema, 1);
     if (ret < 0)
         return ret;
-    if (dev->dirty != 0)
-        dev->dirty--;
+    if (dev->mountCount != 0)
+        dev->mountCount--;
     ret = lflashFlush(dev);
     return (ret < 0) ? ret : 0;
 }
+
+/*
+ * ---------------------------------------------------------------------------
+ * lflash mount / open closure
+ *
+ * Opening a partition mounts the device (building the per-zone translation
+ * tables either from an on-media LPT summary or by scanning the NAND), then
+ * binds a per-open handle onto the requested MBR/EBR partition. Everything
+ * here is reachable only from lflashDrvOpen.
+ * ---------------------------------------------------------------------------
+ */
+
+/* Rotate a 32-bit value right by n (matching the MIPS rorv semantics). */
+static u32 lflashRor32(u32 x, u32 n)
+{
+    n &= 31;
+    return n ? ((x >> n) | (x << (32 - n))) : x;
+}
+
+/* Little-endian halfword / word loads from an unaligned byte pointer. */
+static u32 lflashReadLE16(const u8 *p)
+{
+    return (u32)(p[0] | (p[1] << 8));
+}
+
+static u32 lflashReadLE32(const u8 *p)
+{
+    return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
+}
+
+/* Compare an 8-byte FAT FsType label, treating NUL bytes as spaces. */
+static int lflashFsTypeEquals(const char *want, const u8 *src)
+{
+    char tmp[8];
+    int i;
+
+    for (i = 0; i < 8; i++)
+        tmp[i] = (src[i] == 0) ? ' ' : (char)src[i];
+    return memcmp(want, tmp, 8) == 0;
+}
+
+/*
+ * 0x9244 : allocate a single aligned block from a freshly created fixed pool.
+ * The pool UID is stored through outUID only once the pool exists; a NULL
+ * return means either the pool or the block could not be allocated. The dev
+ * argument is accepted for call-site symmetry but ignored (retail reuses the
+ * register for the pool's partition id).
+ */
+static void *lflashFplAlloc(const char *name, LflashDev *dev, SceUID *outUID, u32 size)
+{
+    LflashFplOptParam opt;
+    SceUID uid;
+    void *block = NULL;
+
+    (void)dev;
+    opt.size = 8;
+    opt.align = 0x40;
+    uid = sceKernelCreateFpl(name, 1, 0, size, 1, (SceKernelFplOptParam *)&opt);
+    if (uid < 0)
+        return NULL;
+    *outUID = uid;
+    if (sceKernelTryAllocateFpl(uid, &block) < 0)
+        return NULL;
+    return block;
+}
+
+/* 0x92b4 : release the zone-descriptor pool, clearing the UID on success. */
+static void lflashFreeZonePool(LflashDev *dev)
+{
+    if (dev->zonePool != 0) {
+        if (sceKernelDeleteFpl(dev->zonePool) >= 0)
+            dev->zonePool = 0;
+    }
+}
+
+/* 0x92f8 : release the open scratch-buffer pool, clearing the UID on success. */
+static void lflashFreeTempPool(LflashDev *dev)
+{
+    if (dev->tempPool != 0) {
+        if (sceKernelDeleteFpl(dev->tempPool) >= 0)
+            dev->tempPool = 0;
+    }
+}
+
+/*
+ * 0x8e20 : derive the two NAND scramble keys for a partition handle from the
+ * fuse id. Scrambling is enabled per partition index by a bit in g_bootArg
+ * (only the low eight indices can be enabled). The keys mix the fuse halves
+ * with index-dependent rotations and fall back to fixed constants when the
+ * mix degenerates to zero.
+ */
+static void lflashDeriveScramble(LflashHandle *h, u32 fuseLow, u32 fuseHigh, int index)
+{
+    u32 enabled = (u32)(g_bootArg & (1 << index)) & 0xff;
+    u32 k0, k1, v;
+
+    if (enabled == 0)
+        k0 = 0;
+    else {
+        v = fuseLow ^ lflashRor32(fuseHigh, (u32)(0 - index * 2));
+        k0 = (v != 0) ? v : lflashRor32(0xc4536de6u, (u32)(0 - index));
+    }
+    h->scramble0 = k0;
+
+    if (enabled == 0)
+        k1 = 0;
+    else if (index == 3)
+        k1 = 0x3c22812au;
+    else {
+        v = (fuseLow ^ lflashRor32(fuseHigh, (u32)(index * 3))) ^ 0x556d81feu;
+        k1 = (v != 0) ? v : lflashRor32(0x556d81feu, (u32)index);
+    }
+    h->scramble1 = k1;
+    if (k1 == 0)
+        h->scramble0 = 0;
+}
+
+/*
+ * 0x9e98 : additive checksum over the LPT summary header. The first 56 bytes
+ * are summed as words; the two trailing counts each add a single halfword
+ * (sampled once) repeated count/2 times.
+ */
+static int lflashSummaryChecksum(const u8 *hdr)
+{
+    u32 sum = 0;
+    u32 count;
+    u32 i;
+    u16 v;
+
+    for (i = 0; i < 56; i += 4)
+        sum += *(const u32 *)(hdr + i);
+
+    count = *(const u32 *)(hdr + 0x08);
+    if (count != 0) {
+        v = **(const u16 *const *)(hdr + 0x38);
+        for (i = 0; i < count; i += 2)
+            sum += v;
+    }
+
+    count = *(const u32 *)(hdr + 0x0c);
+    if (count != 0) {
+        v = *(const u16 *)(hdr + 0x40);
+        for (i = 0; i < count; i += 2)
+            sum += v;
+    }
+    return (int)sum;
+}
+
+/*
+ * 0x9878 : initialize one zone descriptor from the geometry, allocating its
+ * Logical Page Table from the device LPT pool if it does not have one yet and
+ * marking every logical slot empty (0xffff). The free list starts empty.
+ */
+static int lflashZoneInit(LflashDev *dev, LflashZone *zone, u32 zoneIndex)
+{
+    const u32 *geomRow = dev->geomRow;
+    void *lpt = NULL;
+    u32 i;
+
+    zone->unk00 = zoneIndex;
+    zone->endLogical = (u16)(geomRow[4] * (zoneIndex + 1));
+    zone->physBlockEnd = (u16)(geomRow[3] * (zoneIndex + 1));
+    zone->baseLogical = (u16)(geomRow[4] * zoneIndex);
+    zone->physBlockStart = (u16)(geomRow[3] * zoneIndex);
+
+    if (zone->lpt == NULL) {
+        if (sceKernelTryAllocateFpl(dev->lptPool, &lpt) < 0)
+            lpt = NULL;
+        zone->lpt = (u16 *)lpt;
+        if (lpt == NULL)
+            return (int)0x80270001;
+    }
+
+    for (i = 0; i < geomRow[4]; i++)
+        zone->lpt[i] = 0xffff;
+
+    zone->freeTail = NULL;
+    zone->freeCount = 0;
+    zone->freeHead = NULL;
+    return 0;
+}
+
+/*
+ * 0xa394 : read one block's spare area straight from the NAND (bypassing the
+ * LPT). The first four bytes of the raw spare are the ECC/management header;
+ * the twelve bytes that follow are copied to the caller. Correctable and
+ * uncorrectable ECC statuses are reported verbatim.
+ */
+static int lflashReadSpare(LflashDev *dev, u32 pageBase, u8 *spareDst, u32 scramble)
+{
+    u8 localSpare[16];
+    int ret;
+
+    if (sceNandLock(0) >= 0)
+        sceNandSetScramble(scramble);
+    ret = sceNandReadExtraOnly(pageBase + (dev->pagesPerBlock << 6), localSpare, 1);
+    sceNandUnlock();
+    memcpy(spareDst, localSpare + 4, 12);
+
+    if (ret >= 0)
+        return 0;
+    if (ret == (int)0x80230003)
+        return (int)0x80230003;
+    if (ret == (int)0x80230009)
+        return (int)0x80230009;
+    return ret;
+}
+
+/*
+ * 0x9958 : scan the physical blocks of one zone and rebuild its LPT from the
+ * spare areas. Blocks are accepted when their spare marks them valid, used and
+ * owning an in-range logical block. A block that fails ECC, is out of range or
+ * is a stale duplicate is erased (recycled to the free list); when two blocks
+ * claim the same logical block the newer generation wins. Always succeeds.
+ */
+static int lflashZoneScan(LflashDev *dev, u32 zoneIndex, LflashZone *zone)
+{
+    u8 spare[12];
+    u8 spare2[12];
+    u32 ppb = dev->pagesPerBlock;
+    u32 phys;
+
+    lflashZoneInit(dev, zone, zoneIndex);
+
+    for (phys = zone->physBlockStart; phys < zone->physBlockEnd; phys++) {
+        u32 logical;
+        u16 existing;
+        int thisFlag, existFlag, eraseThis;
+        int bad;
+
+        sceNandLock(0);
+        sceNandSetScramble(0);
+        bad = sceNandIsBadBlock(phys * ppb + (ppb << 6));
+        sceNandUnlock();
+        if (bad != 0)
+            continue;
+
+        if (lflashReadSpare(dev, phys * ppb, spare, 0) == (int)0x80230003) {
+            lflashEraseBlock(dev, zone, phys);
+            continue;
+        }
+        if (!(spare[10] & 0x80))
+            continue;
+        if ((spare[10] & 0x60) != 0x60)
+            continue;
+
+        logical = lflashGetBE16(spare);
+        if (logical == 0xffff || logical < zone->baseLogical || logical >= zone->endLogical) {
+            lflashEraseBlock(dev, zone, phys);
+            continue;
+        }
+
+        existing = zone->lpt[logical - zone->baseLogical];
+        if (existing == 0xffff) {
+            lflashLptStore(zone, logical, (u16)phys);
+            continue;
+        }
+
+        lflashReadSpare(dev, existing * ppb, spare2, 0);
+        thisFlag = spare[10] & 0x10;
+        existFlag = spare2[10] & 0x10;
+        if (thisFlag != existFlag)
+            eraseThis = ((u16)phys < existing);
+        else
+            eraseThis = (thisFlag != 0);
+
+        if (eraseThis)
+            lflashEraseBlock(dev, zone, phys);
+        else {
+            lflashEraseBlock(dev, zone, existing);
+            lflashLptStore(zone, logical, (u16)phys);
+        }
+    }
+    return 0;
+}
+
+/*
+ * 0x9b40 : fill any holes left in a zone's LPT after the scan. Each unmapped
+ * logical block is backed by a fresh block popped from the free list, erased
+ * and written out. Runs out of free blocks -> no-free-space error.
+ */
+static int lflashZoneFinalize(LflashDev *dev, LflashZone *zone)
+{
+    u32 ppb;
+    u32 logical;
+    int freeBlock;
+    int ret;
+
+    if (zone->freeCount == 0)
+        return SCE_ERROR_ERRNO_DEVICE_NO_FREE_SPACE;
+    if (zone->baseLogical >= zone->endLogical)
+        return 0;
+
+    for (logical = zone->baseLogical; logical < zone->endLogical; logical++) {
+        if (zone->lpt[logical - zone->baseLogical] != 0xffff)
+            continue;
+
+        freeBlock = lflashFreeListPop(dev, zone);
+        /* lflashFreeListPop returns 1 (not 0xffff) when empty, so this guard is
+           dead in practice; kept to mirror retail's 0x9b40. */
+        if (freeBlock == 0xffff)
+            return SCE_ERROR_ERRNO_DEVICE_NO_FREE_SPACE;
+
+        lflashCacheFill(dev, (u32)freeBlock, 0);
+        ppb = dev->pagesPerBlock;
+        sceNandLock(1);
+        sceNandEraseBlock((u32)freeBlock * ppb + (ppb << 6));
+        sceNandUnlock();
+
+        ret = lflashWriteBlock(dev, (u32)freeBlock, logical);
+        if (ret != 0)
+            return ret;
+        lflashLptStore(zone, logical, (u16)freeBlock);
+        if (zone->freeCount == 0)
+            return (int)0x80270001;
+    }
+    return 0;
+}
+
+/*
+ * 0x80d0 : fast-mount path. If the kernel handed us a valid on-media LPT
+ * summary (two magic words plus a matching checksum), load each zone's LPT and
+ * free list straight from it instead of scanning the NAND. Returns 0 on a
+ * successful fast mount, or a non-zero 0x8027011x code when the summary is
+ * absent or corrupt (so the caller falls back to a full scan).
+ */
+static int lflashParseSummary(LflashDev *dev, const u8 *hdr)
+{
+    const u32 *geomRow = dev->geomRow;
+    SceUID uid;
+    const u16 *summaryLpt;
+    const u16 *fl;
+    LflashZone *zone;
+    u32 zi, i, count;
+
+    if (hdr == NULL)
+        return (int)0x80270110;
+    if (*(const u32 *)(hdr + 0x00) != 0x5c2f430b)
+        return (int)0x80270110;
+    if (*(const u32 *)(hdr + 0x34) != 0x78a4db53)
+        return (int)0x80270110;
+    if (*(const u32 *)(hdr + 0x3c) != (u32)lflashSummaryChecksum(hdr))
+        return (int)0x80270111;
+
+    uid = sceKernelCreateFpl("SceLflashLPTFree", 1, 0, sizeof(LflashFreeNode),
+                             (geomRow[3] - geomRow[4]) * geomRow[2], NULL);
+    if (uid >= 0)
+        dev->nodePool = uid;
+
+    summaryLpt = *(const u16 *const *)(hdr + 0x38);
+    fl = (const u16 *)(hdr + 64);
+    zone = dev->zones;
+
+    for (zi = 0; zi < geomRow[2]; zi++) {
+        const u16 *src;
+
+        lflashZoneInit(dev, zone, zi);
+        src = summaryLpt + geomRow[4] * zi;
+        for (i = 0; i < geomRow[4]; i++)
+            zone->lpt[i] = src[i];
+
+        count = fl[1];
+        fl += 2;
+        for (i = 0; i < count; i++)
+            lflashFreeListPush(dev, zone, *fl++);
+
+        zone++;
+    }
+    return 0;
+}
+
+/*
+ * 0x7f9c : allocate the per-device mount buffers. Creates the LPT fixed pool,
+ * the zone-descriptor array (if not already present) and the combined block /
+ * spare / page scratch buffer, carving the latter into its 64-byte-aligned
+ * regions. Always succeeds (allocation failures are tolerated here and caught
+ * later when the buffers are used).
+ */
+static int lflashZoneDescAlloc(LflashDev *dev)
+{
+    const u32 *geomRow = dev->geomRow;
+    LflashFplOptParam opt;
+    SceUID uid;
+    u32 alignBlock, alignSpare, alignPage;
+    u8 *buf;
+
+    dev->cachePhysical = 0xffff;
+    dev->cacheLogical = 0xffff;
+
+    opt.size = 8;
+    opt.align = 0x40;
+    uid = sceKernelCreateFpl("SceLflashLPT", 1, 0, geomRow[4] * 2, geomRow[2],
+                             (SceKernelFplOptParam *)&opt);
+    if (uid >= 0)
+        dev->lptPool = uid;
+
+    if (dev->zones == NULL)
+        dev->zones = lflashFplAlloc("SceLflashSegment", dev, &dev->zonePool,
+                                    geomRow[2] * sizeof(LflashZone));
+
+    alignBlock = (dev->blockSize + 63) & ~63u;
+    alignSpare = (dev->pagesPerBlock * 12 + 63) & ~63u;   /* 12 spare bytes / page */
+    alignPage = (dev->pageSize + 63) & ~63u;
+    dev->unk08 = alignBlock + alignSpare + alignPage + 64;
+
+    buf = lflashFplAlloc("SceLflashBuffer", dev, &dev->descPool, dev->unk08);
+    dev->dataBuf = buf;
+    dev->spareBuf = buf + alignBlock;
+    dev->unk14 = (u32)(buf + alignBlock + alignSpare);
+    dev->unk18 = (u32)(buf + alignBlock + alignSpare + alignPage);
+    return 0;
+}
+
+/*
+ * 0x7d6c : build the per-zone translation tables. Allocates and clears the
+ * zone array, then tries the fast-mount summary; failing that, scans every
+ * zone from the NAND. A scan failure unwinds the LPTs and the zone array.
+ */
+static int lflashBuildZones(LflashDev *dev)
+{
+    const u8 *hdr;
+    u32 z, i;
+
+    if (dev->zones == NULL) {
+        dev->zones = lflashFplAlloc("SceLflashSegment", dev, &dev->zonePool,
+                                    dev->geomRow[2] * sizeof(LflashZone));
+        if (dev->zones == NULL)
+            return (int)0x80270001;
+    }
+
+    memset(dev->zones, 0, dev->geomRow[2] * sizeof(LflashZone));
+
+    hdr = (const u8 *)sceKernelInitLptSummary();
+    if (lflashParseSummary(dev, hdr) == 0)
+        return 0;       /* a valid on-media summary skips the NAND scan */
+
+    for (z = 0; z < dev->geomRow[2]; z++) {
+        /* lflashZoneScan always returns 0; the cleanup below is kept for
+           structural fidelity with retail's 0x7e70 tail. */
+        if (lflashZoneScan(dev, z, &dev->zones[z]) != 0) {
+            for (i = 0; i < dev->geomRow[2]; i++) {
+                if (dev->zones[i].lpt != NULL) {
+                    sceKernelFreeFpl(dev->lptPool, dev->zones[i].lpt);
+                    dev->zones[i].lpt = NULL;
+                }
+            }
+            if (dev->zones != NULL) {
+                lflashFreeZonePool(dev);
+                dev->zones = NULL;
+            }
+            return (int)0x80270001;
+        }
+    }
+    return 0;
+}
+
+/* 0x7ee4 : finalize every zone's LPT after the build. */
+static int lflashZoneFinalizeAll(LflashDev *dev)
+{
+    u32 z;
+    int ret;
+
+    for (z = 0; z < dev->geomRow[2]; z++) {
+        ret = lflashZoneFinalize(dev, &dev->zones[z]);
+        if (ret < 0)
+            return ret;
+    }
+    return 0;
+}
+
+/*
+ * 0xa62c : mount the device. Nested mounts just bump the reference count; the
+ * first mount allocates the buffers, the free-node pool, disables write
+ * protection and builds then finalizes the zone tables.
+ */
+static int lflashMount(LflashDev *dev)
+{
+    SceUID uid;
+    int ret;
+
+    if (dev->mountCount != 0) {
+        dev->mountCount++;
+        return 0;
+    }
+
+    ret = lflashZoneDescAlloc(dev);
+    if (ret < 0)
+        return ret;
+
+    uid = sceKernelCreateFpl("SceLflashLPTFree", 1, 0, sizeof(LflashFreeNode),
+                             (dev->geomRow[3] - dev->geomRow[4]) * dev->geomRow[2], NULL);
+    if (uid >= 0)
+        dev->nodePool = uid;
+
+    lflashDisableWriteProtect();
+
+    ret = lflashBuildZones(dev);
+    if (ret != 0)
+        return ret;
+
+    ret = lflashZoneFinalizeAll(dev);
+    if (ret != 0)
+        return ret;
+
+    dev->mountCount++;
+    return 0;
+}
+
+/*
+ * 0xa758 : bind per-open handles onto the partitions of the device. When flag
+ * is set, or the first sector is not an MBR, or it is a bare FAT boot sector,
+ * the whole device becomes a single handle. Otherwise the MBR primary entries
+ * are bound, extended partitions are walked through their EBR chain, and each
+ * handle gets its scramble keys derived from the fuse id. Falls back to the
+ * whole-device handle when no partition is bound.
+ */
+static int lflashBindHandles(LflashDev *dev, u8 *buf, int flag)
+{
+    u64 fuse = sceSysregGetFuseId();
+    u32 fuseLow = (u32)fuse;
+    u32 fuseHigh = (u32)(fuse >> 32);
+    LflashHandle *h = &dev->handles[0];
+    LflashHandle *h0;
+    int count = 0;
+    u8 ptable[64];
+    int e;
+
+    if (flag != 0)
+        goto wholeDevice;
+
+    if (lflashReadPages(dev, 0, buf) < 0)
+        goto wholeDevice;
+    if (lflashReadLE16(buf + 0x1fe) != 0xaa55)
+        goto wholeDevice;
+
+    if (buf[0x26] == 0x29) {
+        if (lflashFsTypeEquals("FAT12   ", buf + 0x36) ||
+            lflashFsTypeEquals("FAT16   ", buf + 0x36))
+            goto wholeDevice;
+    } else if (buf[0x42] == 0x29) {
+        if (lflashFsTypeEquals("FAT32   ", buf + 0x52))
+            goto wholeDevice;
+    }
+
+    memcpy(ptable, buf + 446, 64);
+
+    for (e = 0; e < 4 && count < 16; e++) {
+        const u8 *entry = ptable + e * 16;
+        u8 type = entry[4];
+
+        if (type == 0)
+            continue;
+
+        if (type == 5 || type == 0x0f) {
+            u32 extBase = lflashReadLE32(entry + 8);
+            u32 ebrBase = extBase;
+
+            if (lflashReadPages(dev, extBase, buf) < 0)
+                continue;
+
+            while (lflashReadLE16(buf + 0x1fe) == 0xaa55) {
+                u8 entryType = buf[450];
+                u8 linkType;
+
+                if (entryType == 0 || entryType == 5 || entryType == 0x0f)
+                    break;
+
+                h->unk00 = (u32)dev;
+                count++;
+                h->unk04 = buf[450];
+                h->baseSector = ebrBase + lflashReadLE32(buf + 454);
+                h->sectorCount = lflashReadLE32(buf + 458);
+                lflashDeriveScramble(h, fuseLow, fuseHigh, count - 1);
+                h++;
+                if (count >= 16)
+                    goto done;
+
+                linkType = buf[466];
+                if (linkType != 5 && linkType != 0x0f)
+                    break;
+                ebrBase = extBase + lflashReadLE32(buf + 470);
+                if (lflashReadPages(dev, ebrBase, buf) < 0)
+                    break;
+            }
+            continue;
+        }
+
+        /* primary partition entry */
+        h->unk04 = type;
+        h->sectorCount = lflashReadLE32(entry + 12);
+        h->baseSector = lflashReadLE32(entry + 8);
+        h->unk00 = (u32)dev;
+        lflashDeriveScramble(h, fuseLow, fuseHigh, count);
+        count++;
+        h++;
+    }
+
+done:
+    if (count > 0)
+        return 0;
+
+wholeDevice:
+    h0 = &dev->handles[0];
+    h0->unk04 = 0;
+    h0->baseSector = 0;
+    h0->unk00 = (u32)dev;
+    h0->sectorCount = dev->unk30 - 1;
+    h0->scramble0 = 0;
+    h0->scramble1 = 0;
+    return 0;
+}
+
+/*
+ * 0xabc8 : minimal strtol used by the lflash path parser. Consumes an optional
+ * run of sign characters (each '-' toggling the sign), an optional "0x"/"0"
+ * base prefix, then base-16/8/10 digits (lowercase hex only). The parsed value
+ * is written through out and the pointer past the last digit is returned.
+ */
+static const char *lflashStrtol(const char *str, int *out)
+{
+    const char *p = str;
+    int neg = 0;
+    int base = 10;
+    int c;
+    u32 acc;
+
+    *out = 0;
+
+    c = (signed char)*p;
+    if (c == '+' || c == '-') {
+        for (;;) {
+            if (c == '-')
+                neg ^= 1;
+            c = (signed char)p[1];
+            if (c != '+' && c != '-')
+                break;
+            p++;
+        }
+        p++;
+        c = (signed char)*p;
+    }
+
+    if (c == '0') {
+        if ((signed char)p[1] == 'x') {
+            base = 16;
+            p += 2;
+        } else {
+            base = 8;
+            p++;
+        }
+        c = (signed char)*p;
+    }
+
+    acc = 0;
+    while (c != 0) {
+        int digit;
+
+        if ((u8)(c - '0') < 10)
+            digit = c - '0';
+        else if ((u8)(c - 'a') < 6)
+            digit = c - 'a' + 10;
+        else
+            break;
+        if (digit >= base)
+            break;
+        acc = acc * (u32)base + (u32)digit;
+        p++;
+        c = (signed char)*p;
+    }
+
+    *out = neg ? -(int)acc : (int)acc;
+    return p;
+}
+
+/*
+ * 0xaa9c : parse an "lflash" open path of the form "<unit>[,<partition>]" or
+ * "<unit>,single". The first number is the device unit, the optional second
+ * the partition index; the literal "single" selects whole-device mode. Returns
+ * 0 on a well-formed path, -1 otherwise.
+ */
+static int lflashParsePath(const char *path, int *partNum, int *partIdx, int *single)
+{
+    const char *p;
+
+    *single = 0;
+    *partIdx = 0;
+    *partNum = 0;
+
+    p = lflashStrtol(path, partNum);
+    if (*p == 0)
+        return 0;
+    if (*p != ',')
+        return -1;
+
+    if (strcmp("single", p + 1) == 0) {
+        *single = 1;
+        return 0;
+    }
+
+    p = lflashStrtol(p + 1, partIdx);
+    if (*p != 0)
+        return -1;
+    return 0;
+}
+
+/*
+ * 0xa038 : the open worker. Mounts the device, parses the path and binds (or
+ * selects) the requested partition handle, storing it in SceIoIob::i_private
+ * and bumping the open count. On an already-initialized device it selects an
+ * existing handle; otherwise it initializes the whole-device handle or binds
+ * the partition table. A partition index of -1 means the whole device.
+ */
+static int lflashOpenWorker(SceIoIob *iob, const char *path, int flags, SceMode mode, void *buf)
+{
+    LflashDev *dev = &g_lflashDev;
+    LflashHandle *h;
+    int partNum, partIdx, single;
+    int ret;
+    u32 f;
+
+    (void)mode;
+
+    if (lflashIobPermCheck(iob) != 0)
+        return SCE_ERROR_ERRNO_NO_PERM;
+
+    ret = lflashMount(dev);
+    if (ret < 0)
+        return ret;
+
+    if (path == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (lflashParsePath(path, &partNum, &partIdx, &single) < 0)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (!(partIdx < 16))
+        return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
+
+    f = dev->unk00;
+    if (f & 1) {
+        /* device already initialized: select an existing partition handle */
+        if (flags & 0x800)
+            return SCE_ERROR_ERRNO_DEVICE_BUSY;
+        if (f & 0x10)
+            return SCE_ERROR_ERRNO_DEVICE_BUSY;
+        if (partIdx < 0) {
+            if (!(f & 8))
+                return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+            partIdx = 0;
+        } else {
+            if (f & 8)
+                return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        }
+        h = &dev->handles[partIdx];
+        if (h->unk00 == 0)
+            return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
+        iob->i_private = h;
+        dev->openCount++;
+        return 0;
+    }
+
+    /* device not initialized yet: build the partition handles */
+    if (partIdx < 0) {
+        h = &dev->handles[0];
+        h->unk04 = 0;
+        h->baseSector = 0;
+        dev->unk00 = f | 8;
+        h->unk00 = (u32)dev;
+        h->sectorCount = dev->unk30;
+        h->scramble1 = 0;
+        h->scramble0 = 0;
+        partIdx = 0;
+    } else {
+        lflashBindHandles(dev, (u8 *)buf, single);
+    }
+
+    h = &dev->handles[partIdx];
+    if (h->unk00 == 0)
+        return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
+
+    f = dev->unk00;
+    dev->unk00 = (flags & 0x800) ? (f | 0x11) : (f | 1);
+    iob->i_private = h;
+    dev->openCount++;
+    return 0;
+}
+
 /*
  * ---------------------------------------------------------------------------
  * lflash NAND block-translation core
