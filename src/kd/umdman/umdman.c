@@ -48,7 +48,19 @@ static s32    g_dmaAlarmFired;          /* v0xA3A0 - DMA transfer-timeout alarm 
 static s32    g_umdActivated;           /* v0xA39C - "driver started" flag set by the
                                          * init/start path (sub_8a18); gates Activate */
 static SceUID g_dmaEvf;                  /* v0x00C0 - DMA handshake event flag id */
+static SceUID g_dmaSema;                 /* v0x00D0 - DMA completion semaphore, waited on
+                                          * by the SPK-restart status sync and deleted by
+                                          * the term path */
 static s32    g_dmaSel;                  /* v0x00E0 - current DMA operation selector */
+/*
+ * SPK-restart DMA scratch buffers (retail .bss at v0x0000 / v0x0100, returned by
+ * the two leaf accessors used by sceUmdManSPKRestart). The restart path hands
+ * their addresses to a selector-1 DMA move (one 28-byte fragment from each); the
+ * buffer contents are prepared by the firmware-load path (not yet reversed).
+ * Sized to the addressed range; their absolute .bss offsets are independent.
+ */
+static u32    g_spkDmaTableA[7];         /* v0x0000 */
+static u32    g_spkDmaTableB[7];         /* v0x0100 */
 /*
  * Worker-thread priority bookkeeping. umdman runs three kernel threads; the
  * priority primitive (0x266580BB) changes all three together and caches each
@@ -207,6 +219,17 @@ s32 sceUmdManGetIntrStateFlag(void);
 /* sceSysreg_driver: the ATA bus clock is gated around each command. */
 extern s32 sceSysregAtaBusClockEnable(void);                          /* 0x16909002 */
 extern s32 sceSysregAtaBusClockDisable(void);                         /* 0xB6C10DF0 */
+
+/*
+ * DMA-engine leaves defined later in the file (near the DMA controller block),
+ * forward-declared here because the sceUmdManSPKRestart path below precedes them.
+ */
+static s32  umdManDmaEngineEnable(void);
+static void umdManDmaOrCtrl(u32 bits);
+static s32  umdManDmaIssue(s32 sel);
+static s32  umdManDmaWait(s32 sel, u32 *out, s32 arg);
+static s32  umdManDmaCheckStatus(u32 *out);
+static s32  umdManDmaDispatch(s32 sel, s32 len, const u32 *desc);
 
 /*
  * The ATAPI device signature byte (0xB0 = UMD drive) that sceAta stores while
@@ -466,15 +489,205 @@ static s32 umdManDispatchInsEject(s32 event, s32 arg2)
 /* ======================================================================== */
 
 /*
- * 0x1f8c  0xED53D164 - UMD/ATA controller hardware bring-up:
- *   sceSysregAtaBusClockEnable; program controller registers; enable
- *   interrupt 6 and sub-interrupts 1..7; build command/handler tables;
- *   initialise the request queue and start the worker thread.
- * TODO: reverse fully.
+ * 0x05f4 - DMA status gate used by the SPK-restart path. Rejects a negative
+ * apitype, then (under a short critical section bracketed by the DMA completion
+ * semaphore) inspects the engine status register (0xBDF00018): bit 0x10 marks a
+ * pending transfer that must be acknowledged, bit 0x100 selects between a plain
+ * status write-back and OR-ing the restart bit. apitype 0xB0 (UMD) takes the
+ * acknowledge-only branch; other types also set status bit 0.
+ */
+static s32 umdManSpkDmaStatusSync(s32 apitype)
+{
+    u32 status;
+
+    if (apitype < 0)
+        return 0x80211005;
+
+    pspSync();
+    status = *(volatile u32 *)0xBDF00018;
+    if ((status & 0x10) == 0)
+        return (apitype == 0xB0) ? 0 : 0x80211005;
+
+    sceKernelWaitSema(g_dmaSema, 1, NULL);
+    if ((status & 0x100) != 0) {
+        if (apitype == 0xB0)
+            *(volatile u32 *)0xBDF00018 = *(volatile u32 *)0xBDF00018;
+    } else {
+        if (apitype != 0xB0)
+            *(volatile u32 *)0xBDF00018 |= 1;
+    }
+    sceKernelSignalSema(g_dmaSema, 1);
+    return 0;
+}
+
+/*
+ * 0x07d8 - arm the DMA interrupt/source bits: for each set flag OR the matching
+ * bit into the DMA control register (0xBDF00028), bracketed by sync. Retail
+ * passes the first eight flags in a0..a3/t0..t3 and the last two on the stack;
+ * the compiler marshals them as ordinary arguments here.
+ */
+static void umdManDmaArmSources(s32 b0, s32 b1, s32 b2, s32 b3, s32 b4,
+                                s32 b5, s32 b6, s32 b7, s32 b8, s32 b9)
+{
+    pspSync();
+    if (b0) *(volatile u32 *)0xBDF00028 |= 0x1;
+    if (b1) *(volatile u32 *)0xBDF00028 |= 0x2;
+    if (b2) *(volatile u32 *)0xBDF00028 |= 0x10;
+    if (b3) *(volatile u32 *)0xBDF00028 |= 0x20;
+    if (b4) *(volatile u32 *)0xBDF00028 |= 0x40;
+    if (b5) *(volatile u32 *)0xBDF00028 |= 0x80;
+    if (b6) *(volatile u32 *)0xBDF00028 |= 0x10000;
+    if (b7) *(volatile u32 *)0xBDF00028 |= 0x20000;
+    if (b8) *(volatile u32 *)0xBDF00028 |= 0x40000;
+    if (b9) *(volatile u32 *)0xBDF00028 |= 0x80000;
+    pspSync();
+}
+
+/* 0x1754 - kick the selector-11 DMA used by the restart path: OR the control
+ * bits, issue selector 11 and, on success, wait for the transfer to drain. */
+static s32 umdManSpkDmaKick11(void)
+{
+    u32 waitOut;
+    s32 r;
+
+    umdManDmaOrCtrl(0xF0003);
+    r = umdManDmaIssue(11);
+    if (r == 0)
+        r = umdManDmaWait(11, &waitOut, 0);
+    return r;
+}
+
+/* 0x17a4 / 0x17b0 - base-address accessors for the two SPK-restart DMA scratch
+ * buffers (retail returns &global+0 and &global+0x100). Kept noinline so the
+ * restart path's two jal call sites match. */
+static void * __attribute__((noinline)) umdManSpkDmaTableA(void)
+{
+    return g_spkDmaTableA;
+}
+
+static void * __attribute__((noinline)) umdManSpkDmaTableB(void)
+{
+    return g_spkDmaTableB;
+}
+
+/* 0x1ef4 - conditional selector-2 DMA kick: only runs while the engine's
+ * transfer-count register (0xBDF0001C) is below 17. On an issue success it
+ * waits for the transfer; on an issue failure it samples the completion
+ * status instead. */
+static s32 umdManSpkDmaKick2(void)
+{
+    u32 statusOut;
+    s32 r;
+
+    if (*(volatile u32 *)0xBDF0001C >= 17)
+        return 0;
+
+    umdManDmaOrCtrl(0xF0003);
+    r = umdManDmaIssue(2);
+    if (r == 0)
+        return umdManDmaWait(2, &statusOut, 0);
+    return umdManDmaCheckStatus(&statusOut);
+}
+
+/* 0x1f68 - set the engine "transfer armed" bit (0x4) in control register
+ * 0xBDF00038, bracketed by sync. */
+static void __attribute__((noinline)) umdManDmaArmTransfer(void)
+{
+    u32 v = *(volatile u32 *)0xBDF00038;
+
+    pspSync();
+    *(volatile u32 *)0xBDF00038 = v | 4;
+    pspSync();
+}
+
+/* 0x2c94 - run the selector-1 scatter/gather DMA move for the descriptor 'desc':
+ * OR the control bits, program the descriptor (dispatch), issue selector 1 and
+ * wait for completion, returning the first error encountered. */
+static s32 umdManSpkDmaMove(const u32 *desc)
+{
+    u32 waitOut;
+    s32 r;
+
+    if (desc == NULL)
+        return 0x80010016;
+
+    umdManDmaOrCtrl(0xF0003);
+    r = umdManDmaDispatch(1, 0, desc);
+    if (r != 0)
+        return r;
+    r = umdManDmaIssue(1);
+    if (r != 0)
+        return r;
+    return umdManDmaWait(1, &waitOut, 0);
+}
+
+/*
+ * 0x1f8c  0xED53D164 - UMD/ATA controller hardware bring-up. Enables the ATA bus
+ * clock and the DMA engine, kicks the selector-11 priming transfer, arms the
+ * engine, then enables UMD interrupt 6 and its sub-interrupts 1..7. It builds a
+ * selector-1 DMA move descriptor from the two scratch tables (one 28-byte
+ * fragment each), gates it through umdManSpkDmaStatusSync, arms every DMA source
+ * and, for a UMD drive (apitype 0xB0), runs the selector-2 follow-up. Finally it
+ * clears the cached disc-info word.
  */
 s32 sceUmdManSPKRestart(s32 apitype)
 {
-    (void)apitype;
+    u32 desc[20];
+    u32 *tableA;
+    u32 *tableB;
+    s32 r;
+
+    sceSysregAtaBusClockEnable();
+    umdManDmaEngineEnable();
+    umdManSpkDmaKick11();
+    umdManDmaEngineEnable();
+    umdManDmaArmTransfer();
+
+    sceKernelEnableIntr(6);
+    sceKernelEnableSubIntr(6, 1);
+    sceKernelEnableSubIntr(6, 2);
+    sceKernelEnableSubIntr(6, 3);
+    sceKernelEnableSubIntr(6, 4);
+    sceKernelEnableSubIntr(6, 5);
+    sceKernelEnableSubIntr(6, 6);
+    sceKernelEnableSubIntr(6, 7);
+
+    tableA = umdManSpkDmaTableA();
+    tableB = umdManSpkDmaTableB();
+
+    /* Selector-1 move: six source fragment pointers (only the first carries a
+     * non-zero 28-byte size) and four destination fragment pointers. */
+    desc[0]  = (u32)(tableA + 0);
+    desc[1]  = (u32)(tableA + 1);
+    desc[2]  = (u32)(tableA + 2);
+    desc[3]  = (u32)(tableA + 3);
+    desc[4]  = (u32)(tableA + 4);
+    desc[5]  = (u32)(tableA + 5);
+    desc[6]  = 28;
+    desc[7]  = 0;
+    desc[8]  = 0;
+    desc[9]  = 0;
+    desc[10] = 0;
+    desc[11] = 0;
+    desc[12] = (u32)(tableB + 0);
+    desc[13] = (u32)(tableB + 1);
+    desc[14] = (u32)(tableB + 2);
+    desc[15] = (u32)(tableB + 3);
+    desc[16] = 28;
+    desc[17] = 0;
+    desc[18] = 0;
+    desc[19] = 0;
+
+    r = umdManSpkDmaStatusSync(apitype);
+    if (r >= 0)
+        umdManSpkDmaMove(desc);
+
+    umdManDmaArmSources(1, 1, 1, 1, 1, 1, 1, 1, 1, 1);
+
+    if (apitype == 0xB0)
+        umdManSpkDmaKick2();
+
+    g_discInfoWord = 0;
     return 0;
 }
 
