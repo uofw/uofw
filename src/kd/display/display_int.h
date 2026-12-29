@@ -91,7 +91,7 @@ typedef struct {
  * the event flag used to wake WaitVblank* callers. 60 bytes.
  */
 typedef struct {
-    s32 reserved0x00; // 0x00
+    s32 enabledSubIntrs; // 0x00 bitmask of enabled VBLANK sub-interrupts
     s32 vblankCount; // 0x04 raised by the VBLANK sub-interrupt dispatcher
     s32 hcountAdjust; // 0x08
     s32 accHcountLow; // 0x0C

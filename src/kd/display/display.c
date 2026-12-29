@@ -71,6 +71,12 @@ static s32 suspendFrameClock(void);
 static s32 programFrameBufToHw(s32 topAddr, s32 width, s32 height, s32 sync, s32 pixelFormat);
 static s32 vblankSetup(void);
 static s32 vblankSubIntrHandler(void);
+static s32 vblankIntrHandler(void);
+static s32 intr50Handler(void);
+static s32 vblankIntrEnable(s32 intrNum, s32 subIntrNum);
+static s32 vblankIntrDisable(s32 intrNum, s32 subIntrNum);
+static s32 vblankIntrSuspend(s32 intrNum, s32 subIntrNum, s32 *state);
+static s32 vblankIntrResume(s32 intrNum, s32 subIntrNum, s32 state);
 static s32 clearScreen(s32 mode, s32 bufferWidth, s32 framesLeft, s32 fadeStep);
 static s32 geBuildClearList(s32 texAddr, s32 fbAddr, s32 bufferWidth, s32 mode,
                             s32 width, s32 height, s32 color);
@@ -92,6 +98,32 @@ SceSysEventHandler g_displaySysEvent = {
     .busy = SCE_FALSE,
     .next = NULL,
     .reserved = { 0 }
+};
+
+/*
+ * Sub-interrupt management callbacks handed to the interrupt manager when the
+ * VBLANK interrupt handler is registered. They turn individual VBLANK
+ * sub-interrupts on and off in g_vblank.enabledSubIntrs.
+ */
+static SceIntrCb g_vblankIntrCb = {
+    sizeof(SceIntrCb), /* size */
+    0,                 /* u4 */
+    NULL,              /* cbRegBefore */
+    NULL,              /* cbRegAfter */
+    NULL,              /* cbRelBefore */
+    vblankIntrDisable, /* cbRelAfter */
+    vblankIntrEnable,  /* cbEnable */
+    vblankIntrDisable, /* cbDisable */
+    vblankIntrSuspend, /* cbSuspend */
+    vblankIntrResume,  /* cbResume */
+    NULL               /* cbIsOccured */
+};
+
+/* Interrupt-handler descriptor (arg5 of sceKernelRegisterIntrHandler). */
+static SceIntrHandler g_vblankIntrHandlerInfo = {
+    sizeof(SceIntrHandler), /* size */
+    0x20,                   /* attr */
+    &g_vblankIntrCb         /* cb */
 };
 
 /* .bss */
@@ -757,8 +789,77 @@ s32 sceDisplayInit(void)
 /* emitted as-is.                                                             */
 /* ------------------------------------------------------------------------- */
 
-/* 0x000025AC */
+/*
+ * 0x000025AC
+ *
+ * Bring up the VBLANK machinery: allocate the per-thread storage and the event
+ * flag that WaitVblank* callers block on, start the frame-sync APB timer, and
+ * register the VBLANK (30) and pseudo-vsync (50) interrupt handlers. All 16
+ * VBLANK sub-interrupts are made acceptable from user mode before the interrupt
+ * is enabled.
+ */
 static s32 vblankSetup(void)
+{
+    s32 i;
+
+    memset(&g_vblank, 0, sizeof(g_vblank));
+    g_vblank.pseudoVsyncMode = -1;
+    g_vblank.isSetup = 0;
+    g_vblank.ktlsId = sceKernelAllocateKTLS(32, NULL, NULL);
+    g_vblank.eventFlagId = sceKernelCreateEventFlag("SceDisplayVblank", 513, 0, NULL);
+    sceSysreg_driver_4841B2D2(1);
+    resetApbTimer1();
+    sceKernelRegisterIntrHandler(SCE_VBLANK_INT, 1, (void *)vblankIntrHandler,
+                                 NULL, &g_vblankIntrHandlerInfo);
+    sceKernelRegisterIntrHandler(50, 2, (void *)intr50Handler, NULL, NULL);
+    for (i = 0; i < 16; i++)
+        sceKernelSetUserModeIntrHanlerAcceptable(SCE_VBLANK_INT, i, 1);
+    sceKernelEnableIntr(SCE_VBLANK_INT);
+    return SCE_ERROR_OK;
+}
+
+/* 0x000029A8 - enable one VBLANK sub-interrupt. */
+static s32 vblankIntrEnable(s32 intrNum, s32 subIntrNum)
+{
+    (void)intrNum;
+    g_vblank.enabledSubIntrs |= (1 << subIntrNum);
+    return SCE_ERROR_OK;
+}
+
+/* 0x000029C8 - disable one VBLANK sub-interrupt (also used on release). */
+static s32 vblankIntrDisable(s32 intrNum, s32 subIntrNum)
+{
+    (void)intrNum;
+    g_vblank.enabledSubIntrs &= ~(1 << subIntrNum);
+    return SCE_ERROR_OK;
+}
+
+/* 0x000029EC - report a sub-interrupt's enabled state, then disable it. */
+static s32 vblankIntrSuspend(s32 intrNum, s32 subIntrNum, s32 *state)
+{
+    (void)intrNum;
+    if (state != NULL)
+        *state = (g_vblank.enabledSubIntrs >> subIntrNum) & 1;
+    g_vblank.enabledSubIntrs &= ~(1 << subIntrNum);
+    return SCE_ERROR_OK;
+}
+
+/* 0x00002A24 - restore a sub-interrupt's enabled state. */
+static s32 vblankIntrResume(s32 intrNum, s32 subIntrNum, s32 state)
+{
+    (void)intrNum;
+    g_vblank.enabledSubIntrs |= (state << subIntrNum);
+    return SCE_ERROR_OK;
+}
+
+/* 0x00001EF4 - VBLANK interrupt handler (dispatches the sub-interrupts). */
+static s32 vblankIntrHandler(void)
+{
+    return SCE_ERROR_OK;
+}
+
+/* 0x00002A40 - pseudo-vsync (interrupt 50) handler. */
+static s32 intr50Handler(void)
 {
     return SCE_ERROR_OK;
 }
