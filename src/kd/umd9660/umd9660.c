@@ -436,7 +436,7 @@ static u32 umd9660DualLayerRemap(u32 lba);                                 /* su
 static s32 umd9660_sub_4178(void);                                         /* sub_4178: interrupt-busy probe */
 s32 sceUmd9660_driver_40FF9B68(void);                                      /* export @0x61b8 (used by sub_39b8) */
 s32 sceUmd9660_driver_7EB57F56(void);                                      /* export @0x61f4 (used by 7C89B826) */
-s32 sceUmd9660_driver_7C89B826(void);                                      /* export @0x19a0 (used by df_open) */
+s32 sceUmd9660SetPFI(void);                                      /* export @0x19a0 (used by df_open) */
 static s32 umd9660_sub_2cfc(Umd9660ReadCmd *cmd, void *buf, s32 sel);      /* sub_2cfc: 8-case buffer slicer */
 static s32 umd9660_sub_2e88(Umd9660ReadCmd *cmd, void *buf, s32 sel);      /* sub_2e88: mode 3/7 buffer slicer */
 static int umd9660IoctlInternal(SceIoIob *iob, int cmd, void *indata, SceSize inlen,
@@ -477,11 +477,11 @@ static s32 umd9660_sub_4ca0(void *drive);                                    /* 
 static s32 umd9660_sub_58f0(void *drive, u8 *respBuf, u8 *cmdBuf);           /* @0x58f0 */
 
 /* Exported API used by the lifecycle (defined further below). */
-s32 sceUmd9660_driver_12A69916(Umd9660Pool *unit, void *buf, Umd9660ReadCmd *cmd); /* export @0x44f4 */
-s32 sceUmd9660_driver_393951B3(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd); /* export @0x4538 */
+s32 sceUmd9660ReadPvd(Umd9660Pool *unit, void *buf, Umd9660ReadCmd *cmd); /* export @0x44f4 */
+s32 sceUmd9660ReadPathTable(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd); /* export @0x4538 */
 s32 sceUmd9660_driver_44FD6377(const char *dev);
-s32 sceUmd9660_driver_65B9585C(SceIoDeviceEntry *entry);
-s32 sceUmd9660_driver_3821FA94(void);
+s32 sceUmd9660Init(SceIoDeviceEntry *entry);
+s32 sceUmd9660Term(void);
 
 SceIoDeviceFunction g_umd9660DrvFuncs = {
     umd9660DrvInit,     /* df_init */
@@ -628,7 +628,7 @@ static s32 umd9660InsertEjectCb(s32 event, Umd9660Pool *pool, s32 arg2)
     cmd.unk1c = 0;
 
     for (;;) {
-        ret = sceUmd9660_driver_12A69916(pool, drive + 68, &cmd);
+        ret = sceUmd9660ReadPvd(pool, drive + 68, &cmd);
         if (ret == 0)
             break;
         if ((u32)(ret - SCE_UMD_ERROR_NOT_DEVICE_READY) < 3 || ret == (s32)0xC0210004)
@@ -1340,7 +1340,7 @@ static int umd9660OpenFile(SceIoIob *iob, char *path, int flags, Umd9660Pool *un
     if (waitRet < 0)
         return waitRet;
 
-    sceUmd9660_driver_7C89B826();
+    sceUmd9660SetPFI();
 
     handle->flags = 0;
     handle->pos = 0;
@@ -4499,7 +4499,7 @@ static s32 umd9660_sub_0f10(SceIoIob *iob, char *dev, s32 cmd, void *indata,
         *(s32 *)outdata = umd9660_sub_39b8();
         return 0;
     case 0x1F20003:
-        sceUmd9660_driver_7C89B826();
+        sceUmd9660SetPFI();
         *(s32 *)outdata = pool->unk58;
         return 0;
     case 0x1F20014:
@@ -4591,7 +4591,7 @@ static int umd9660DevctlInternal(SceIoIob *iob, char *dev, int cmd, void *indata
         if (outdata == NULL || outlen < 40)
             return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
         pool = umd9660GetPool(iob->i_unit);
-        sceUmd9660_driver_7C89B826();
+        sceUmd9660SetPFI();
         memcpy(outdata, &pool->unk3c, 40);
         ret = 0;
         break;
@@ -4599,7 +4599,7 @@ static int umd9660DevctlInternal(SceIoIob *iob, char *dev, int cmd, void *indata
         if (umd9660CheckUserPtr(outdata))
             return (s32)0x80210001;
         pool = umd9660GetPool(iob->i_unit);
-        ret = sceUmd9660_driver_12A69916(pool, outdata, (Umd9660ReadCmd *)indata);
+        ret = sceUmd9660ReadPvd(pool, outdata, (Umd9660ReadCmd *)indata);
         break;
     case 0x1E28035:
         pool = umd9660GetPool(iob->i_unit);
@@ -4610,7 +4610,7 @@ static int umd9660DevctlInternal(SceIoIob *iob, char *dev, int cmd, void *indata
         if (umd9660CheckUserPtr(outdata))
             return (s32)0x80210001;
         pool = umd9660GetPool(iob->i_unit);
-        ret = sceUmd9660_driver_393951B3(pool, outdata, (s32)outlen, (Umd9660ReadCmd *)indata);
+        ret = sceUmd9660ReadPathTable(pool, outdata, (s32)outlen, (Umd9660ReadCmd *)indata);
         break;
     default:
         ret = umd9660_sub_0f10(iob, dev, cmd, indata, inlen, outdata, outlen);
@@ -4628,7 +4628,7 @@ static int umd9660DrvInit(SceIoDeviceEntry *entry)
 {
     if (entry == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
-    return sceUmd9660_driver_65B9585C(entry);
+    return sceUmd9660Init(entry);
 }
 
 /* df_exit @0x0394. */
@@ -4646,7 +4646,7 @@ static int umd9660DrvExit(SceIoDeviceEntry *entry)
             return ret;
     }
     sceUmdManUnRegisterInsertEjectUMDCallBack(16);
-    sceUmd9660_driver_3821FA94();
+    sceUmd9660Term();
     return 0;
 }
 
@@ -4752,7 +4752,7 @@ static int umd9660DrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, Sce
  * Rejects a NULL unit, buffer or command block, then reads with the byte count
  * taken from the command block itself (cmd->bytes at +0x10).
  */
-s32 sceUmd9660_driver_12A69916(Umd9660Pool *unit, void *buf, Umd9660ReadCmd *cmd)
+s32 sceUmd9660ReadPvd(Umd9660Pool *unit, void *buf, Umd9660ReadCmd *cmd)
 {
     if (unit == NULL || buf == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
@@ -4765,7 +4765,7 @@ s32 sceUmd9660_driver_12A69916(Umd9660Pool *unit, void *buf, Umd9660ReadCmd *cmd
  * Export 393951B3 (@0x4538): validated entry point to the raw sector read with
  * an explicit byte count. Rejects a NULL unit, buffer or command block.
  */
-s32 sceUmd9660_driver_393951B3(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd)
+s32 sceUmd9660ReadPathTable(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd)
 {
     if (unit == NULL || buf == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
@@ -4795,7 +4795,7 @@ static u8  umd9660_sub_61e8(void) { return g_umd9660.unk141B; }
  * values come from the manager's own disc-layout globals; otherwise they are
  * read straight out of the live drive context returned by sceUmdMan D1478023.
  */
-s32 sceUmd9660_driver_7C89B826(void)
+s32 sceUmd9660SetPFI(void)
 {
     u8 f3c, f3d, f3e, f3f;
     s32 f44, f48, f58;
@@ -4838,7 +4838,7 @@ s32 sceUmd9660_driver_7C89B826(void)
  * characters (look_ctype_table bit 0x8), then requires the remaining text to
  * begin with "umd". Returns 1 on a match, or an errno-style error otherwise.
  */
-s32 sceUmd9660_driver_9565BF47(const char *name)
+s32 sceUmd9660InvalidateDeviceName(const char *name)
 {
     const char *p = name;
     s32 i = 0;
@@ -4899,7 +4899,7 @@ s32 sceUmd9660_driver_44FD6377(const char *dev)
  * handle semaphores are torn down and the heap released before the error is
  * returned (matching the retail cleanup, which deletes a fixed two entries).
  */
-s32 sceUmd9660_driver_65B9585C(SceIoDeviceEntry *entry)
+s32 sceUmd9660Init(SceIoDeviceEntry *entry)
 {
     s32 i;
     SceUID heap;
@@ -5013,7 +5013,7 @@ static s32 umd9660_sub_1c88(void)
  * delete the eight per-handle semaphores, clear the two drive pools' transient
  * state, delete the file heap and reset the open-handle count.
  */
-s32 sceUmd9660_driver_3821FA94(void)                                            /* @0x3728 */
+s32 sceUmd9660Term(void)                                            /* @0x3728 */
 {
     s32 ret;
     s32 i;
