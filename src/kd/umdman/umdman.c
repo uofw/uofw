@@ -45,6 +45,8 @@ static s32    g_queuedTasks;            /* v0xA580 - bitmap of queued task types
 static s32   *g_umdDev;                 /* v0xA4A0 - device object pointer */
 static s32    g_cmdTimerExpired;        /* v0xA3A4 - command-timeout alarm fired flag */
 static s32    g_dmaAlarmFired;          /* v0xA3A0 - DMA transfer-timeout alarm fired flag */
+static s32    g_umdActivated;           /* v0xA39C - "driver started" flag set by the
+                                         * init/start path (sub_8a18); gates Activate */
 static SceUID g_dmaEvf;                  /* v0x00C0 - DMA handshake event flag id */
 static s32    g_dmaSel;                  /* v0x00E0 - current DMA operation selector */
 /*
@@ -170,6 +172,7 @@ extern SceAtaCtx *sceAtaGetAtaDrive(void);                            /* 0xD225B
 /* Forward declaration: exported below (0x2CE918B1), used by the DMA engine. */
 s32 sceUmdManGetCommandTimerFlag(void);
 s32 sceUmdManGetReadyFlag(void);
+s32 sceUmdManGetIntrStateFlag(void);
 
 /* sceSysreg_driver: the ATA bus clock is gated around each command. */
 extern s32 sceSysregAtaBusClockEnable(void);                          /* 0x16909002 */
@@ -515,10 +518,45 @@ s32 sceUmdManInit(void)
     return 0;
 }
 
-// 0x3510  0xcb794884  TODO: reverse
+/* 0x8af0 - read the "driver started" flag (kept out-of-line to match the
+ * retail call site). */
+static __attribute__((noinline)) s32 umdManGetActivated(void)
+{
+    return g_umdActivated;
+}
+
+/*
+ * 0x3510  0xCB794884 - activate the UMD drive. Requires the driver to have been
+ * started (g_umdActivated) and media to be present; if a drive-status change is
+ * in progress (ATA interrupt-state bit 1), clears and waits on the drive-status
+ * event flag for it to settle, then reports 0 when the drive is ready or the
+ * last error status otherwise.
+ */
 s32 sceUmdManActivate(void)
 {
-    return 0;
+    s32 intr;
+    s32 ret;
+
+    if (umdManGetActivated() == 0)
+        return 0xC0210006;
+    if (sceUmdManMediaPresent() == 0)
+        return 0x80210003;
+
+    intr = sceKernelCpuSuspendIntr();
+    if ((sceUmdManGetIntrStateFlag() & 2) != 0) {
+        sceKernelClearEventFlag(g_driveStatEvf, ~1);
+        sceKernelCpuResumeIntr(intr);
+        ret = sceKernelWaitEventFlag(g_driveStatEvf, 1, SCE_KERNEL_EW_OR,
+                                     NULL, NULL);
+        if (ret < 0)
+            return ret;
+    } else {
+        sceKernelCpuResumeIntr(intr);
+    }
+
+    if (sceUmdManGetReadyFlag() == 1)
+        return 0;
+    return g_errorStatus;
 }
 
 // 0x35e0  0x8cfed611  TODO: reverse
