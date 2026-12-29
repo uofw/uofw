@@ -56,6 +56,8 @@ extern int sceKernelPowerLockForUser(int lockType);
 extern int sceKernelPowerUnlockForUser(int lockType);
 /* ThreadManForKernel (not declared by a uofw header yet) */
 extern int sceKernelCheckThreadKernelStack(void);
+/* sceKernelCancelMutex is declared by threadman_kernel.h; CancelSema is not. */
+extern s32 sceKernelCancelSema(SceUID semaId, s32 setCount, s32 *numWaitThreads);
 
 /*
  * ---------------------------------------------------------------------------
@@ -4258,7 +4260,181 @@ static int lfatfsDrvUmount(SceIoIob *iob, char *blockDev)
     sceKernelPowerUnlockForUser(0);
     return ret;
 }
-static int lfatfsDrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)dev; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
+/*
+ * 0x41f8 : number of free clusters. Mounted units keep a running count in
+ * unk5c (-1 = unknown, e.g. right after mount); when it is stale the whole FAT
+ * is scanned once and the result cached.
+ */
+static int lfatfsCountFreeClusters(LfatfsUnit *unit)
+{
+    int count;
+    int cluster;
+
+    if (unit->unk5c != -1)
+        return unit->unk5c;
+
+    if ((int)unit->maxCluster <= 2) {
+        unit->unk5c = 0;
+        return 0;
+    }
+
+    count = 0;
+    for (cluster = 2; cluster < (int)unit->maxCluster; cluster++) {
+        if (lfatfsReadFatEntry(unit, cluster) == 0)
+            count++;
+    }
+    unit->unk5c = count;
+    return count;
+}
+
+/*
+ * 0x4288 : number of free (unused or deleted) entries in the fixed-size root
+ * directory. The region is read one 32-byte entry at a time; an entry is free
+ * when its first byte is 0x00 (never used) or 0xe5 (deleted).
+ */
+static int lfatfsCountFreeRootEntries(LfatfsUnit *unit)
+{
+    u8 entry[32];
+    int base = (int)(unit->rootDirSector << unit->sectorShift);
+    int count = 0;
+    int i;
+
+    for (i = 0; i < (int)unit->rootEntCnt; i++) {
+        if (lfatfsReadRange(unit, base + i * 32, entry, 32) >= 0 &&
+            (entry[0] == 0x00 || entry[0] == 0xe5))
+            count++;
+    }
+    return count;
+}
+
+/*
+ * Fill the five-word free-space report shared by devctl 0x3d814 and ioctl
+ * 0x3d014 / 0x3d814: [0] bytes per cluster, [1] used clusters, [2] free
+ * clusters, [3] used root-directory entries, [4] free root-directory entries.
+ */
+static void lfatfsFillFsInfo(LfatfsUnit *unit, u32 *out)
+{
+    int freeClusters = lfatfsCountFreeClusters(unit);
+    int freeRoot;
+
+    out[0] = unit->clusterBytes;
+    out[2] = (u32)freeClusters;
+    out[1] = unit->maxCluster - (u32)freeClusters - 2;
+    freeRoot = lfatfsCountFreeRootEntries(unit);
+    out[4] = (u32)freeRoot;
+    out[3] = unit->rootEntCnt - (u32)freeRoot;
+}
+
+/*
+ * 0x558 : flush the sector cache of every mounted unit, ignoring individual
+ * errors.
+ */
+static int lfatfsFlushAllUnits(void)
+{
+    LfatfsFs *fs = &g_lfatfsFs;
+    int i;
+
+    for (i = 0; i < fs->unitCount; i++) {
+        if (fs->unitScan[i].flags & 1)
+            lfatfsFlushUnit(&fs->unitScan[i]);
+    }
+    lfatfsFlush();
+    return 0;
+}
+
+/*
+ * 0x8ecc : release the NAND lock and wake every thread blocked on the lflash
+ * access semaphore. Used by the "cancel outstanding I/O" control command.
+ */
+static void lfatfsWakeNand(void)
+{
+    s32 waiters = 0;
+
+    sceNandUnlock();
+    sceKernelCancelSema(g_lflashDev.sema, 1, &waiters);
+}
+
+/*
+ * 0x3178 : the flashfat devctl back-end, run under the driver mutex. Only a
+ * small, fixed set of commands is recognised; anything else is rejected.
+ */
+static int lfatfsRealDevctl(SceIoIob *iob, const char *devname, int cmd,
+                            void *argp, int arglen, void *bufp, int buflen)
+{
+    LfatfsFs *fs = &g_lfatfsFs;
+    LfatfsUnit *unit;
+    int idx;
+    int ret;
+
+    (void)devname;
+    (void)argp;
+    (void)arglen;
+
+    switch (cmd) {
+    case 0x100:         /* flush every mounted unit */
+    case 0x5802:
+        ret = lfatfsFlushAllUnits();
+        if (ret < 0)
+            return ret;
+        lfatfsFlush();
+        return 0;
+
+    case 0xb803: {      /* wake anything blocked on the device and release it */
+        s32 waiters = 0;
+        lfatfsWakeNand();
+        sceKernelCancelMutex(g_mutex, 1, &waiters);
+        if (waiters > 0)
+            sceKernelPowerUnlockForUser(0);
+        return 0;
+    }
+
+    case 0x3d814:       /* report free space / root-directory usage */
+        if ((u32)buflen < 20)
+            return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        idx = iob->i_unit;
+        if (idx < 0 || idx >= fs->unitCount)
+            return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        unit = &fs->unitScan[idx];
+        if (!(unit->flags & 1))
+            return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        if (bufp == NULL)
+            return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        lfatfsFillFsInfo(unit, (u32 *)bufp);
+        return 0;
+
+    case 0x208813:      /* only valid on the internal unit of a retail console */
+        if (sceSysregGetTachyonVersion() > 0x004FFFFF && iob->i_unit == 3)
+            return 0;
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    case 0x208820:      /* accepted, nothing to do */
+        return 0;
+
+    default:
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    }
+}
+
+/*
+ * 0x286c : devctl driver entry. Unlike the mutating file operations it does not
+ * check write permission; it only takes the power lock and driver mutex and
+ * runs the back-end directly (no extra kernel stack).
+ */
+static int lfatfsDrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen)
+{
+    int ret;
+
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    lfatfsFlush();
+    ret = lfatfsRealDevctl(iob, dev, cmd, indata, (int)inlen, outdata, (int)outlen);
+    lfatfsFlush();
+
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
 /* 0x293c : cancel is not supported by the flashfat filesystem. */
 static int lfatfsDrvCancel(SceIoIob *iob) { (void)iob; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
 
