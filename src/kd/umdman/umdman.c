@@ -565,33 +565,307 @@ s32 sceUmdManGetInquiry(void *drive, s32 allocLen, void *buf)
     return ret;
 }
 
-// 0x39a8  0x1ec3fd42  TODO: reverse
-s32 sceUmdManSetUnCachedRead(void)
+/*
+ * The five read-ahead / cache tuning calls below share one shape: they are
+ * no-ops on a DVD drive, then drive a vendor MODE SENSE (opcode 8, page byte
+ * count 22) under a 20-second command alarm, flip one bit (or write a few
+ * bytes) in the returned mode page, and write it back with a MODE SELECT
+ * (opcode 16). A busy status (0x8021100F) triggers a REQUEST SENSE into the
+ * drive-context scratch (drive + 40) before the next attempt, 0x80211020
+ * fails out as 0x80210001, and a fired command timer aborts with 0x80010074.
+ * The retail code only cancels the alarm on the success path.
+ */
+
+/*
+ * 0x39a8  0x1EC3FD42 - switch the drive to uncached reads by setting bit 0 of
+ * mode-page byte 10. The MODE SENSE loop here does NOT poll the command timer.
+ */
+s32 sceUmdManSetUnCachedRead(void *drive)
 {
+    u8 cdb[16];
+    u8 buf[22];
+    SceUID alarmId;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (sceAtaIsDvdDrive() != 0)
+        return 0;
+
+    cdb[1] = 8;
+    cdb[4] = 22;
+    cdb[5] = 0;
+    cdb[0] = 8;
+    alarmId = sceUmdManSetAlarm(20000000);
+
+    for (;;) {
+        ret = sceUmdExecModSenseCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        else if ((u32)ret == 0x80211020)
+            return 0x80210001;
+        sceKernelDelayThread(3000);
+    }
+
+    if ((buf[10] & 1) != 0)
+        return 0;
+    buf[10] |= 1;
+    cdb[0] = 16;
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1)
+            return 0x80010074;
+        ret = sceUmdExecModSelectCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        else if ((u32)ret == 0x80211020)
+            return 0x80210001;
+        sceKernelDelayThread(3000);
+    }
+    sceUmdManCancelAlarm(alarmId);
     return 0;
 }
 
-// 0x3b48  0x88162e10  TODO: reverse
-s32 sceUmdManSetCachedRead(void)
+/*
+ * 0x3b48  0x88162E10 - switch back to cached reads. The page is written back
+ * unchanged whenever bit 0 of byte 10 is set; the alarm is cancelled and
+ * re-armed across the MODE SENSE / MODE SELECT phases.
+ */
+s32 sceUmdManSetCachedRead(void *drive)
 {
+    u8 cdb[16];
+    u8 buf[22];
+    SceUID alarmId;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (sceAtaIsDvdDrive() != 0)
+        return 0;
+
+    cdb[1] = 8;
+    cdb[4] = 22;
+    cdb[5] = 0;
+    cdb[0] = 8;
+    alarmId = sceUmdManSetAlarm(20000000);
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1)
+            return 0x80010074;
+        ret = sceUmdExecModSenseCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        else if ((u32)ret == 0x80211020)
+            return 0x80210001;
+        sceKernelDelayThread(3000);
+    }
+
+    sceUmdManCancelAlarm(alarmId);
+    if ((buf[10] & 1) == 0)
+        return 0;
+    cdb[0] = 16;
+    alarmId = sceUmdManSetAlarm(20000000);
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1)
+            return 0x80010074;
+        ret = sceUmdExecModSelectCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        else if ((u32)ret == 0x80211020)
+            return 0x80210001;
+        sceKernelDelayThread(3000);
+    }
+    sceUmdManCancelAlarm(alarmId);
     return 0;
 }
 
-// 0x3d10  0x43894a44  TODO: reverse
-s32 sceUmdManSetEnableReadAhead(void)
+/*
+ * 0x3d10  0x43894A44 - enable read-ahead by clearing bit 5 of mode-page byte
+ * 20. Does nothing if the bit is already clear.
+ */
+s32 sceUmdManSetEnableReadAhead(void *drive)
 {
+    u8 cdb[16];
+    u8 buf[22];
+    SceUID alarmId;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (sceAtaIsDvdDrive() != 0)
+        return 0;
+
+    cdb[1] = 8;
+    cdb[4] = 22;
+    cdb[5] = 0;
+    cdb[0] = 8;
+    alarmId = sceUmdManSetAlarm(20000000);
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1)
+            return 0x80010074;
+        ret = sceUmdExecModSenseCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        else if ((u32)ret == 0x80211020)
+            return 0x80210001;
+        sceKernelDelayThread(3000);
+    }
+
+    sceUmdManCancelAlarm(alarmId);
+    if ((buf[20] & 0x20) == 0)
+        return 0;
+    buf[20] &= ~0x20;
+    cdb[0] = 16;
+    alarmId = sceUmdManSetAlarm(20000000);
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1)
+            return 0x80010074;
+        ret = sceUmdExecModSelectCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        else if ((u32)ret == 0x80211020)
+            return 0x80210001;
+        sceKernelDelayThread(3000);
+    }
+    sceUmdManCancelAlarm(alarmId);
     return 0;
 }
 
-// 0x3ee4  0xf62a8245  TODO: reverse
-s32 sceUmdManSetReadAheadSize(void)
+/*
+ * 0x3ee4  0xF62A8245 - program the read-ahead sizes. Three 16-bit values are
+ * written big-endian into mode-page bytes 12..17. MODE SENSE is retried until
+ * byte 8 bit 3 reports the page is valid; the MODE SELECT phase polls at 1 ms.
+ */
+s32 sceUmdManSetReadAheadSize(void *drive, s32 arg1, s32 arg2, s32 arg3)
 {
+    u8 cdb[16];
+    u8 buf[22] = { 0 };
+    SceUID alarmId;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (sceAtaIsDvdDrive() != 0)
+        return 0;
+
+    cdb[1] = 8;
+    cdb[4] = 22;
+    cdb[5] = 0;
+    cdb[0] = 8;
+    alarmId = sceUmdManSetAlarm(20000000);
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1)
+            return 0x80010074;
+        ret = sceUmdExecModSenseCmd(drive, cdb, buf);
+        if (ret == 0) {
+            if ((buf[8] & 8) != 0)
+                break;
+        } else if ((u32)ret == 0x8021100F) {
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        } else if ((u32)ret == 0x80211020) {
+            return 0x80210001;
+        }
+        sceKernelDelayThread(3000);
+    }
+
+    sceUmdManCancelAlarm(alarmId);
+    buf[12] = (u8)((u32)arg1 >> 8);
+    buf[13] = (u8)arg1;
+    buf[14] = (u8)((u32)arg2 >> 8);
+    buf[15] = (u8)arg2;
+    buf[16] = (u8)((u32)arg3 >> 8);
+    buf[17] = (u8)arg3;
+    cdb[0] = 16;
+    alarmId = sceUmdManSetAlarm(20000000);
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1)
+            return 0x80010074;
+        ret = sceUmdExecModSelectCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        else if ((u32)ret == 0x80211020)
+            return 0x80210001;
+        sceKernelDelayThread(1000);
+    }
+    sceUmdManCancelAlarm(alarmId);
     return 0;
 }
 
-// 0x4108  0xcadcf4e0  TODO: reverse
-s32 sceUmdManSetDisableReadAhead(void)
+/*
+ * 0x4108  0xCADCF4E0 - disable read-ahead by setting bit 5 of mode-page byte
+ * 20. Both loops poll at 1 ms; the MODE SENSE loop also treats 0x8021100D the
+ * same as a busy status.
+ */
+s32 sceUmdManSetDisableReadAhead(void *drive)
 {
+    u8 cdb[16];
+    u8 buf[22];
+    SceUID alarmId;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (sceAtaIsDvdDrive() != 0)
+        return 0;
+
+    cdb[1] = 8;
+    cdb[4] = 22;
+    cdb[5] = 0;
+    cdb[0] = 8;
+    alarmId = sceUmdManSetAlarm(20000000);
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1)
+            return 0x80010074;
+        ret = sceUmdExecModSenseCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F || (u32)ret == 0x8021100D)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        else if ((u32)ret == 0x80211020)
+            return 0x80210001;
+        sceKernelDelayThread(1000);
+    }
+
+    sceUmdManCancelAlarm(alarmId);
+    if ((buf[20] & 0x20) != 0)
+        return 0;
+    buf[20] |= 0x20;
+    cdb[0] = 16;
+    alarmId = sceUmdManSetAlarm(20000000);
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1)
+            return 0x80010074;
+        ret = sceUmdExecModSelectCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        else if ((u32)ret == 0x80211020)
+            return 0x80210001;
+        sceKernelDelayThread(1000);
+    }
+    sceUmdManCancelAlarm(alarmId);
     return 0;
 }
 
