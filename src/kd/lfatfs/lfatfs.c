@@ -3236,7 +3236,153 @@ static SceOff lfatfsDrvLseek(SceIoIob *iob, SceOff offset, int whence)
     return (SceOff)ret;
 }
 static int lfatfsDrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
-static int lfatfsDrvRemove(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
+/*
+ * 0x6bd0 : mark a file's directory entry (and the long-name entries that
+ * precede it) as deleted. The short entry's first byte is overwritten with
+ * 0xe5, then the scan walks backwards deleting each 0x0f long-name entry whose
+ * sequence number and checksum match, stopping after the final fragment.
+ */
+static int lfatfsDeleteDirEntry(LfatfsNode *node)
+{
+    LfatfsUnit *unit = node->unit;
+    int cluster = (int)node->entryCluster;
+    int offset  = (int)node->entryOffset;
+    u8  buf[32];
+    u8  marker = 0xe5;
+    int cksum, seq, i, ret;
+
+    ret = lfatfsReadData(unit, cluster, offset, buf, 32);
+    if (ret < 0)
+        return ret;
+    cksum = 0;
+    for (i = 0; i < 11; i++)
+        cksum = ((((cksum & 1) << 7) | (cksum >> 1)) + buf[i]) & 0xff;
+    ret = lfatfsWriteDataInner(unit, cluster, offset, &marker, 1);
+    if (ret < 0)
+        return ret;
+
+    seq = 1;
+    offset -= 32;
+    for (;;) {
+        if (offset < 0) {                           /* step back to the previous cluster */
+            if (cluster == 0)
+                return 0;
+            if (cluster == (int)node->entryIndex)
+                return SCE_ERROR_ERRNO_IO_ERROR;
+            cluster = (int)node->entryIndex;
+            offset = (int)unit->clusterBytes - 32;
+        }
+        if (cluster == 0 && offset < 64)
+            return 0;
+        ret = lfatfsReadData(unit, cluster, offset, buf, 32);
+        if (ret < 0)
+            return ret;
+        if (buf[0x0b] != 0x0f)                      /* not a long-name entry */
+            return 0;
+        if ((buf[0] & 0x3f) != seq)                 /* wrong fragment sequence */
+            return 0;
+        seq++;
+        if (buf[13] != cksum)                        /* checksum belongs to another name */
+            return 0;
+        ret = lfatfsWriteDataInner(unit, cluster, offset, &marker, 1);
+        if (ret < 0)
+            return ret;
+        if (buf[0] & 0x40)                           /* final (first) fragment: done */
+            return 0;
+        offset -= 32;
+    }
+}
+
+/* argument block for the Remove request run on the extended kernel stack */
+typedef struct {
+    SceIoIob   *iob;        /* +0x00 */
+    const char *path;       /* +0x04 */
+} LfatfsRemoveArg;
+
+/*
+ * 0x45d8 : delete a file. The path must resolve to a file (a directory is
+ * rejected); its entry is removed, its cluster chain freed, and the FAT is
+ * flushed with any pending directory-entry write-back committed.
+ */
+static int lfatfsRealRemove(SceIoIob *iob, const char *path)
+{
+    LfatfsFs   *fs = &g_lfatfsFs;
+    LfatfsUnit *unit;
+    LfatfsNode *node = NULL;
+    int idx, ret;
+
+    idx = iob->i_unit;
+    if (idx < 0 || idx >= fs->unitCount)
+        return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+    unit = &fs->units[idx];
+    if (!(unit->flags & 1))
+        return SCE_ERROR_KERNEL_NO_SUCH_DEVICE;
+
+    ret = lfatfsResolvePath(iob, &node, unit, path, NULL);
+    if (ret < 0)
+        return ret;
+    if (node->dirEntry[0x0b] & 0x10) {              /* a directory cannot be removed here */
+        lfatfsFreeNode(node);
+        return SCE_ERROR_ERRNO_IS_DIRECTORY;
+    }
+
+    ret = lfatfsDeleteDirEntry(node);
+    if (ret < 0) {
+        lfatfsFreeNode(node);
+        return ret;
+    }
+    ret = lfatfsTruncate(unit, (int)node->startCluster);
+    if (ret < 0) {
+        lfatfsFreeNode(node);
+        return ret;
+    }
+    ret = lfatfsFlushUnit(unit);
+    if (ret < 0)
+        return ret;                                 /* node intentionally not freed (matches retail) */
+    if (unit->unk58 != 0) {
+        u32 info[2];
+
+        info[0] = (u32)unit->unk5c;
+        info[1] = unit->unk60;
+        lfatfsWriteRange(unit, (int)(unit->unk58 << unit->sectorShift) + 488, info, 8);
+    }
+    lfatfsFreeNode(node);
+    return 0;
+}
+
+/* 0x340c : unpack the Remove request and run it on the extended kernel stack */
+static s32 lfatfsRemoveWorker(void *argp)
+{
+    LfatfsRemoveArg *arg = (LfatfsRemoveArg *)argp;
+
+    return lfatfsRealRemove(arg->iob, arg->path);
+}
+
+/*
+ * 0x1f94 : the remove device op. Checks the caller's write permission, then
+ * takes the power lock and driver mutex and deletes the file on an extended
+ * kernel stack.
+ */
+static int lfatfsDrvRemove(SceIoIob *iob, char *path)
+{
+    LfatfsRemoveArg arg;
+    int ret;
+
+    ret = lfatfsCheckWritePerm(iob);
+    if (ret != 0)
+        return ret;
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    arg.iob = iob;
+    arg.path = path;
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsRemoveWorker, &arg);
+    lfatfsFlush();
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
 static int lfatfsDrvMkdir(SceIoIob *iob, char *path, SceMode mode) { (void)iob; (void)path; (void)mode; return 0; }
 static int lfatfsDrvRmdir(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
 /* argument block for the Dopen request run on the extended kernel stack */
