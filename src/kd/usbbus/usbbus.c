@@ -34,9 +34,16 @@ SCE_SDK_VERSION(SDK_VERSION);
  * field keeps the exact offset it has in the retail module.
  */
 typedef struct {
-    u8  reserved_0[0x170];
+    u8  reserved_0[0xDC];
+    /* 0x0DC */ s32 started;                 /* non-zero once the bus driver is started */
+    u8  reserved_e0[0xE8 - 0xE0];
+    /* 0x0E8 */ s32 unkE8;                    /* USB state word, OR'd by sceUsbGetState */
+    /* 0x0EC */ s32 unkEC;                    /* USB state word, OR'd by sceUsbGetState */
+    /* 0x0F0 */ s32 unkF0;                    /* USB state word, OR'd by sceUsbGetState */
+    u8  reserved_f4[0x170 - 0xF4];
     /* 0x170 */ SceUID sema;                 /* "SceUsb" semaphore */
-    u8  reserved_174[0x190 - 0x174];
+    /* 0x174 */ SceUID evFlag;               /* USB state event flag */
+    u8  reserved_178[0x190 - 0x178];
     /* 0x190 */ s32 unk190;                  /* set to 1 at module start */
     u8  reserved_194[0x198 - 0x194];
     /* 0x198 */ s32 unk198;                  /* set to -1 at module start */
@@ -83,6 +90,12 @@ static s32 sub_873c(void)
 {
     g_ctrl.unk640 = 0;
     return 0;
+}
+
+// Subroutine sceUsbGetState - Address 0x00002F40 - Export 0xC21645A4
+s32 sceUsbGetState(void)
+{
+    return g_ctrl.unkE8 | g_ctrl.unkEC | g_ctrl.unkF0;
 }
 
 // Subroutine sceUsbbdAccessoryGetHostPowerStat - Address 0x00008A90 - Export 0x48CCE3C1
