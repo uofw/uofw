@@ -21,6 +21,7 @@
 #include <threadman_kernel.h>
 #include <idstorage.h>
 #include <interruptman.h>
+#include <syscon.h>
 #include <sysmem_sysclib.h>
 #include <net/psp_net_error.h>
 
@@ -685,10 +686,22 @@ s32 sceWlanGetSwitchState(void)
     return (s32)(g_wlanCtx->switchState == 1);
 }
 
-s32 sceWlanDrv_lib_40B0AA4A(s32 arg0)
+/*
+ * Report whether the system is in the wake-up state that enables WLAN: read the
+ * Syscon wake-up request and return 1 when its low two bits equal 2, else 0 (or
+ * the Syscon error if the query fails).
+ */
+s32 sceWlanDrv_lib_40B0AA4A(void)
 {
-    (void)arg0;
-    return 0;
+    s32 oldK1 = pspShiftK1();
+    u32 req[4];
+    s32 ret = sceSysconGetWakeUpReq(req);
+
+    if (ret >= 0)
+        ret = ((req[0] & 3) == 2) ? 1 : 0;
+
+    pspSetK1(oldK1);
+    return ret;
 }
 
 /*
@@ -949,7 +962,7 @@ s32 sceWlanDrv_driver_B17481BB(s32) __attribute__((alias("sceWlanDrv_lib_5BAA1FE
 s32 sceWlanDrv_driver_F713143F(void *) __attribute__((alias("sceWlanDrv_lib_4C14BACA")));
 s32 sceWlanDrv_driver_041810C3(const void *) __attribute__((alias("sceWlanDrv_lib_2D0FAE4E")));
 s32 sceWlanDrv_driver_53F89D4E(void *) __attribute__((alias("sceWlanDrv_lib_56F467CA")));
-s32 sceWlanDrv_driver_A082E6A2(s32) __attribute__((alias("sceWlanDrv_lib_40B0AA4A")));
+s32 sceWlanDrv_driver_A082E6A2(void) __attribute__((alias("sceWlanDrv_lib_40B0AA4A")));
 s32 sceWlanDrv_driver_561FD176(s32) __attribute__((alias("sceWlanDrv_lib_8D5F551B")));
 s32 sceWlanDrv_driver_1AE1B369(s32) __attribute__((alias("sceWlanDrv_lib_1AE1B369")));
 s32 sceWlanDrv_driver_4ADEA1CF(void) __attribute__((alias("sceWlanDrv_lib_4ADEA1CF")));
