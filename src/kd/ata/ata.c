@@ -18,6 +18,7 @@
 
 /* Kprintf / sceKernelDipsw live in the KDebugForKernel library. */
 void Kprintf(const char *format, ...);
+s32 sceKernelDipsw(u32 reg);
 
 SCE_MODULE_INFO("sceATA_ATAPI_driver", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP |
     SCE_MODULE_ATTR_EXCLUSIVE_LOAD | SCE_MODULE_ATTR_EXCLUSIVE_START, 1, 4);
@@ -2270,11 +2271,60 @@ void sceAtaDisplayIPD(const void *inquiryData)
     (void)inquiryData;
 }
 
+/*
+ * Latch the drive type from the hardware configuration switches.  Retail
+ * 0x3bc4: dip-switch 16 selects UMD (0) vs. DVD; the Is*Drive queries read the
+ * same word back.
+ */
+static void ataInit(void)
+{
+    g_ata.driveType = sceKernelDipsw(16);
+}
+
+/*
+ * Power-cycle the controller and reset the per-drive block.  Retail func at
+ * 0x0, called once from module_start with @p enable == 1.  The retail code also
+ * invokes an internal helper at 0x22c4 whose only effect is to return 0 (so its
+ * result never aborts the reset) and passes @p enable to the clock selector in
+ * a0; the uofw sceSysregAtaClkSelect prototype takes no argument, so that flag
+ * is dropped here.  The drive block (SceAtaDrive at g_ata.drive) is reset with
+ * the byte/word writes the retail routine performs; the fields past stat are
+ * still being reverse engineered, so they are addressed by offset.
+ */
+static s32 ataResetDrive(s32 enable)
+{
+    u8 *drive = (u8 *)&g_ata.drive;
+
+    sceSysregAtaResetDisable();
+
+    if (enable != 0) {
+        s32 ret = sceSysregAtaClkSelect();
+        if (ret < 0)
+            return ret;
+    }
+
+    drive[0x00] = (u8)-1;                       /* no drive present   */
+    drive[0x01] = 0;                            /* no signature       */
+    *(u32 *)(void *)(drive + 0x04) = 0x10;      /* drive.stat         */
+    *(u32 *)(void *)(drive + 0x08) = 0;
+    *(u32 *)(void *)(drive + 0x0C) = (u32)-1;
+    *(u32 *)(void *)(drive + 0x10) = (u32)-1;
+    *(u32 *)(void *)(drive + 0x14) = (u32)-1;
+    *(u32 *)(void *)(drive + 0x1C) = 0;
+    *(u32 *)(void *)(drive + 0x20) = 0;
+
+    g_ata.ahbCmd = (u32)enable;
+    g_ata.clkIoRefCount = 0;
+    return 0;
+}
+
 s32 module_start(SceSize args, void *argp);
 
 s32 module_start(SceSize args, void *argp)
 {
     (void)args;
     (void)argp;
-    return 0;
+
+    ataInit();
+    return ataResetDrive(1) != 0;
 }
