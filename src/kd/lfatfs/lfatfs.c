@@ -207,8 +207,33 @@ typedef struct {
  * are filled by the mount path and decoded there.
  */
 typedef struct LfatfsUnit {
-    u32 flags;              /* +0x000 : bit0 = unit in use */
-    u8  reserved04[0x270];  /* +0x004..0x273 : TBD (mount/open) */
+    u32    flags;           /* +0x000 : bit0=in use, bit1=read-only, bit3=mounted, bit4=writable */
+    SceUID fd;              /* +0x004 : lflash block-device handle (sceIoOpen) */
+    u8     reserved08[4];   /* +0x008 : TBD (set by file/dir ops) */
+    u32    devHandle;       /* +0x00c : lflash info handle word (ioctl 0x3d001 +0x10) */
+    u32    devSectorCount;  /* +0x010 : device capacity, 512-byte sectors (ioctl +0x14) */
+    u32    devPageSize;     /* +0x014 : device page size in bytes (ioctl +0x18) */
+    u32    devPageShift;    /* +0x018 : log2(devPageSize); device sector shift (ioctl +0x1c) */
+    u32    devFlags;        /* +0x01c : device flags (ioctl +0x20); bit0 = read-only medium */
+    u32    bytesPerSector;  /* +0x020 : BPB bytes/sector (512..4096, power of two) */
+    u32    sectorShift;     /* +0x024 : log2(bytesPerSector) */
+    u32    fatType;         /* +0x028 : 0xfff = FAT12, 0xffff = FAT16 */
+    u32    rsvdSecCnt;      /* +0x02c : BPB reserved sector count */
+    u32    maxCluster;      /* +0x030 : effective highest cluster number */
+    u32    fatSize;         /* +0x034 : sectors per FAT (FATSz16 or FATSz32) */
+    u32    numFats;         /* +0x038 : BPB number of FATs (>= 2) */
+    u32    rootDirSector;   /* +0x03c : first root-directory sector */
+    u32    rootEntCnt;      /* +0x040 : BPB root directory entry count */
+    u32    dataStartSector; /* +0x044 : first data-region sector */
+    u32    secPerClus;      /* +0x048 : BPB sectors per cluster (1..128, power of two) */
+    u32    clusterBytes;    /* +0x04c : bytes per cluster (secPerClus << sectorShift) */
+    u8     reserved50[0xc]; /* +0x050 : TBD (file/dir ops) */
+    s32    unk5c;           /* +0x05c : -1 at mount */
+    u32    unk60;           /* +0x060 : 2 at mount */
+    s32    fatCacheSector;  /* +0x064 : FAT-relative sector held in fatCache, -1 = none */
+    u8     fatCache[0x200]; /* +0x068 : 512-byte cache of the first FAT sector */
+    u32    state;           /* +0x268 : 2 while the unit is being set up */
+    u8     reserved26c[8];  /* +0x26c..0x273 */
 } LfatfsUnit;
 
 /*
@@ -227,11 +252,11 @@ typedef struct LfatfsNode {
  * its 512-byte data area.
  */
 typedef struct LfatfsBuf {
-    struct LfatfsBuf *next;     /* +0x00 : LRU forward link */
-    struct LfatfsBuf *prev;     /* +0x04 : LRU backward link */
-    u32  unk08;                 /* +0x08 : TBD */
-    u32  unk0c;                 /* +0x0c : 0 at init */
-    s32  unk10;                 /* +0x10 : -1 at init (cached sector = none) */
+    struct LfatfsBuf *next;     /* +0x00 : LRU forward link (toward MRU head) */
+    struct LfatfsBuf *prev;     /* +0x04 : LRU backward link (toward LRU tail) */
+    struct LfatfsUnit *unit;    /* +0x08 : owning unit, or 0 when empty */
+    u32  bflags;                /* +0x0c : bit0 = locked/in use */
+    s32  sector;                /* +0x10 : cached 512-byte sector number, -1 = empty */
     void *data;                 /* +0x14 : 512-byte data area */
 } LfatfsBuf;
 
@@ -790,8 +815,8 @@ static int lfatfsInitFs(int argc, char **argv)
     for (i = 0; i < bufCount; i++) {
         buf[i].next = (i + 1 < bufCount) ? &buf[i + 1] : NULL;
         buf[i].prev = (i == 0) ? NULL : &buf[i - 1];
-        buf[i].unk0c = 0;
-        buf[i].unk10 = -1;
+        buf[i].bflags = 0;
+        buf[i].sector = -1;
         buf[i].data = data + i * 512;
     }
     g_lfatfsFs.bufListTail = &buf[bufCount - 1];
@@ -802,6 +827,361 @@ static int lfatfsInitFs(int argc, char **argv)
 static int lfatfsFlush(void) { return 0; }                             /* 0x8f48 */
 static int lfatfsGetUnk(void) { return 0; }                            /* 0x8f8c */
 static int lfatfsCloseAll(void) { return 0; }                          /* 0x0558 */
+
+/*
+ * ---------------------------------------------------------------------------
+ * flashfat mount path and sector cache
+ * ---------------------------------------------------------------------------
+ */
+
+/*
+ * 0x3748 : read nSectors device sectors starting at the given sector of the
+ * mounted block device into dst, seeking and reading on the lflash handle.
+ */
+static int lfatfsDevRead(LfatfsUnit *unit, void *dst, int sector, int nSectors)
+{
+    SceOff pos;
+
+    if (sector < 0 || nSectors < 1)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+    if ((s32)unit->devSectorCount < sector + nSectors)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    pos = sceIoLseek(unit->fd, (SceOff)sector << unit->devPageShift, SCE_SEEK_SET);
+    if (pos < 0)
+        return (int)pos;
+    return sceIoRead(unit->fd, dst, (SceSize)nSectors << unit->devPageShift);
+}
+
+/*
+ * 0x5d38 : move buffer b to the most-recently-used head of the LRU list and,
+ * when out is non-NULL, hand it back through out.
+ */
+static int lfatfsBufTouch(LfatfsBuf **out, LfatfsBuf *b)
+{
+    LfatfsFs *fs = &g_lfatfsFs;
+
+    if (out != NULL)
+        *out = b;
+    if (b->prev == NULL)
+        return 0;                       /* already the head */
+    if (b->next != NULL)
+        b->next->prev = b->prev;
+    else
+        fs->bufListTail = b->prev;
+    b->prev->next = b->next;
+    b->next = fs->bufList;
+    b->prev = NULL;
+    fs->bufList->prev = b;
+    fs->bufList = b;
+    return 0;
+}
+
+/*
+ * 0x390c : hand back, through out, the cache buffer holding the given 512-byte
+ * sector of unit, reading it from the device on a miss. When doRead is clear
+ * the reused buffer is left for the caller to overwrite.
+ */
+static int lfatfsBufGet(LfatfsBuf **out, LfatfsUnit *unit, int sector, int doRead)
+{
+    LfatfsFs  *fs = &g_lfatfsFs;
+    LfatfsBuf *b;
+    int span, ret, i;
+
+    for (b = fs->bufList; b != NULL; b = b->next) {
+        if (b->unit == unit && b->sector == sector)
+            return lfatfsBufTouch(out, b);
+    }
+
+    b = fs->bufListTail;
+    if (b == NULL)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    span = 9 - (int)unit->devPageShift;
+    if (span >= 0) {
+        /* a 512-byte cache block spans 2^span device sectors */
+        if (b->bflags & 1)
+            return SCE_ERROR_ERRNO_RESOURCE_UNAVAILABLE;
+        b->bflags |= 1;
+        b->sector = -1;
+        if (doRead) {
+            ret = lfatfsDevRead(unit, b->data, sector << span, 1 << span);
+            if (ret < 0) {
+                b->bflags &= ~1u;
+                return ret;
+            }
+        }
+        b->bflags &= ~1u;
+        b->unit = unit;
+        b->sector = sector;
+        return lfatfsBufTouch(out, b);
+    } else {
+        /*
+         * Device sector larger than 512 bytes (not used by the PSP lflash
+         * device): one device sector spans n = 2^-span cache blocks, which
+         * must be found as a contiguous run of descriptors before bufEnd.
+         */
+        int shift = -span;
+        int n = 1 << shift;
+        int base, count;
+        LfatfsBuf *run;
+
+        if (n <= 0)
+            return SCE_ERROR_ERRNO_IO_ERROR;
+
+        for (;;) {
+            if (b < fs->bufEnd) {
+                if (b->bflags & 1)
+                    return SCE_ERROR_ERRNO_RESOURCE_UNAVAILABLE;
+                count = 1;
+                run = b + 1;
+                while (count < n && run < fs->bufEnd) {
+                    count++;
+                    run++;
+                }
+                if (count == n)
+                    break;
+            }
+            b = b->prev;
+            if (b == NULL)
+                return SCE_ERROR_ERRNO_IO_ERROR;
+        }
+
+        for (i = 0; i < n; i++) {
+            b[i].sector = -1;
+            b[i].bflags |= 1;
+        }
+        ret = 0;
+        if (doRead)
+            ret = lfatfsDevRead(unit, b->data, sector >> shift, 1);
+        if (ret >= 0) {
+            base = sector & ~(n - 1);
+            for (i = 0; i < n; i++) {
+                b[i].unit = unit;
+                b[i].sector = base + i;
+                lfatfsBufTouch((base + i) == sector ? out : NULL, &b[i]);
+            }
+        }
+        for (i = 0; i < n; i++)
+            b[i].bflags &= ~1u;
+        return ret;
+    }
+}
+
+/*
+ * 0x3bb4 : copy len bytes starting at byteOffset of the mounted device into
+ * dst, fetching each 512-byte block through the sector cache.
+ */
+static int lfatfsReadRange(LfatfsUnit *unit, int byteOffset, void *dst, int len)
+{
+    LfatfsBuf *buf;
+    int sector = byteOffset >> 9;
+    int off = byteOffset & 0x1ff;
+    int ret, n;
+
+    while (len > 0) {
+        n = 512 - off;
+        if (n > len)
+            n = len;
+        ret = lfatfsBufGet(&buf, unit, sector, 1);
+        len -= n;
+        if (ret < 0)
+            return ret;
+        memcpy(dst, (char *)buf->data + off, n);
+        dst = (char *)dst + n;
+        sector++;
+        off = 0;
+    }
+    return 0;
+}
+
+/*
+ * 0x5ca8 : query the lflash device geometry (ioctl 0x3d001) and record the
+ * handle, capacity and sector size in the unit.
+ */
+static int lfatfsProbeGeometry(LfatfsUnit *unit)
+{
+    LflashDevInfo info;
+    u32 devFlags;
+
+    if (sceIoIoctl(unit->fd, LFLASH_IOCTL_GET_INFO, NULL, 0, &info, sizeof(info)) < 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    unit->devHandle      = info.unk10;
+    unit->devSectorCount = info.sectorCount;
+    unit->devPageSize    = info.pageSize;
+    unit->devPageShift   = info.pageShift;
+    /*
+     * Retail also reads the word at +0x20 of the info block and raises the
+     * read-only flag from its bit0; the lflash ioctl handler leaves that word
+     * zero, so the flag is never set here in practice.
+     */
+    memcpy(&devFlags, &info.reserved20[0], sizeof(devFlags));
+    unit->devFlags = devFlags;
+    if (devFlags & 1)
+        unit->flags |= 2;
+    return 0;
+}
+
+/* returns log2(x) when x is a non-zero power of two, otherwise -1 */
+static int lfatfsPow2Log2(u32 x)
+{
+    int e;
+
+    if (x == 0)
+        return -1;
+    e = 31 - __builtin_clz(x);
+    return (x == (1u << e)) ? e : -1;
+}
+
+/* arguments handed to the mount worker through sceKernelExtendKernelStack */
+typedef struct {
+    SceIoIob   *iob;
+    const char *blockDev;
+    const char *fs;
+    int         mode;
+    void       *unk1;
+    int         unk2;
+} LfatfsMountArg;
+
+/*
+ * 0x568c : the mount worker, run on an extended kernel stack. It opens the
+ * block device, reads and validates the FAT12/16 BPB, derives the on-disk
+ * geometry into the unit and preloads the first FAT sector.
+ */
+static s32 lfatfsMountWorker(void *argp)
+{
+    LfatfsMountArg *arg = (LfatfsMountArg *)argp;
+    LfatfsFs   *fs = &g_lfatfsFs;
+    LfatfsUnit *unit;
+    int    index, openFlags, writable, ret, err;
+    int    shift, cshift;
+    u16    bytesPerSector, rsvdSecCnt, rootEntCnt, totSec16, fatSz16, sig;
+    u8     secPerClus, numFats;
+    u32    totalSectors, fatSize, scaledCap;
+    u32    rootDirSector, dataStartSector, clusterCount, maxEntries;
+
+    index = arg->iob->i_unit;
+    if (index < 0 || index >= fs->unitCount)
+        return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+    unit = &fs->units[index];
+    if (unit->flags & 1)
+        return SCE_ERROR_ERRNO_DEVICE_BUSY;
+
+    bzero(unit, sizeof(*unit));
+    unit->state = 2;
+
+    openFlags = 0x04000000 | ((arg->mode & 1) ? 1 : 3);
+    writable  = (openFlags & 2) != 0;
+    unit->fd  = sceIoOpen(arg->fs, openFlags, 0);
+    if (!writable)
+        unit->flags |= 2;
+    if (unit->fd < 0)
+        return unit->fd;
+
+    ret = lfatfsProbeGeometry(unit);
+    if (ret < 0) { err = ret; goto fail; }
+
+    ret = lfatfsReadRange(unit, 11, &bytesPerSector, 2); if (ret < 0) { err = ret; goto fail; }
+    ret = lfatfsReadRange(unit, 13, &secPerClus, 1);     if (ret < 0) { err = ret; goto fail; }
+    ret = lfatfsReadRange(unit, 14, &rsvdSecCnt, 2);     if (ret < 0) { err = ret; goto fail; }
+    ret = lfatfsReadRange(unit, 16, &numFats, 1);        if (ret < 0) { err = ret; goto fail; }
+    ret = lfatfsReadRange(unit, 17, &rootEntCnt, 2);     if (ret < 0) { err = ret; goto fail; }
+    ret = lfatfsReadRange(unit, 19, &totSec16, 2);       if (ret < 0) { err = ret; goto fail; }
+    ret = lfatfsReadRange(unit, 22, &fatSz16, 2);        if (ret < 0) { err = ret; goto fail; }
+
+    err = SCE_ERROR_ERRNO_IO_ERROR;
+
+    shift = lfatfsPow2Log2(bytesPerSector);
+    if ((u32)(shift - 9) >= 4)                /* 512, 1024, 2048 or 4096 only */
+        goto fail;
+    unit->bytesPerSector = bytesPerSector;
+    unit->sectorShift    = shift;
+
+    cshift = lfatfsPow2Log2(secPerClus);
+    if ((u32)cshift >= 8)                     /* 1..128 sectors per cluster */
+        goto fail;
+    unit->clusterBytes = (u32)secPerClus << shift;
+    unit->secPerClus   = secPerClus;
+
+    if (rsvdSecCnt == 0)
+        goto fail;
+    if (numFats < 2)
+        goto fail;
+    unit->numFats    = numFats;
+    unit->rootEntCnt = rootEntCnt;
+
+    if (totSec16 != 0) {
+        totalSectors = totSec16;
+    } else {
+        ret = lfatfsReadRange(unit, 32, &totalSectors, 4);
+        if (ret < 0) { err = ret; goto fail; }
+    }
+
+    /* the volume must fit the device (converting between sector sizes) */
+    if ((int)unit->sectorShift >= (int)unit->devPageShift)
+        scaledCap = unit->devSectorCount >> (unit->sectorShift - unit->devPageShift);
+    else
+        scaledCap = unit->devSectorCount << (unit->devPageShift - unit->sectorShift);
+    err = SCE_ERROR_ERRNO_IO_ERROR;
+    if (scaledCap < totalSectors)
+        goto fail;
+
+    if (fatSz16 != 0) {
+        fatSize = fatSz16;
+    } else {
+        ret = lfatfsReadRange(unit, 36, &fatSize, 4);
+        if (ret < 0) { err = ret; goto fail; }
+    }
+    unit->fatSize = fatSize;
+
+    unit->flags |= 8;
+
+    ret = lfatfsReadRange(unit, bytesPerSector - 2, &sig, 2);
+    if (ret < 0) { err = ret; goto fail; }
+    err = SCE_ERROR_ERRNO_IO_ERROR;
+    if (sig != 0xaa55)
+        goto fail;
+
+    unit->rsvdSecCnt    = rsvdSecCnt;
+    rootDirSector       = rsvdSecCnt + fatSize * numFats;
+    unit->rootDirSector = rootDirSector;
+    dataStartSector     = rootDirSector + (((u32)rootEntCnt << 5) >> shift);
+    unit->dataStartSector = dataStartSector;
+    clusterCount        = (totalSectors - dataStartSector) / secPerClus;
+
+    unit->unk5c = -1;
+    unit->unk60 = 2;
+
+    if (clusterCount < 4085u) {
+        unit->fatType = 0xfff;                /* FAT12 */
+    } else if (clusterCount > 0xfff4u) {
+        goto fail;                             /* FAT32 is not supported */
+    } else {
+        unit->fatType = 0xffff;               /* FAT16 */
+    }
+
+    if (unit->fatType == 0xfff)
+        maxEntries = ((fatSize << shift) * 2) / 3;
+    else
+        maxEntries = (fatSize << shift) / 2;
+    unit->maxCluster = (clusterCount < maxEntries) ? clusterCount : maxEntries;
+
+    if (bytesPerSector == 512) {
+        ret = lfatfsReadRange(unit, (int)((u32)rsvdSecCnt << shift), unit->fatCache, 512);
+        if (ret < 0) { err = ret; goto fail; }
+        unit->fatCacheSector = rsvdSecCnt;
+    } else {
+        unit->fatCacheSector = -1;
+    }
+
+    unit->flags |= writable ? 0x11 : 0x01;
+    return 0;
+
+fail:
+    sceIoClose(unit->fd);
+    return err;
+}
 
 /* --- flashfat ops (0x1a60..0x293c) --- */
 static int lfatfsDrvInit(SceIoDeviceEntry *dev) { (void)dev; return 0; }
@@ -824,7 +1204,57 @@ static int lfatfsDrvChstat(SceIoIob *iob, char *path, SceIoStat *stat, u32 bits)
 static int lfatfsDrvRename(SceIoIob *iob, const char *oldName, const char *newName) { (void)iob; (void)oldName; (void)newName; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
 /* 0x2524 : chdir is not supported by the flashfat filesystem. */
 static int lfatfsDrvChdir(SceIoIob *iob, char *path) { (void)iob; (void)path; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
-static int lfatfsDrvMount(SceIoIob *iob, const char *blockDev, const char *fs, int mode, void *unk1, int unk2) { (void)iob; (void)blockDev; (void)fs; (void)mode; (void)unk1; (void)unk2; return 0; }
+/*
+ * 0x2530 : mount a flashfatN: filesystem backed by an lflash0:0,N block
+ * device. The (blockDev, fs) pair is checked against the six fixed names, the
+ * caller must be at VSH or kernel level, and the work runs on an extended
+ * kernel stack under the global mutex and a power lock.
+ */
+static int lfatfsDrvMount(SceIoIob *iob, const char *blockDev, const char *fs, int mode, void *unk1, int unk2)
+{
+    /* blockDev is the "flashfatN:" name, fs the backing "lflash0:0,N" device */
+    static const char *const fsNames[6] = {
+        "flashfat0:", "flashfat1:", "flashfat2:",
+        "flashfat3:", "flashfat4:", "flashfat5:"
+    };
+    static const char *const devNames[6] = {
+        "lflash0:0,0", "lflash0:0,1", "lflash0:0,2",
+        "lflash0:0,3", "lflash0:0,4", "lflash0:0,5"
+    };
+    LfatfsMountArg arg;
+    int level, i, ret;
+
+    for (i = 0; i < 6; i++) {
+        if (strcmp(blockDev, fsNames[i]) == 0 && strcmp(fs, devNames[i]) == 0)
+            break;
+    }
+    if (i == 6)
+        return SCE_ERROR_ERRNO_NO_PERM;
+
+    level = sceIoGetIobUserLevel(iob);
+    if (level != SCE_USER_LEVEL_VSH && level != 8 /* kernel */)
+        return SCE_ERROR_ERRNO_NO_PERM;
+
+    sceKernelPowerLockForUser(0);
+    ret = sceKernelLockMutex(g_mutex, 1, 0);
+    if (ret != 0) {
+        sceKernelPowerUnlockForUser(0);
+        return ret;
+    }
+
+    arg.iob      = iob;
+    arg.blockDev = blockDev;
+    arg.fs       = fs;
+    arg.mode     = mode;
+    arg.unk1     = unk1;
+    arg.unk2     = unk2;
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsMountWorker, &arg);
+
+    lfatfsFlush();
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
 static int lfatfsDrvUmount(SceIoIob *iob, char *blockDev) { (void)iob; (void)blockDev; return 0; }
 static int lfatfsDrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)dev; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
 /* 0x293c : cancel is not supported by the flashfat filesystem. */
