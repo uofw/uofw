@@ -630,7 +630,7 @@ s32 sceUmdExecReqSenseCmd(void *drive, void *buf, s32 len)
             if (ret == 0)
                 ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
             if (ret == 0)
-                ret = sceAtaCheckPacketCmdComplete(ata);
+                ret = sceAtaCheckPacketCmdComplete(ata, len);
         } else {
             ret = 0x80010016;
         }
@@ -704,7 +704,7 @@ s32 sceUmdExecInquiryCmd(void *drive, void *cdb, void *buf)
             if (ret == 0)
                 ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
             if (ret == 0)
-                ret = sceAtaCheckPacketCmdComplete(ata);
+                ret = sceAtaCheckPacketCmdComplete(ata, len);
         } else {
             ret = 0x80010016;
         }
@@ -766,7 +766,7 @@ s32 sceUmdExecTestCmd(s32 opcode, void *drive, void *cdb, void *buf)
             if (ret == 0)
                 ret = sceAtaAccessDataPortTS(ata, (s32)ata->packetClass, 2, len);
             if (ret == 0)
-                ret = sceAtaCheckPacketCmdComplete(ata);
+                ret = sceAtaCheckPacketCmdComplete(ata, len);
         }
     }
 
@@ -829,7 +829,7 @@ s32 sceUmdExecAllocateFromReadCmd(void *drive, void *cdb, s32 mode)
                     ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, 2);
                     if (ret == 0) {
                         ata = (SceAtaCtx *)(*(void **)drive);
-                        ret = sceAtaCheckPacketCmdComplete(ata);
+                        ret = sceAtaCheckPacketCmdComplete(ata, 2);
                         if (ret >= 0 && mode != 6)
                             ret = (umdManIsAllocMediaType(statusBuf) == 1)
                                       ? 0 : 0x80211022;
@@ -874,7 +874,7 @@ s32 sceUmdExecReadCapacityCmd(s32 cmd, void *drive, s32 len, void *buf)
             if (ret == 0)
                 ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
             if (ret == 0)
-                ret = sceAtaCheckPacketCmdComplete(ata);
+                ret = sceAtaCheckPacketCmdComplete(ata, len);
         } else {
             ret = 0x80010016;
         }
@@ -916,7 +916,7 @@ s32 sceUmdExecModSenseCmd(void *drive, void *cdb, void *buf)
             if (ret == 0)
                 ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
             if (ret == 0)
-                ret = sceAtaCheckPacketCmdComplete(ata);
+                ret = sceAtaCheckPacketCmdComplete(ata, len);
         } else {
             ret = 0x80010016;
         }
@@ -958,7 +958,7 @@ s32 sceUmdExecModSelectCmd(void *drive, void *cdb, void *buf)
             if (ret == 0)
                 ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
             if (ret == 0)
-                ret = sceAtaCheckPacketCmdComplete(ata);
+                ret = sceAtaCheckPacketCmdComplete(ata, len);
         } else {
             ret = 0x80010016;
         }
@@ -1036,7 +1036,7 @@ s32 sceUmdExecPreventAllowMediaCmd(void *drive, s32 flag)
             ata->desc2 = &desc;
             ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 30, (s32)&cmdByte);
             if (ret == 0)
-                ret = sceAtaCheckPacketCmdComplete(ata);
+                ret = sceAtaCheckPacketCmdComplete(ata, 0);
         } else {
             ret = 0x80010016;
         }
@@ -1073,7 +1073,7 @@ s32 sceUmdExecPrefetch10Cmd(void *drive, void *cdb)
             ata->desc2 = &desc;
             ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 52, (s32)cdb);
             if (ret == 0)
-                ret = sceAtaCheckPacketCmdComplete(ata);
+                ret = sceAtaCheckPacketCmdComplete(ata, 0);
         } else {
             ret = 0x80010016;
         }
@@ -1130,7 +1130,7 @@ s32 sceUmdExecReadUMDStructureCmd(void *drive, void *cmd, void *buf)
                                                (s32)*(const u16 *)((const u8 *)cmd + 8));
                     if (ret == 0) {
                         ata = (SceAtaCtx *)(*(void **)drive);
-                        ret = sceAtaCheckPacketCmdComplete(ata);
+                        ret = sceAtaCheckPacketCmdComplete(ata, (s32)*(const u16 *)((const u8 *)cmd + 8));
                     }
                 }
             } else {
@@ -1182,7 +1182,7 @@ s32 sceUmdExecGetMediaInfoCmd(void *drive, s32 len, void *buf)
                     ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
                     if (ret == 0) {
                         ata = (SceAtaCtx *)(*(void **)drive);
-                        ret = sceAtaCheckPacketCmdComplete(ata);
+                        ret = sceAtaCheckPacketCmdComplete(ata, len);
                     }
                 }
             } else {
@@ -1225,7 +1225,7 @@ s32 sceUmdExecSetLockLengthCmd(void *drive, s32 lockLen)
                 ata->desc2 = &desc;
                 ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 247, (s32)&cmdCell);
                 if (ret == 0)
-                    ret = sceAtaCheckPacketCmdComplete(ata);
+                    ret = sceAtaCheckPacketCmdComplete(ata, 0);
             } else {
                 ret = 0x80010016;
             }
@@ -1265,7 +1265,7 @@ s32 sceUmdExecClearCacheInfoCmd(void *drive, void *cdb)
                 ata->desc2 = &desc;
                 ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 243, (s32)cdb);
                 if (ret == 0)
-                    ret = sceAtaCheckPacketCmdComplete(ata);
+                    ret = sceAtaCheckPacketCmdComplete(ata, 0);
             } else {
                 ret = 0x80010016;
             }
@@ -1305,7 +1305,7 @@ s32 sceUmdExecSeekCmd(void *drive, s32 seekArg, s32 mode)
             ata->desc2 = &desc;
             ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 43, (s32)&cmdCell);
             if (ret == 0)
-                ret = sceAtaCheckPacketCmdComplete(ata);
+                ret = sceAtaCheckPacketCmdComplete(ata, 0);
         } else {
             ret = 0x80010016;
         }
@@ -1343,7 +1343,7 @@ s32 sceUmdExecSetCDSpeedCmd(void *drive, void *cdb)
         ret = sceAtaExecPacketCmd(ata, 1, (s32)(u16)ata->chunk, 0, 0, 187, (s32)cdb);
         if (ret == 0) {
             ata = (SceAtaCtx *)(*(void **)drive);
-            ret = sceAtaCheckPacketCmdComplete(ata);
+            ret = sceAtaCheckPacketCmdComplete(ata, 0);
         }
     }
 
@@ -1438,7 +1438,7 @@ s32 sceUmdExecReadDiscInfoCmd(void *drive, s32 len, void *buf)
                 ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
                 if (ret == 0) {
                     ata = (SceAtaCtx *)(*(void **)drive);
-                    ret = sceAtaCheckPacketCmdComplete(ata);
+                    ret = sceAtaCheckPacketCmdComplete(ata, len);
                 }
             }
         } else {
