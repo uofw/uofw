@@ -2350,7 +2350,33 @@ s32 sceUmd9660_driver_12A69916(void) { return 0; }
 s32 sceUmd9660_driver_393951B3(void) { return 0; }
 s32 sceUmd9660_driver_3CC9CE54(void) { return 0; }
 s32 sceUmd9660_driver_7C89B826(void) { return 0; }
-s32 sceUmd9660_driver_9565BF47(void) { return 0; }
+/*
+ * sub_34f0 (export 9565BF47): validate a "umd" device-name string. Rejects a
+ * NULL pointer and names of 32 bytes or more, skips any leading whitespace-class
+ * characters (look_ctype_table bit 0x8), then requires the remaining text to
+ * begin with "umd". Returns 1 on a match, or an errno-style error otherwise.
+ */
+s32 sceUmd9660_driver_9565BF47(const char *name)
+{
+    const char *p = name;
+    s32 i = 0;
+
+    if (name == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (strlen(name) >= 32)
+        return SCE_ERROR_ERRNO_NAME_TOO_LONG;
+    if (name[0] != '\0') {
+        do {
+            if ((look_ctype_table(*p) & 0x8) == 0)
+                break;
+            i++;
+            p++;
+        } while (name[i] != '\0');
+    }
+    if (strncmp("umd", p, 3) == 0)
+        return 1;
+    return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
+}
 s32 sceUmd9660_driver_FE3A8B67(void) { return 0; }
 
 s32 sceUmd9660_driver_44FD6377(const char *dev) { (void)dev; return 0; }        /* @0x419c */
