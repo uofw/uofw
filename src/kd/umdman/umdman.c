@@ -85,6 +85,19 @@ static s32    g_lpnWakeupHold;             /* v0xA260 - when set, LPNNegateWakeu
                                             * the Lepton wakeup line asserted (setter at
                                             * 0x4bbc; TODO: confirm exact semantics) */
 
+/*
+ * UMD drive context (retail .bss at v0x91CC). sceUmdManGetUmdDrive caches the
+ * sceAta device-context handle at +0x00; the insert-event tail reads a disc-id
+ * pointer at +0x40. The remaining fields are recovered as the lifecycle and
+ * worker-thread code is reversed, so the struct size is provisional.
+ */
+typedef struct {
+    SceAtaCtx *ata;               /* +0x00 cached sceAta device context */
+    u8         reserved04[0x40];  /* +0x04 (not yet recovered; incl. +0x40 disc-id) */
+} UmdManDrive;
+
+static UmdManDrive g_umdDrive;             /* v0x91CC */
+
 /* GPIO line that drives the Lepton (UMD) wake-up request (bit 25) */
 #define UMDMAN_LPN_WAKEUP_GPIO 0x02000000
 
@@ -116,6 +129,9 @@ extern s32 sceAtaWaitBusBusyIE(void);                                 /* 0x2F7BE
 extern s32 sceAtaDoSoftResetBit(void);                                /* 0xEE230A74 */
 extern s32 sceAtaGetIntrFlag(void);                                   /* 0x24AD2A7A */
 extern s32 sceAtaAhbEnableIntr(s32 arg);                              /* 0xBE6261DA */
+
+/* 0xD225B43E - fetch the sceAta device context handle (not in ata.h). */
+extern SceAtaCtx *sceAtaGetAtaDrive(void);                            /* 0xD225B43E */
 
 /* Forward declaration: exported below (0x2CE918B1), used by the DMA engine. */
 s32 sceUmdManGetCommandTimerFlag(void);
@@ -463,20 +479,49 @@ s32 sceUmdMan_driver_266580BB(void)
 }
 
 /*
- * 0x37a8  0x47E2B6D8 - fetch (lazily initialising) the cached ATA device
- * context. Returns a pointer to the context, or NULL.
- * TODO: reverse (ATA-dependent; needs the libsceAta_driver stub).
+ * 0x37a8  0x47E2B6D8 - return the UMD drive context, refreshing its cached
+ * sceAta handle. Only the zero request is served; the handle is re-fetched and
+ * stored, and the context is returned only when a handle is present.
  */
 void *sceUmdManGetUmdDrive(s32 arg)
 {
-    (void)arg;
-    return NULL;
+    void *ret = NULL;
+
+    if (arg == 0) {
+        SceAtaCtx *ata = sceAtaGetAtaDrive();
+        g_umdDrive.ata = ata;
+        if (ata != NULL)
+            ret = &g_umdDrive;
+    }
+    return ret;
 }
 
-// 0x3810  0xd372d6f3  TODO: reverse
-s32 sceUmdManCheckDeviceReady(void)
+/*
+ * 0x3810  0xD372D6F3 - probe whether the drive is ready with an ATAPI TEST UNIT
+ * READY (opcode 0). No data phase; the packet class is set directly to 1.
+ */
+s32 sceUmdManCheckDeviceReady(void *drive)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ata = (SceAtaCtx *)(*(void **)drive);
+    ata->packetClass = 1;
+    ata->desc2 = &desc;
+    ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 0, (s32)0);
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
 // 0x38c4  0xe779ecef  TODO: reverse
