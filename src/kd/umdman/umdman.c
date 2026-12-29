@@ -53,6 +53,8 @@ static s32    g_dmaSel9CtxA;             /* v0x01C0 - DMA sel-9 (alloc) context 
 static s32    g_dmaSel9CtxB;             /* v0x824C - DMA sel-9 (alloc) context B (TODO) */
 static s32    g_spkFwRev;                /* v0x0194 - SPK firmware revision word, stored
                                           * with a +0x30000 bias (see F31D8208 / setter) */
+static s32    g_dvdDiscPresent;          /* v0x0080 - cached DVD media-present flag returned
+                                          * by MediaPresent on a DVD drive (writer TODO) */
 static s32    g_bootFrom;               /* v0xA25C - BootFrom media kind (from init) */
 static s32    g_errorStatus;            /* v0x91C8 - last error status word */
 
@@ -2800,10 +2802,35 @@ s32 sceUmdManGetCommandTimerFlag(void)
     return g_cmdTimerExpired;
 }
 
-// 0xa240  0x1f9afff4  TODO: reverse
+/* 0xb454 - DVD media-present query: just the cached flag. */
+static s32 umdManDvdMediaPresent(void)
+{
+    return g_dvdDiscPresent;
+}
+
+/* 0xc860 - UMD media-present query: sample the presence GPIO (bit 26) with
+ * interrupts masked around the read. */
+static s32 umdManUmdMediaPresent(void)
+{
+    s32 intr;
+    s32 gpio;
+
+    intr = sceKernelCpuSuspendIntr();
+    gpio = sceGpioPortRead();
+    sceKernelCpuResumeIntr(intr);
+    return (gpio >> 26) & 1;
+}
+
+/* 0xa240  0x1f9afff4 - report whether media is present. If the ATA interrupt
+ * state flag shows a pending change/error (bits 0, 2 or 3), report "not
+ * present"; otherwise consult the drive-type-specific presence source. */
 s32 sceUmdManMediaPresent(void)
 {
-    return 0;
+    if ((sceAtaGetIntrStateFlag() & 0xd) != 0)
+        return 0;
+    if (sceAtaIsDvdDrive() != 0)
+        return umdManDvdMediaPresent();
+    return umdManUmdMediaPresent();
 }
 
 // 0xa2d8  0x78287331  TODO: reverse
