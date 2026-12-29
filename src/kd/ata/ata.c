@@ -32,9 +32,14 @@ SCE_SDK_VERSION(SDK_VERSION);
 
 #define ATA_REG_DATA            0x00    /* 16-bit PIO data port                  */
 #define ATA_REG_ERROR           0x01    /* error register (read)                 */
+#define ATA_REG_FEATURE         0x01    /* feature register (write)              */
 #define ATA_REG_INT_REASON      0x02    /* ATAPI interrupt reason (sector count) */
+#define ATA_REG_LBA_LOW         0x03    /* LBA low (sector number)               */
+#define ATA_REG_LBA_MID         0x04    /* LBA mid / ATAPI byte-count low        */
+#define ATA_REG_LBA_HIGH        0x05    /* LBA high / ATAPI byte-count high       */
 #define ATA_REG_DEVICE          0x06    /* device / head select                  */
-#define ATA_REG_STATUS          0x07    /* primary command / status register     */
+#define ATA_REG_STATUS          0x07    /* primary status register (read)        */
+#define ATA_REG_COMMAND         0x07    /* command register (write)              */
 #define ATA_REG_DATA_RESET      0x08    /* UMD data-port reset strobe            */
 #define ATA_REG_ALT_STATUS      0x0E    /* alternate status / device control     */
 
@@ -849,12 +854,359 @@ s32 sceAtaIsDvdDrive(void)
 
 s32 sceAtaScanDevice(void) { return 0; }
 
-s32 sceAtaExecPacketCmd(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
-    s32 secCount, s32 arg6, s32 arg7)
+s32 sceAtaGetByteLimitCount(u32 count);     /* defined below */
+
+/*
+ * ATA/ATAPI command engine
+ * ------------------------
+ * The exported sceAtaExecPacketCmd / ...IE / ...TS executors build an ATA
+ * task-file image into a local descriptor, invoke the registered packet
+ * callback (cb5) to fill the 12-byte ATAPI command buffer, then hand the whole
+ * thing to a per-variant dispatcher. The dispatcher selects a register-issue
+ * path from the transfer class and, for data classes, drives the bytes through
+ * one of the sceAtaAccessDataPort* movers. The three variants differ only in
+ * which mover they use and (base vs IE/TS) which device-ready poll they run.
+ */
+
+/**
+ * Program the ATAPI "PACKET" (0xA0) task file from a descriptor image and leave
+ * the controller ready to accept the command packet on the data port.
+ */
+static s32 ataWritePacketTaskFile(const SceAtaCmdDesc *d)    /* 0x266c */
 {
-    (void)ctx; (void)devCtl; (void)lenBytes; (void)feature;
-    (void)secCount; (void)arg6; (void)arg7;
+    s32 intr = sceKernelCpuSuspendIntr();
+
+    ATA_HW8(ATA_REG_ALT_STATUS) = d->taskFile[0];
+    ATA_HW8(ATA_REG_FEATURE)    = d->taskFile[1];
+    ATA_HW8(ATA_REG_INT_REASON) = d->taskFile[2];
+    ATA_HW8(ATA_REG_DEVICE)     = d->taskFile[6];
+    ATA_HW8(ATA_REG_LBA_LOW)    = 0;
+    ATA_HW8(ATA_REG_LBA_MID)    = d->taskFile[4];
+    ATA_HW8(ATA_REG_LBA_HIGH)   = d->taskFile[5];
+    ATA_HW8(ATA_REG_COMMAND)    = 0xA0;
+
+    sceKernelCpuResumeIntr(intr);
+    __asm__ volatile ("sync");
+    sceKernelDelayThread(20);
     return 0;
+}
+
+/**
+ * Build the task-file register image for a PACKET command. DMA is selected for
+ * the DMA transfer classes (8, 0x10, 0x100); the byte-count registers carry the
+ * clamped per-chunk limit.
+ */
+static void ataBuildPacketTaskFile(u8 *block, s32 devCtl, s32 byteLimit,
+    s32 feature, s32 device, s32 secCount, s32 packetClass)         /* 0x2a90 */
+{
+    s32 dma = (packetClass == 8 || packetClass == 0x10 || packetClass == 0x100);
+
+    block[0] = (u8)((devCtl << 1) | 8);
+    block[1] = (u8)((feature << 1) | (dma ? 1 : 0));
+    block[2] = (u8)(secCount << 3);
+    block[3] = 0;
+    block[4] = (u8)(byteLimit & 0xFF);
+    block[5] = (u8)((byteLimit >> 8) & 0xFF);
+    block[6] = (u8)(device << 4);
+    block[7] = 0xA0;
+}
+
+/**
+ * Issue an ATA command whose task file comes straight from the descriptor image
+ * (used by the write-class issuer for the 0xE0 / 0xE3 SMART-style commands).
+ */
+static s32 ataIssueDescCmd(s32 cmd, const SceAtaCmdDesc *desc)       /* 0x38d0 */
+{
+    ATA_HW8(ATA_REG_DEVICE)     = desc->taskFile[6];
+    ATA_HW8(ATA_REG_FEATURE)    = 0;
+    ATA_HW8(ATA_REG_INT_REASON) = desc->taskFile[2];
+    ATA_HW8(ATA_REG_LBA_LOW)    = 0;
+    ATA_HW8(ATA_REG_LBA_MID)    = 0;
+    ATA_HW8(ATA_REG_LBA_HIGH)   = 0;
+
+    if (cmd == 0xE0 || cmd == 0xE3) {
+        ATA_HW8(ATA_REG_COMMAND) = (u8)cmd;
+        __asm__ volatile ("sync");
+        return 0;
+    }
+    return 0x800001FF;
+}
+
+/** Status-register check shared by the write-class issuers. */
+static s32 ataWriteIssuerTail(void)                                 /* 0x3708 */
+{
+    if (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR)
+        return 0x80211008;
+    sceAtaWaitBusBusy2();
+    return 0;
+}
+
+/**
+ * Issue a non-data ("write"-class) ATA command. The register image depends on
+ * the command code; the common tail then checks for an error and waits for the
+ * controller to go idle.
+ */
+static s32 ataWriteIssuer(s32 cmd, SceAtaCtx *ctx)                   /* 0x3660 */
+{
+    const SceAtaCmdDesc *desc = ctx->desc1;
+
+    switch (cmd) {
+    case 0x00: case 0x08: case 0x90: case 0xDE: case 0xDF:
+    case 0xE1: case 0xE2: case 0xE5: case 0xE6: case 0xE7: case 0xED:
+        ATA_HW8(ATA_REG_DEVICE)     = (u8)(ctx->device << 4);
+        ATA_HW8(ATA_REG_FEATURE)    = 0;
+        ATA_HW8(ATA_REG_INT_REASON) = 0;
+        ATA_HW8(ATA_REG_LBA_LOW)    = 0;
+        ATA_HW8(ATA_REG_LBA_MID)    = 0;
+        ATA_HW8(ATA_REG_LBA_HIGH)   = 0;
+        ATA_HW8(ATA_REG_COMMAND)    = (u8)cmd;
+        break;
+    case 0x70:
+        ATA_HW8(ATA_REG_DEVICE)     = desc->taskFile[6];
+        ATA_HW8(ATA_REG_FEATURE)    = 0;
+        ATA_HW8(ATA_REG_INT_REASON) = 0;
+        ATA_HW8(ATA_REG_LBA_LOW)    = desc->taskFile[3];
+        ATA_HW8(ATA_REG_LBA_MID)    = desc->taskFile[4];
+        ATA_HW8(ATA_REG_LBA_HIGH)   = desc->taskFile[5];
+        ATA_HW8(ATA_REG_COMMAND)    = (u8)cmd;       /* 0x70 */
+        break;
+    case 0xE0: case 0xE3:
+        ataIssueDescCmd(cmd, desc);                  /* issues reg7 + sync */
+        return ataWriteIssuerTail();
+    case 0xF0:
+        ATA_HW8(ATA_REG_DEVICE)     = desc->taskFile[6];
+        ATA_HW8(ATA_REG_FEATURE)    = desc->taskFile[1];
+        ATA_HW8(ATA_REG_INT_REASON) = 0;
+        ATA_HW8(ATA_REG_LBA_LOW)    = 0;
+        ATA_HW8(ATA_REG_LBA_MID)    = 0;
+        ATA_HW8(ATA_REG_LBA_HIGH)   = 0;
+        ATA_HW8(ATA_REG_COMMAND)    = (u8)cmd;       /* 0xF0 */
+        break;
+    case 0xEF:
+        ATA_HW8(ATA_REG_DEVICE)     = desc->taskFile[6];
+        ATA_HW8(ATA_REG_FEATURE)    = desc->taskFile[1];
+        ATA_HW8(ATA_REG_INT_REASON) = desc->taskFile[2];
+        ATA_HW8(ATA_REG_LBA_LOW)    = desc->taskFile[3];
+        ATA_HW8(ATA_REG_LBA_MID)    = desc->taskFile[4];
+        ATA_HW8(ATA_REG_LBA_HIGH)   = desc->taskFile[5];
+        ATA_HW8(ATA_REG_COMMAND)    = (u8)cmd;       /* 0xEF */
+        break;
+    default:
+        return SCE_ATA_ERROR_UNSUPPORTED;            /* 0x80211004 */
+    }
+
+    __asm__ volatile ("sync");
+    return ataWriteIssuerTail();
+}
+
+/**
+ * Issue an IDENTIFY-style command (0xA1 ATAPI IDENTIFY, 0xEC IDENTIFY DEVICE).
+ * Returns the fixed 512-byte IDENTIFY data length so the caller can read it off
+ * the data port.
+ */
+static s32 ataIssueIdentify(s32 cmd, SceAtaCtx *ctx)                 /* 0x393c */
+{
+    ATA_HW8(ATA_REG_DEVICE)     = (u8)(ctx->device << 4);
+    ATA_HW8(ATA_REG_FEATURE)    = 0;
+    ATA_HW8(ATA_REG_INT_REASON) = 0;
+    ATA_HW8(ATA_REG_LBA_LOW)    = 0;
+    ATA_HW8(ATA_REG_LBA_MID)    = 0;
+    ATA_HW8(ATA_REG_LBA_HIGH)   = 0;
+
+    if (cmd == 0xA1 || cmd == 0xEC)
+        ATA_HW8(ATA_REG_COMMAND) = (u8)cmd;
+
+    __asm__ volatile ("sync");
+    return 512;
+}
+
+/**
+ * Issue a data-in ("read"-class) command: PACKET (0xA0) replays the descriptor
+ * task file, IDENTIFY (0xA1 / 0xEC) uses ataIssueIdentify and reports the data
+ * length via @p outLen.
+ */
+static s32 ataReadIssuer(s32 cmd, SceAtaCtx *ctx, s32 *outLen)       /* 0x3300 */
+{
+    s32 r = ataServiceDrive(ctx->device);
+
+    if (r)
+        return r;
+    sceAtaWaitBusBusy2();
+
+    if (cmd == 0xA0) {
+        ataWritePacketTaskFile(ctx->desc1);
+    } else if (cmd == 0xA1 || cmd == 0xEC) {
+        *outLen = ataIssueIdentify(cmd, ctx);
+    } else {
+        return SCE_ATA_ERROR_UNSUPPORTED;            /* 0x80211004 */
+    }
+
+    if (ATA_HW8(ATA_REG_ALT_STATUS) & ATA_STATUS_ERR) {
+        (void)ATA_HW8(ATA_REG_STATUS);
+        return 0x8021100D;
+    }
+    sceAtaWaitBusBusy1();
+    sceAtaWaitBusBusy2();
+    return 0;
+}
+
+/**
+ * Wait for the drive to request the command packet (CD set, !IO, !REL, BSY
+ * clear, DRQ set). Uses the medium-dependent long timeout. Returns 0 when the
+ * drive is ready to receive the 12-byte CDB.
+ */
+static s32 ataWaitPacketReady(s32 device)                           /* 0x341c */
+{
+    u8 intReason, altStatus;
+    s32 iter = 0;
+    SceUID alarm;
+    s32 r;
+
+    sceAtaWaitBusBusy1();
+
+    if (sceAtaIsUmdDrive()) {
+        alarm = ataStartTimeout(0x1312D000);         /* ~320 ms (UMD)  */
+    } else {
+        sceAtaIsDvdDrive();
+        alarm = ataStartTimeout(0x0E4E1C00);         /* ~240 ms (other)*/
+    }
+    if (alarm < 0)
+        return alarm;
+
+    for (;;) {
+        intReason = ATA_HW8(ATA_REG_INT_REASON);
+        altStatus = ATA_HW8(ATA_REG_ALT_STATUS);
+
+        if (altStatus & ATA_STATUS_ERR) {
+            (void)ATA_HW8(ATA_REG_STATUS);
+            ataStopTimeout(alarm);
+            return 0x8021100F;
+        }
+        if (ataTimedOut()) {
+            (void)ATA_HW8(ATA_REG_STATUS);
+            ataStopTimeout(alarm);
+            return 0xC0212004;
+        }
+        r = ataServiceDrive(device);
+        if (r) {
+            (void)ATA_HW8(ATA_REG_STATUS);
+            ataStopTimeout(alarm);
+            return r;
+        }
+        if (iter != 0)
+            sceKernelDelayThread(100);
+        iter++;
+
+        if (intReason & ATA_INT_REASON_CD)
+            break;
+        if (!(intReason & ATA_INT_REASON_IO))
+            break;
+        if (!(intReason & ATA_INT_REASON_REL))
+            break;
+        if ((s8)altStatus >= 0)                      /* BSY clear */
+            break;
+        if (!(altStatus & ATA_STATUS_DRQ))
+            continue;
+        break;
+    }
+
+    ataStopTimeout(alarm);
+    return 0;
+}
+
+/**
+ * Dispatch a prepared command by transfer class (base, interrupt-disabled
+ * variant). Data classes drive the bytes through sceAtaAccessDataPort.
+ */
+static s32 ataDispatch(SceAtaCtx *ctx, s32 cmdByte, s32 class, s32 *argPtr)
+{                                                                   /* 0x2724 */
+    s32 r;
+
+    switch (class) {
+    case 1:
+        return ataWriteIssuer(cmdByte, ctx);
+    case 2:
+        r = ataReadIssuer(cmdByte, ctx, argPtr);
+        if (r)
+            return r;
+        r = sceAtaAccessDataPort(ctx, 2, 1, *argPtr);
+        if (r)
+            return r;
+        return (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR) ? 0x8021100D : 0;
+    case 4:
+        r = sceAtaAccessDataPort(ctx, 4, 1, *argPtr);
+        if (r)
+            return r;
+        return (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR) ? 0x8021100D : 0;
+    case 16:
+        return SCE_ATA_ERROR_UNSUPPORTED;            /* 0x80211004 */
+    case 32:
+        ATA_HW8(ATA_REG_DEVICE)     = (u8)(ctx->device << 4);
+        ATA_HW8(ATA_REG_FEATURE)    = 0;
+        ATA_HW8(ATA_REG_INT_REASON) = 0;
+        ATA_HW8(ATA_REG_LBA_LOW)    = 0;
+        ATA_HW8(ATA_REG_LBA_MID)    = 0;
+        ATA_HW8(ATA_REG_LBA_HIGH)   = 0;
+        ATA_HW8(ATA_REG_COMMAND)    = (u8)cmdByte;
+        __asm__ volatile ("sync");
+        return 0;
+    case 128:
+        do {
+            r = ataWritePacketTaskFile(ctx->desc1);
+        } while (r != 0 && r != 1 && r != -1);
+        if (r == 1 || r == -1)
+            return 0x8021100D;
+        if (ATA_HW8(ATA_REG_ALT_STATUS) & ATA_STATUS_ERR)
+            return 0x8021100D;
+        r = ataWaitPacketReady(ctx->device);
+        if (r)
+            return r;
+        r = sceAtaAccessDataPort(ctx, 128, 1, 12);
+        if (r)
+            return r;
+        return (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR) ? 0x8021100F : 0;
+    default:
+        return 0x8021101D;
+    }
+}
+
+/**
+ * Execute an ATAPI PACKET command (base variant). Builds the task file, runs
+ * the registered packet callback to fill the 12-byte CDB, then dispatches the
+ * transfer. @p arg6 and @p arg7 are forwarded to that callback.
+ */
+s32 sceAtaExecPacketCmd(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
+    s32 secCount, s32 arg6, s32 arg7)                               /* 0x2950 */
+{
+    SceAtaCmdDesc tf;
+    u32 packet[3];                                   /* 12-byte ATAPI CDB */
+    s32 byteLimit;
+    s32 r;
+    volatile s32 oldGp;
+
+    if (ctx == NULL || ctx->device >= 2 || g_ata.cb5Func == NULL)
+        return 0x80010016;
+
+    packet[0] = 0;
+    packet[1] = 0;
+    packet[2] = 0;
+
+    byteLimit = sceAtaGetByteLimitCount(lenBytes);
+    ctx->chunk = byteLimit;
+
+    ataBuildPacketTaskFile(tf.taskFile, devCtl, byteLimit, feature,
+        (s8)ctx->device, secCount, ctx->packetClass);
+    tf.buf = packet;
+    ctx->desc1 = &tf;
+
+    oldGp = pspSetGp(g_ata.cb5Gp);
+    r = ((s32 (*)(SceAtaCtx *, s32, s32, void *))g_ata.cb5Func)(ctx, arg6, arg7,
+        packet);
+    pspSetGp(oldGp);
+    if (r)
+        return r;
+
+    return ataDispatch(ctx, 0xA0, 128, &arg6);
 }
 
 /**
