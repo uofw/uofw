@@ -303,6 +303,9 @@ static s32 umd9660ReadSectorsInner(Umd9660Pool *unit, void *buf, s32 bytes,
 static s32 umd9660ReadWithCache(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd);   /* sub_1f4c */
 static s32 umd9660ReadExec(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode, s32 variant); /* sub_2124 */
 static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode);        /* ISO read engine, monster (C5b/C3) */
+static s32 umd9660_sub_2c4c(void *buf, Umd9660ReadCmd *cmd, s32 result);   /* sub_2c4c: read-reassembly dispatcher */
+static s32 umd9660_sub_2cfc(Umd9660ReadCmd *cmd, void *buf, s32 sel);      /* sub_2cfc: 8-case buffer slicer */
+static s32 umd9660_sub_2e88(Umd9660ReadCmd *cmd, void *buf, s32 sel);      /* sub_2e88: mode 3/7 buffer slicer */
 static int umd9660IoctlInternal(SceIoIob *iob, int cmd, void *indata, SceSize inlen,
                                 void *outdata, SceSize outlen);
 static int umd9660DevctlInternal(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen,
@@ -2011,6 +2014,122 @@ done:
     return result;
 }
 
+/*
+ * sub_2cfc: reassemble a read whose transfer spanned the sector-aligned work
+ * buffers into the caller's output buffer. The selector (0..7) encodes which
+ * combination of leading/trailing partial sectors was buffered; selectors 0 and
+ * 2 need no copy. g_umd9660.engineState latches the "sector buffer valid" state
+ * so the full-sector copies run only once per buffered sector.
+ */
+static s32 umd9660_sub_2cfc(Umd9660ReadCmd *cmd, void *buf, s32 sel)
+{
+    u8 *out = buf;
+
+    if (cmd == NULL || buf == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    switch (sel) {
+    case 1:
+        if (g_umd9660.engineState != 16) {
+            memcpy(out, &g_umd9660.sectorBuf1[cmd->unk18], cmd->bytes);
+            g_umd9660.engineState = 16;
+        }
+        break;
+    case 3:
+        memcpy(out, (u8 *)&g_umd9660.cachedEndLba - cmd->unk18, cmd->unk18);
+        break;
+    case 4:
+        if (g_umd9660.engineState != 16) {
+            memcpy(out, &g_umd9660.sectorBuf0[0], cmd->bytes);
+            g_umd9660.engineState = 16;
+        }
+        break;
+    case 5:
+        if (g_umd9660.engineState != 16) {
+            memcpy(out, (u8 *)&g_umd9660.cachedEndLba - cmd->unk18, cmd->unk18);
+            memcpy(out + cmd->unk18, &g_umd9660.sectorBuf0[0], cmd->unk1c);
+            g_umd9660.engineState = 16;
+        }
+        break;
+    case 6:
+        memcpy(out + cmd->bytesDup, &g_umd9660.sectorBuf0[0], cmd->unk1c);
+        break;
+    case 7:
+        memcpy(out, &g_umd9660.sectorBuf1[2048 - cmd->unk18], cmd->unk18);
+        memcpy(out + cmd->unk18 + cmd->bytesDup, &g_umd9660.sectorBuf0[0], cmd->unk1c);
+        break;
+    case 0:
+    case 2:
+        break;
+    default:
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    }
+    return 0;
+}
+
+/*
+ * sub_2e88: the selector-3 and selector-7 variants of the reassembly above, for
+ * reads whose leading fragment is not 4-byte aligned. The partial head already
+ * copied into the output is first shifted up to the aligned boundary with a
+ * memmove, then the sector-buffer tail is appended. Other selectors are no-ops.
+ */
+static s32 umd9660_sub_2e88(Umd9660ReadCmd *cmd, void *buf, s32 sel)
+{
+    u8 *out = buf;
+    s32 u;
+
+    if (cmd == NULL || buf == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (sel >= 8)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    u = cmd->unk18;
+    if (sel == 3) {
+        if (u >= 5)
+            memmove(out + u, out + (u & ~3), cmd->bytesDup);
+        else if (u < 4)
+            memmove(out + u, out, cmd->bytesDup);
+        memcpy(out, (u8 *)&g_umd9660.cachedEndLba - u, u);
+    } else if (sel == 7) {
+        if (u >= 5)
+            memmove(out + u, out + (u & ~3), cmd->bytesDup);
+        else if (u < 4)
+            memmove(out + u, out, cmd->bytesDup);
+        memcpy(out, &g_umd9660.sectorBuf1[2048 - u], u);
+        memcpy(out + u + cmd->bytesDup, &g_umd9660.sectorBuf0[0], cmd->unk1c);
+    }
+    return 0;
+}
+
+/*
+ * sub_2c4c: after a cached/raw read completes, reassemble the transfer into the
+ * caller's buffer. Builds the same 3-bit selector the read engine used (from the
+ * leading/middle/trailing fragment lengths) and hands it to the matching slicer:
+ * sub_2e88 for an unaligned leading fragment, sub_2cfc otherwise.
+ */
+static s32 umd9660_sub_2c4c(void *buf, Umd9660ReadCmd *cmd, s32 result)
+{
+    s32 sel;
+
+    if (buf == NULL || cmd == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (result != 0)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    sel = (cmd->unk18 != 0);
+    if (cmd->bytesDup != 0)
+        sel |= 2;
+    if (cmd->unk1c != 0)
+        sel |= 4;
+
+    if (sel == 3 || sel == 7) {
+        if (cmd->unk18 == 0 || (cmd->unk18 >= 4 && (cmd->unk18 & 3) == 0))
+            return umd9660_sub_2cfc(cmd, buf, sel);
+        return umd9660_sub_2e88(cmd, buf, sel);
+    }
+    return umd9660_sub_2cfc(cmd, buf, sel);
+}
+
 /* sub_2124: validate the read parameters before entering the read engine. */
 static s32 umd9660ReadExec(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode, s32 variant)
 {
@@ -2103,8 +2222,12 @@ static s32 umd9660ReadSectorsInner(Umd9660Pool *unit, void *buf, s32 bytes,
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
     if (bytes == 0)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
-    if (mode == 1)
-        return umd9660ReadWithCache(unit, buf, bytes, cmd);
+    if (mode == 1) {
+        s32 ret = umd9660ReadWithCache(unit, buf, bytes, cmd);
+        if (ret < 0)
+            return ret;
+        return umd9660_sub_2c4c(buf, cmd, ret);
+    }
     return (mode == 2) ? SCE_ERROR_ERRNO_NOT_SUPPORTED : SCE_ERROR_ERRNO_INVALID_ARGUMENT;
 }
 
