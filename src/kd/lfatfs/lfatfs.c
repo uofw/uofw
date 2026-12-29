@@ -244,7 +244,14 @@ typedef struct LfatfsUnit {
  */
 typedef struct LfatfsNode {
     struct LfatfsNode *next;    /* +0x00 : free-list link */
-    u8  reserved04[0x50];       /* +0x04..0x53 : TBD */
+    u32 reserved04;             /* +0x04 : TBD (set by open) */
+    LfatfsUnit *unit;           /* +0x08 : owning mounted unit */
+    u32 startCluster;           /* +0x0c : first cluster of the file (0 = empty/root) */
+    u32 fileSize;               /* +0x10 : size in bytes */
+    u32 position;               /* +0x14 : absolute byte position */
+    u32 clusterOff;             /* +0x18 : byte offset within currentCluster */
+    s32 currentCluster;         /* +0x1c : current cluster (<= 0 : not yet positioned) */
+    u8  reserved20[0x34];       /* +0x20..0x53 : TBD (name/attr/dir context, set by open) */
 } LfatfsNode;
 
 /*
@@ -1332,12 +1339,291 @@ fail:
     return err;
 }
 
+/*
+ * ---------------------------------------------------------------------------
+ * flashfat FAT access and file read path
+ * ---------------------------------------------------------------------------
+ */
+
+/*
+ * 0x3c74 : make sure the given FAT-relative sector is the one held in the
+ * unit's 512-byte FAT cache, flushing a pending dirty cache first.
+ */
+static int lfatfsLoadFatSector(LfatfsUnit *unit, int sector)
+{
+    int ret;
+
+    if (sector == unit->fatCacheSector)
+        return 0;
+    ret = lfatfsFlushUnit(unit);
+    if (ret < 0)
+        return ret;
+    unit->fatCacheSector = -1;
+    ret = lfatfsReadRange(unit, sector << unit->sectorShift, unit->fatCache, 512);
+    if (ret < 0)
+        return ret;
+    unit->fatCacheSector = sector;
+    return 0;
+}
+
+/*
+ * 0x2e94 : read count bytes at byteOffset from the FAT that starts at
+ * fatSector. With 512-byte sectors a FAT12 entry can straddle a sector
+ * boundary, so the read is served from the single-sector FAT cache; larger
+ * device sectors read straight through the buffer cache.
+ */
+static int lfatfsReadFat(LfatfsUnit *unit, int fatSector, int byteOffset, void *dst, int count)
+{
+    int sector, off, n, ret;
+
+    if (unit->bytesPerSector != 512)
+        return lfatfsReadRange(unit, (fatSector << unit->sectorShift) + byteOffset, dst, count);
+
+    sector = fatSector + (byteOffset >> 9);
+    if (count <= 0)
+        return count;
+    off = byteOffset & 0x1ff;
+    while (count > 0) {
+        n = 512 - off;
+        if (count < n)
+            n = count;
+        ret = lfatfsLoadFatSector(unit, sector);
+        if (ret < 0)
+            return ret;
+        memcpy(dst, &unit->fatCache[off], n);
+        count -= n;
+        dst = (u8 *)dst + n;
+        sector++;
+        off = 0;
+    }
+    return 0;
+}
+
+/*
+ * 0xe3c : read the FAT entry for cluster, handling both the FAT12 (half-byte
+ * packed) and FAT16 layouts. Returns the next cluster / end marker, or an
+ * error for an out-of-range cluster.
+ */
+static int lfatfsReadFatEntry(LfatfsUnit *unit, int cluster)
+{
+    u8  buf[4];
+    int ret, e;
+
+    if (cluster < 2 || cluster >= (int)unit->maxCluster)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    if (unit->fatType == 0xfff) {
+        /* FAT12 : 12 bits per entry, three bytes per two clusters */
+        ret = lfatfsReadFat(unit, (int)unit->rsvdSecCnt, cluster + (cluster >> 1), buf, 2);
+        if (ret < 0)
+            return ret;
+        if (cluster & 1)
+            e = (buf[1] << 4) | (buf[0] >> 4);
+        else
+            e = buf[0] | ((buf[1] & 0xf) << 8);
+        return e & (int)unit->fatType;
+    } else if (unit->fatType == 0xffff) {
+        /* FAT16 : two little-endian bytes per entry */
+        ret = lfatfsReadFat(unit, (int)unit->rsvdSecCnt, cluster << 1, buf, 2);
+        if (ret < 0)
+            return ret;
+        return (buf[0] | (buf[1] << 8)) & (int)unit->fatType;
+    }
+    return -1;
+}
+
+/*
+ * 0x2f88 : advance node->currentCluster / node->clusterOff so that clusterOff
+ * is the byte offset of node->position inside the current cluster, walking the
+ * FAT chain across cluster boundaries. dirFlag treats a zero start cluster as
+ * an empty directory.
+ */
+static int lfatfsChainWalk(LfatfsNode *node, int dirFlag)
+{
+    LfatfsUnit *unit = node->unit;
+    int next;
+
+    if (dirFlag && node->startCluster == 0)
+        return 0;
+    if (node->currentCluster <= 0) {
+        node->clusterOff = node->position;
+        node->currentCluster = (s32)node->startCluster;
+    }
+    while (node->clusterOff >= unit->clusterBytes) {
+        next = lfatfsReadFatEntry(unit, node->currentCluster);
+        if ((s32)((u32)next | ~unit->fatType) >= -10)
+            return SCE_ERROR_ERRNO_IO_ERROR;        /* no next cluster */
+        node->currentCluster = next;
+        node->clusterOff -= unit->clusterBytes;
+    }
+    return 0;
+}
+
+/*
+ * 0x2d00 : read count bytes at the given byte offset inside a cluster into dst.
+ * cluster 0 is the fixed root-directory region (whose first 64 bytes are the
+ * synthetic "."/".." entries built by the read worker). Whole aligned device
+ * pages go straight to the block device; everything else goes through the
+ * buffer cache.
+ */
+static int lfatfsReadData(LfatfsUnit *unit, int cluster, int offset, void *dst, int count)
+{
+    u32 baseSector;
+    int ret;
+
+    if (cluster == 0) {
+        if (offset - 64 < 0)
+            return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        offset -= 64;
+        return lfatfsReadRange(unit, (int)(unit->rootDirSector << unit->sectorShift) + offset,
+                               dst, count);
+    }
+    if ((int)unit->clusterBytes < offset + count)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    baseSector = unit->dataStartSector + (u32)(cluster - 2) * unit->secPerClus;
+
+    if (dst == NULL || unit->devPageSize != unit->bytesPerSector
+        || count < (int)unit->clusterBytes || ((u32)dst & 3) != 0)
+        return lfatfsReadRange(unit, (int)(baseSector << unit->sectorShift) + offset, dst, count);
+
+    /* aligned fast path: unaligned head through the cache, whole device pages
+       straight from the block device, trailing bytes through the cache */
+    {
+        u32 mask = unit->bytesPerSector - 1;
+        u32 headMisalign = (u32)offset & mask;
+        int pages, bytes;
+
+        if (headMisalign != 0) {
+            int head = (int)(unit->bytesPerSector - headMisalign);
+            if (count < head)
+                head = count;
+            if (head > 0) {
+                ret = lfatfsReadRange(unit, (int)(baseSector << unit->sectorShift) + offset,
+                                      dst, head);
+                if (ret <= 0)
+                    return ret;
+                count -= ret;
+                baseSector += 1;
+                offset += ret;
+                dst = (u8 *)dst + ret;
+            }
+        }
+        pages = count >> unit->devPageShift;
+        if (pages > 0) {
+            ret = lfatfsDevRead(unit, dst, (int)baseSector, pages);
+            if (ret < 0)
+                return ret;
+            bytes = pages << unit->devPageShift;
+            baseSector += (u32)pages;
+            count -= bytes;
+            offset += bytes;
+            dst = (u8 *)dst + bytes;
+        }
+        if (count > 0)
+            return lfatfsReadRange(unit, (int)(baseSector << unit->sectorShift) + offset,
+                                   dst, count);
+        return 0;
+    }
+}
+
+/*
+ * 0x147c : copy size bytes from the current file position into dst, crossing
+ * cluster boundaries as needed, and advance the handle. Directory reads
+ * (dirFlag != 0) additionally synthesise "."/".." entries; that path is
+ * reversed together with the Dread op.
+ */
+static int lfatfsReadReal(LfatfsNode *node, void *dst, int size, int dirFlag)
+{
+    LfatfsUnit *unit;
+    int total = 0, ret, avail, n, left;
+
+    if (size <= 0)
+        return 0;
+    unit = node->unit;
+
+    while (size > 0) {
+        avail = (int)node->fileSize - (int)node->position;
+        n = size;
+        if (avail < n) {
+            if (avail <= 0)
+                break;
+            n = avail;
+        }
+        ret = lfatfsChainWalk(node, dirFlag);
+        if (ret < 0)
+            return ret;
+        left = (int)unit->clusterBytes - (int)node->clusterOff;
+        if (left < n)
+            n = left;
+        ret = lfatfsReadData(unit, node->currentCluster, (int)node->clusterOff, dst, n);
+        if (ret < 0)
+            return ret;
+        node->clusterOff += (u32)n;
+        node->position += (u32)n;
+        total += n;
+        dst = (u8 *)dst + n;
+        size -= n;
+    }
+    return total;
+}
+
+/*
+ * 0x29c8 : take the power lock and the driver mutex. Returns 0 holding both,
+ * or the mutex error holding neither.
+ */
+static int lfatfsLockPower(void)
+{
+    int ret;
+
+    sceKernelPowerLockForUser(0);
+    ret = sceKernelLockMutex(g_mutex, 1, 0);
+    if (ret != 0)
+        sceKernelPowerUnlockForUser(0);
+    return ret;
+}
+
+/* arguments handed to the read worker through sceKernelExtendKernelStack */
+typedef struct {
+    SceIoIob *iob;      /* +0x00 */
+    void     *data;     /* +0x04 */
+    int       size;     /* +0x08 */
+} LfatfsReadArg;
+
+/* 0x3384 : unpack the read request and run it on the extended kernel stack */
+static s32 lfatfsReadWorker(void *argp)
+{
+    LfatfsReadArg *arg = (LfatfsReadArg *)argp;
+
+    return lfatfsReadReal((LfatfsNode *)arg->iob->i_private, arg->data, arg->size, 0);
+}
+
 /* --- flashfat ops (0x1a60..0x293c) --- */
 static int lfatfsDrvInit(SceIoDeviceEntry *dev) { (void)dev; return 0; }
 static int lfatfsDrvExit(SceIoDeviceEntry *dev) { (void)dev; return 0; }
 static int lfatfsDrvOpen(SceIoIob *iob, char *path, int flags, SceMode mode) { (void)iob; (void)path; (void)flags; (void)mode; return 0; }
 static int lfatfsDrvClose(SceIoIob *iob) { (void)iob; return 0; }
-static SceSSize lfatfsDrvRead(SceIoIob *iob, void *data, SceSize size) { (void)iob; (void)data; (void)size; return 0; }
+/*
+ * 0x1c3c : read from an open flashfat file. Takes the power lock and driver
+ * mutex, flushes, then runs the read on an extended kernel stack.
+ */
+static SceSSize lfatfsDrvRead(SceIoIob *iob, void *data, SceSize size)
+{
+    LfatfsReadArg arg;
+    int ret;
+
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    arg.iob = iob;
+    arg.data = data;
+    arg.size = (int)size;
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsReadWorker, &arg);
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
 static SceSSize lfatfsDrvWrite(SceIoIob *iob, const void *data, SceSize size) { (void)iob; (void)data; (void)size; return 0; }
 static SceOff lfatfsDrvLseek(SceIoIob *iob, SceOff offset, int whence) { (void)iob; (void)offset; (void)whence; return 0; }
 static int lfatfsDrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
