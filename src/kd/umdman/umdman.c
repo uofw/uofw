@@ -467,12 +467,15 @@ s32 sceUmdManGetFmtVersion(void)
     return (fmt & 0x10100) != 0 ? 2 : 0;
 }
 
-// 0x2478  0xfb74b6e9  TODO: reverse
-/* noinline: umdManBuildReadDesc() (mode 8) consumes the returned MKI buffer
- * pointer dynamically; keep the call until the body is reconstructed. */
-s32 __attribute__((noinline)) sceUmdManSPKGetMKI(void)
+// 0x2478  0xfb74b6e9
+/* Return the base address of the SPK media-key (MKI) buffer: the SPK context
+ * block at v0x01C0, shared with GetFmtVersion/SPKCheckAuth (which read its
+ * leading format-version word). umdManBuildReadDesc() (mode 8) fills a DMA
+ * descriptor from this pointer. Retail: lui/addiu returning &global+0x1C0;
+ * kept noinline so the call site matches the retail jal. */
+void * __attribute__((noinline)) sceUmdManSPKGetMKI(void)
 {
-    return 0;
+    return &g_dmaSel9CtxA;
 }
 
 // 0x2944  0xaef07041
