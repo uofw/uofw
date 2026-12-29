@@ -62,8 +62,8 @@ typedef struct {
     s8 reserved0x6D; // 0x6D
     s16 pwmFreq; // 0x6E
     u8 backlightSel; // 0x70
-    u8 brightnessTable[5]; // 0x71
-    u8 reserved0x76[98]; // 0x76
+    u8 brightnessTable[101]; // 0x71 one entry per brightness level (sceDisplaySetBacklightSel)
+    u8 reserved0xD6[2]; // 0xD6
     s32 brightness; // 0xD8
     s32 lastBrightness; // 0xDC
     s32 curModeIndex; // 0xE0

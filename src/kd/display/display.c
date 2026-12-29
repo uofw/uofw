@@ -757,7 +757,10 @@ s32 sceDisplayInit(void)
                     g_display.backlightSel = (u8)i;
                 }
             }
-        } else if (pwmRet != 25) {
+        } else if (pwmInfo[0] != 25) {
+            /* pwmRet == 0 here: the retail beqzl reloads v0 with pwmInfo[0]
+             * (the PWM period) in its delay slot, so this guard tests the
+             * period, not the return value. */
             g_display.backlightSel = 1;
             applyBacklightPwm(g_display.brightnessTable[1]);
             g_display.brightness = g_display.brightnessTable[1];
@@ -1068,6 +1071,9 @@ static s32 vblankSubIntrHandler(void)
         if (gpio > 0) {
             g_display.gpioPendingState = gpio - 1;
             if (gpio - 1 == 0 && g_display.enable == 0)
+                /* Retail jumps into the shared tail with v0 still holding
+                 * E9B746F9's return, so that return feeds the inhibit
+                 * countdown below in place of brightnessInhibit; verbatim. */
                 inhibit = sceDmacplus_driver_E9B746F9();
             else
                 inhibit = g_display.brightnessInhibit;
@@ -1199,6 +1205,8 @@ static s32 clearScreen(s32 mode, s32 bufferWidth, s32 framesLeft, s32 fadeStep)
     listId = geBuildClearList(sceGeEdramGetAddr(), g_geClear.fb[0],
                               bufferWidth, mode, 480, 272, 0x00FFFFFF);
     sceGeListSync(listId, 0);
+    /* Retail passes the first list id back in as the second build's texAddr
+     * argument (not the EDRAM base); reproduced verbatim. */
     listId = geBuildClearList(listId, g_geClear.fb[1],
                               bufferWidth, mode, 480, 272, 0x00FFFFFF);
     sceGeListSync(listId, 0);
