@@ -130,7 +130,8 @@ typedef struct {
 /* ----- Hardware-driver imports lacking a uOFW header. ----- */
 
 /* scePwm_driver */
-s32 scePwm_driver_12CCFDDD(s32 timer, s32 *pFreq, s32 *pDuty);
+/* Reports the backlight PWM period/duty as adjacent 16-bit counts. */
+s32 scePwm_driver_12CCFDDD(s32 timer, u16 *pPeriod, u16 *pDuty);
 /* The scePwm_driver argument layout is inferred from the retail register usage. */
 s32 scePwm_driver_14FB5CD9(s32 timer, s32 arg1, s32 arg2, s32 duty);
 s32 scePwm_driver_94552DD4(s32 timer, s32 freq, s32 arg2, s32 duty);
@@ -147,7 +148,9 @@ s32 sceLcdc_driver_BAF165CE(s32 modeIndex, s32 width, s32 height, s32 arg3);
 s32 sceLcdc_driver_E9DBD35F(s32 topAddr, s32 width, s32 height, s32 pixelFormat);
 
 /* sceDmacplus_driver */
-s32 sceDmacplus_driver_33CD36DD(s32 arg0, s32 *pReg0, s32 *pReg1);
+/* arg0 is an optional output pointer (NULL when the caller does not want it);
+ * module_reboot_before() passes 0, sceDisplayInit() passes a real buffer. */
+s32 sceDmacplus_driver_33CD36DD(s32 *pOut0, s32 *pReg0, s32 *pReg1);
 s32 sceDmacplus_driver_88ACB6F1(s32 width, s32 sync, s32 pixelFormat);
 s32 sceDmacplus_driver_A3AA8D00(s32 arg0);
 s32 sceDmacplus_driver_CCCF6069(s32 arg0);

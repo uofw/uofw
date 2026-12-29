@@ -29,6 +29,7 @@
 #include <threadman_kernel.h>
 #include <lowio_gpio.h>
 #include <ge_kernel.h>
+#include <idstorage.h>
 
 #include <display.h>
 
@@ -68,6 +69,11 @@ static void resetApbTimer1(void);
 static s32 readLcdcTimings(void);
 static s32 suspendFrameClock(void);
 static s32 programFrameBufToHw(s32 topAddr, s32 width, s32 height, s32 sync, s32 pixelFormat);
+static s32 vblankSetup(void);
+static s32 vblankSubIntrHandler(void);
+static s32 clearScreen(s32 mode, s32 arg1, s32 edramOffset, s32 color);
+static s32 displayInitCallback(void *data, s32 arg, void *opt);
+static void applyBacklightPwm(s32 level);
 s32 sceDisplayEnd(void);
 s32 sceDisplay_driver_3E17FE8D(s32 slot, s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
 
@@ -460,12 +466,262 @@ static s32 displaySysEventHandler(s32 eventId, char *eventName, void *param, s32
 /* Initialisation / teardown                                                 */
 /* ------------------------------------------------------------------------- */
 
-/* 0x000004EC - TODO: reverse (full LCD/PWM/GPIO/DMACPLUS/LCDC bring-up). */
+/*
+ * 0x000004EC
+ *
+ * Bring the LCD, backlight and VBLANK subsystem up. This driver (display_01g)
+ * only supports hardware model 0; any other model is rejected. The per-panel
+ * backlight calibration is read from ID-storage key 8 (falling back to a built
+ * in table), the VBLANK interrupt handler is installed, and - unless a later
+ * boot stage already left a framebuffer running - the initial 480x272 buffer is
+ * pushed to the hardware. On model 0 the current backlight duty is recovered
+ * from the PWM block so the brightness level survives the handoff.
+ */
 s32 sceDisplayInit(void)
 {
+    u16 idStorage[256];     /* ID-storage key 8 record (512 bytes). */
+    u16 pwmInfo[2];         /* scePwm_12CCFDDD period/duty (model 0 only). */
+    s32 dmacOut0 = 0;       /* 33CD36DD outputs (0 unused, strideSel, pixSel). */
+    s32 dmacStrideSel = 0;
+    s32 dmacPixSel = 0;
+    void *sm1;
+    SceGameInfo *gameInfo;
+    SceDisplayFbCmd *cmd;
+    s32 i;
+    s32 brightnessPct;
+
     memset(&g_display, 0, sizeof(g_display));
+
+    /* Model guard: byte is seeded to -1, cleared to 0 only for model 0. */
+    g_display.model = -1;
+    if (sceKernelGetModel() == 0)
+        g_display.model = 0;
+    if (g_display.model < 0)
+        return (s32)0x80000004;
+
+    /* Built-in backlight calibration, overridden by ID-storage key 8. */
+    g_display.pwmFreq = 24;
+    g_display.brightnessTable[0] = 0;
+    g_display.brightnessTable[1] = 24;
+    g_display.brightnessTable[2] = 40;
+    g_display.brightnessTable[3] = 72;
+    g_display.brightnessTable[4] = 100;
+    g_display.backlightSel = 0;
+
+    if (sceIdStorageLookup(8, 0, idStorage, sizeof(idStorage)) < 0)
+        memset(idStorage, 0, sizeof(idStorage));
+
+    if (*(const u32 *)idStorage == 0x4C434470) {
+        /* Valid calibration record: recover the PWM frequency selector and the
+         * per-step brightness percentages from the stored raw counts. */
+        u16 flags = idStorage[8];
+        s32 divisor;
+
+        g_display.pwmFreq = (s16)((flags & 1 ? 0 : 8) | ((flags << 3) & 0x30));
+        divisor = idStorage[9];
+        if (flags & 8) {
+            g_display.hasPwmInfo = 1;
+            if (divisor != 0) {
+                g_display.brightnessTable[1] = (u8)((divisor - idStorage[10]) * 100 / divisor);
+                g_display.brightnessTable[2] = (u8)((divisor - idStorage[11]) * 100 / divisor);
+                g_display.brightnessTable[3] = (u8)((divisor - idStorage[12]) * 100 / divisor);
+                g_display.brightnessTable[4] = (u8)((divisor - idStorage[13]) * 100 / divisor);
+            }
+        } else if (divisor != 0) {
+            g_display.brightnessTable[1] = (u8)(idStorage[10] * 100 / divisor);
+            g_display.brightnessTable[2] = (u8)(idStorage[11] * 100 / divisor);
+            g_display.brightnessTable[3] = (u8)(idStorage[12] * 100 / divisor);
+            g_display.brightnessTable[4] = (u8)(idStorage[13] * 100 / divisor);
+        }
+    }
+
+    vblankSetup();
+
+    /* Reset the four deferred framebuffer-command slots. */
+    for (i = 0, cmd = &g_display.fbCmd[0]; i < 4; i++, cmd++) {
+        cmd->flags = 0;
+        cmd->newFrameBuf = NULL;
+        cmd->curFrameBuf = NULL;
+        cmd->bufferWidth = 0;
+        cmd->type = 3;
+    }
+    g_display.width = 480;
+    g_display.height = 272;
+    g_display.curModeIndex = 0;
+    g_display.newModeIndex = 0;
+    g_display.mode = 0;
+    g_display.modePayload = 0;
+    g_display.pendingMode = 0;
+
+    if (g_display.model == 0) {
+        /* Sample the LCD-present GPIO to decide the initial power state. */
+        s32 on;
+        sceGpioSetPortMode(0, 0);
+        on = sceGpioPortRead();
+        if ((on & 1) != 0) {
+            g_display.onState = 1;
+            g_display.enable = 1;
+            g_display.enableResume = 1;
+        }
+    }
+
+    g_display.pwmState = 0;
+    sm1 = sceKernelSm1ReferOperations();
+    g_display.sm1Operations = sm1;
+    if (sm1 != NULL) {
+        if ((*(s32 (**)(void))((u8 *)sm1 + 0x10))() != 0x534D)
+            g_display.sm1Operations = NULL;
+    }
+    if (g_display.sm1Operations != NULL) {
+        if (sceKernelApplicationType() == 512)
+            g_display.unk120 = 0x200000A;
+    }
+
+    sceDmacplus_driver_33CD36DD(&dmacOut0, &dmacStrideSel, &dmacPixSel);
+
+    if (dmacStrideSel != 0) {
+        /* A framebuffer is already scanning out (chain-loaded): adopt it. */
+        s32 ccc = sceDmacplus_driver_CCCF6069(0);
+        s32 pixCode = ((u32)dmacPixSel < 4) ? ((147 >> (dmacPixSel * 2)) & 3)
+                                            : (s32)0x80000108;
+        g_display.fbCmd[2].type = pixCode;
+        g_display.fbCmd[2].curFrameBuf = (void *)ccc;
+        g_display.fbCmd[2].newFrameBuf = (void *)ccc;
+        g_display.fbCmd[2].bufferWidth = dmacStrideSel;
+        dmacPixSel = pixCode;
+    }
+
+    g_display.apitype = -2;
+    g_display.progWidth = -1;
+    g_display.progHeight = -1;
+    g_display.progSync = -1;
+    g_display.progPixelFormat = -1;
+
+    if (dmacStrideSel == 512) {
+        /* Retail dispatches the apitype through a jump table indexed by
+         * (apitype - 0x120); the disc/MS/EF/usbwlan launch types clear the
+         * screen before handing over (accepted codegen divergence). */
+        s32 at = sceKernelInitApitype();
+        if ((at >= 0x120 && at <= 0x126) || (at >= 0x130 && at <= 0x133) ||
+            (at >= 0x140 && at <= 0x145) || (at >= 0x150 && at <= 0x156) ||
+            at == 0x160) {
+            g_display.initState = 1;
+            clearScreen(dmacPixSel, dmacStrideSel, 240, 4);
+        }
+    }
+
+    if (g_display.model == 0) {
+        /* Recover the current backlight duty from the PWM block so the level
+         * survives the handoff from the boot loader. */
+        s32 pwmRet = scePwm_driver_12CCFDDD(0, &pwmInfo[0], &pwmInfo[1]);
+        if (pwmRet != 0) {
+            if (g_display.hasPwmInfo != 0)
+                pwmInfo[1] = (u16)(pwmInfo[0] - pwmInfo[1]);
+            if (pwmInfo[0] != 0) {
+                brightnessPct = pwmInfo[1] * 100 / pwmInfo[0];
+                g_display.lastBrightness = brightnessPct;
+                if (g_display.hasPwmInfo != 0) {
+                    /* Map the measured percentage onto the highest table step
+                     * at or below it. */
+                    for (i = 4; i >= 0; i--) {
+                        if (g_display.brightnessTable[i] < brightnessPct)
+                            break;
+                    }
+                    g_display.backlightSel = (u8)i;
+                } else {
+                    g_display.brightness = brightnessPct;
+                    for (i = 0; i < 5; i++) {
+                        if (g_display.brightnessTable[i] >= brightnessPct)
+                            break;
+                    }
+                    g_display.backlightSel = (u8)i;
+                }
+            }
+        } else if (pwmRet != 25) {
+            g_display.backlightSel = 1;
+            applyBacklightPwm(g_display.brightnessTable[1]);
+            g_display.brightness = g_display.brightnessTable[1];
+        }
+    }
+
+    readLcdcTimings();
+    sceKernelRegisterSubIntrHandler(SCE_VBLANK_INT, 0x12,
+                                    (void *)vblankSubIntrHandler, NULL);
+    sceKernelEnableSubIntr(SCE_VBLANK_INT, 0x12);
     sceKernelRegisterSysEventHandler(&g_displaySysEvent);
+
+    gameInfo = sceKernelGetGameInfo();
+    if (gameInfo != NULL &&
+        strcmp((char *)gameInfo->param_product_string, "ULJM05007") == 0)
+        g_display.isHomebrew = 1;
+
+    if (g_display.fbCmd[2].curFrameBuf == NULL) {
+        if (g_display.enable != 0) {
+            sceDisplayWaitVblankStart();
+            sceDmacplus_driver_A3AA8D00(0);
+            sceDisplayWaitVblankStart();
+        } else {
+            sceDmacplus_driver_A3AA8D00(0);
+            programFrameBufToHw(0, 480, 272, 512, 3);
+            if (g_display.sm1Operations != NULL) {
+                s32 (*sm1op)(s32) =
+                    *(s32 (**)(s32))((u8 *)g_display.sm1Operations + 0x24);
+                sm1op(3);
+            }
+            g_display.enable = 1;
+            g_display.enableResume = 1;
+            sceDisplayWaitVblankStart();
+        }
+    }
+
+    sceKernelSetInitCallback((SceKernelBootCallbackFunction)displayInitCallback,
+                             2, NULL);
     return SCE_ERROR_OK;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Init closure - stubbed callees, fleshed out in the following commits. The  */
+/* three stubs called for their (ignored) side effects - vblankSetup,         */
+/* clearScreen, applyBacklightPwm - are optimised away here because they do    */
+/* nothing yet; their sceDisplayInit call sites become verifiable once each    */
+/* real body lands. The address-taken stubs are emitted as-is.                */
+/* ------------------------------------------------------------------------- */
+
+/* 0x000025AC */
+static s32 vblankSetup(void)
+{
+    return SCE_ERROR_OK;
+}
+
+/* 0x00000E94 - VBLANK display sub-interrupt handler. */
+static s32 vblankSubIntrHandler(void)
+{
+    return SCE_ERROR_OK;
+}
+
+/* 0x00002BCC */
+static s32 clearScreen(s32 mode, s32 arg1, s32 edramOffset, s32 color)
+{
+    (void)mode;
+    (void)arg1;
+    (void)edramOffset;
+    (void)color;
+    return SCE_ERROR_OK;
+}
+
+/* 0x00000B08 - init callback (EDRAM reset). */
+static s32 displayInitCallback(void *data, s32 arg, void *opt)
+{
+    (void)data;
+    (void)arg;
+    (void)opt;
+    return SCE_ERROR_OK;
+}
+
+/* 0x000012A8 - push a brightness level to the backlight PWM. */
+static void applyBacklightPwm(s32 level)
+{
+    (void)level;
 }
 
 /*
