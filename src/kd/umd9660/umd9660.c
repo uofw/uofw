@@ -3078,9 +3078,9 @@ static s32 umd9660_sub_4178(void)
  * sub_2fcc: the "SceUmd9660CacheIO" worker thread. It never returns; it blocks
  * for the next read-ahead request, paces itself against the predicted head
  * position, reserves a cache slot, and either serves the window straight from
- * cache or issues a READ(10) through sceUmdExecRead10Cmd. The retail routine is
- * an irreducible loop with many back-edges and a flat SCSI-error dispatch, so
- * it is transcribed with address-named goto labels to mirror that control flow.
+ * cache or issues a READ(10) through sceUmdExecRead10Cmd. It is structured as a
+ * worker loop: an outer request loop, an inner read-retry loop bounded to 30 s,
+ * and a shared disc-change epilogue.
  */
 static s32 umd9660CacheIoThread(SceSize args, void *argp)
 {
@@ -3109,176 +3109,171 @@ static s32 umd9660CacheIoThread(SceSize args, void *argp)
     req = (Umd9660CacheReq){ 0 };
     senseBuf = (u8 *)drive + 0x28;
 
-L_3070:
-    if (req.flush)
-        goto L_34a0;
-L_307c:
-    g_umd9660.cacheEnabled = 0;
-    result = sceUmdCache_driver_1FF73218();
-    if (result < 0)
-        goto L_3070;
-    g_umd9660.cacheEnabled = 1;
-    head = umd9660_sub_39b8();
-    sceUmdCache_driver_BBB3F604();
-    result = sceUmdCache_driver_4C649052(&req);
-    if (result <= 0)
-        goto L_319c;
+    for (;;) {
+        /* Tear down the previous streaming handle when a flush was requested. */
+        if (req.flush) {
+            sceUmdCache_driver_BBB3F604();
+            sceUmdCache_driver_40632C0B(req.handle, 0);
+            sceUmdCache_driver_0E629562(req.handle);
+            req = (Umd9660CacheReq){ 0 };
+            sceUmdCache_driver_CF91F80F();
+        }
 
-    t5 = req.span << 6;
-    tgtLba = req.baseLba + t5 * req.mult;
-    prefetch = (t5 < 3201) ? t5 : 3200;
-    wait0 = ((u32)head < (u32)tgtLba);
-    {
-        u32 d = (u32)(req.pace * 5);
-        sceKernelDelayThread(d < 25001u ? d : 25000u);
+        g_umd9660.cacheEnabled = 0;
+        result = sceUmdCache_driver_1FF73218();
+        if (result < 0)
+            continue;
+        g_umd9660.cacheEnabled = 1;
+        head = umd9660_sub_39b8();
+        sceUmdCache_driver_BBB3F604();
+        result = sceUmdCache_driver_4C649052(&req);
+        if (result <= 0) {
+            sceUmdCache_driver_CF91F80F();
+            continue;
+        }
+
+        t5 = req.span << 6;
+        tgtLba = req.baseLba + t5 * req.mult;
+        prefetch = (t5 < 3201) ? t5 : 3200;
+        wait0 = ((u32)head < (u32)tgtLba);
+        {
+            u32 d = (u32)(req.pace * 5);
+            sceKernelDelayThread(d < 25001u ? d : 25000u);
+        }
+        if (wait0) {
+            sceUmdCache_driver_CF91F80F();
+            continue;
+        }
+
+        if ((u32)(head + 1) < (u32)(tgtLba + prefetch))
+            prefetch = head - tgtLba + 1;
+        slot = sceUmdCache_driver_3AD8E403((u32)tgtLba, prefetch, (u32 *)&prefetch,
+                                           &cacheBase, &result);
+        if (slot == NULL) {
+            sceUmdCache_driver_CF91F80F();
+            continue;
+        }
+
+        sc.lbnLo = (u32)tgtLba;
+        sc.lbnHi = 0;
+        sc.sectors = (u16)prefetch;
+        sc.flags = 0;
+        sc.modeByte = 0;
+        sc.unk0c = 0;
+        byteSize = (s32)((u32)(u16)prefetch << 11);
+        result = sceUmdCache_driver_BAF33C55((u32)tgtLba, prefetch, byteSize, slot, 0, 8);
+        if (result >= 0) {
+            /* queued for background read: release and wait for the next request */
+            sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+            sceUmdCache_driver_CF91F80F();
+            continue;
+        }
+
+        /* Synchronous fallback: the background read could not be queued. */
+        result = sceUmdMan_driver_0DC8D26D();
+        if (result < 0) {
+            sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+            sceUmdCache_driver_CF91F80F();
+            continue;
+        }
+        if (umd9660_sub_4178()) {
+            result = (s32)0x80210001;
+            sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+            sceUmdCache_driver_CF91F80F();
+            sceUmdMan_driver_B0A43DA7();
+            continue;
+        }
+        startTime = sceKernelGetSystemTimeLow();
+
+        /*
+         * Issue the read directly, retrying transient faults within a 30 s
+         * budget.  Each path leaves the loop (break) for the disc-change
+         * epilogue below, or re-reads (continue).
+         */
+        for (;;) {
+            result = sceUmdMan_driver_E3716915(drive, &sc, g_umd9660.sectorBuf1,
+                                               (u32)byteSize, slot, g_umd9660.sectorBuf0, 2);
+            if (result == 0) {
+                result = sceUmdCache_driver_95E528B6(cacheBase);
+                sceKernelGetSystemTimeLow();
+                break;
+            }
+
+            if (result == (s32)0x80211008 || result == (s32)0x80211009 ||
+                result == (s32)0x8021100d || result == (s32)0x80211017 ||
+                result == (s32)0x80010074 || result == (s32)0xc0212004) {
+                sceKernelDelayThread(1000);
+                /* fall through to the retry-budget check */
+            } else if (result == (s32)0x80211020) {
+                sceKernelDelayThread(5000);
+                sceUmdMan_driver_1FE34641();
+                /* fall through to the retry-budget check */
+            } else if (result == (s32)0x8021100f) {
+                s32 err;
+                sceUmdMan_driver_2CBE959B(drive, senseBuf, 18);
+                err = sceUmdMan_driver_C8D137FA(senseBuf);
+                result = err;
+                if (err == (s32)0x80210002 || err == (s32)0xc0210004) {
+                    result = sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+                    break;
+                }
+                if (err == (s32)0x802110a0) {
+                    *(s32 *)((u8 *)drive + 0x0c) = 16;
+                    *(s32 *)((u8 *)drive + 0x10) = 32;
+                    sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+                    result = (s32)0x80210003;
+                    break;
+                }
+                if (err == (s32)0x802110a1) {
+                    *(s32 *)((u8 *)drive + 0x10) = 32;
+                    *(s32 *)((u8 *)drive + 0x0c) = 32;
+                    sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+                    result = (s32)0x80210003;
+                    break;
+                }
+                /* any other sense: fall through to the retry-budget check */
+            } else if (result == (s32)0x802110d0) {
+                rc.op = 2;
+                rc.unk10 = 0;
+                rc.unk14 = 0;
+                result = umd9660_sub_3cac(pool, &rc);
+                continue;
+            } else {
+                result = sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+                if (result < 0)
+                    break;
+                /* fall through to the retry-budget check */
+            }
+
+            /* retry budget (L_328c): give up through the disc-change epilogue */
+            if (umd9660_sub_4178()) {
+                result = sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+                if (result >= 0)
+                    result = (s32)0x80210001;
+                break;
+            }
+            if (30000000u < (u32)(sceKernelGetSystemTimeLow() - startTime)) {
+                result = sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+                break;
+            }
+            /* within budget: re-read */
+        }
+
+        /* Disc-change / read-ahead bookkeeping after a synchronous attempt. */
+        if (sceUmdMan_driver_65E2B3E0() != 0 && g_umd9660.unk1398 == 0) {
+            probe0 = 0;
+            probe1 = 0;
+            if (g_umd9660.unk139C == 0) {
+                if (umd9660_sub_5d4c((u32)tgtLba, prefetch, 0, 0, &probe0, &probe1) == 0)
+                    umd9660_sub_6d48((u32)tgtLba, prefetch, 0, 0);
+            }
+        }
+        sceUmdCache_driver_CF91F80F();
+        sceUmdMan_driver_B0A43DA7();
+        g_umd9660.cacheEnabled = 0;
     }
-    if (wait0)
-        goto L_319c;
 
-    if ((u32)(head + 1) < (u32)(tgtLba + prefetch))
-        prefetch = head - tgtLba + 1;
-    slot = sceUmdCache_driver_3AD8E403((u32)tgtLba, prefetch, (u32 *)&prefetch,
-                                       &cacheBase, &result);
-    if (slot == NULL)
-        goto L_319c;
-
-    sc.lbnLo = (u32)tgtLba;
-    sc.lbnHi = 0;
-    sc.sectors = (u16)prefetch;
-    sc.flags = 0;
-    sc.modeByte = 0;
-    sc.unk0c = 0;
-    byteSize = (s32)((u32)(u16)prefetch << 11);
-    result = sceUmdCache_driver_BAF33C55((u32)tgtLba, prefetch, byteSize, slot, 0, 8);
-    if (result < 0)
-        goto L_31ac;
-L_318c:
-    sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
-L_319c:
-    sceUmdCache_driver_CF91F80F();
-    goto L_3070;
-
-L_31ac:
-    result = sceUmdMan_driver_0DC8D26D();
-    if (result < 0)
-        goto L_318c;
-    if (umd9660_sub_4178())
-        goto L_3474;
-    startTime = sceKernelGetSystemTimeLow();
-L_31d8:
-    result = sceUmdMan_driver_E3716915(drive, &sc, g_umd9660.sectorBuf1,
-                                       (u32)byteSize, slot, g_umd9660.sectorBuf0, 2);
-    if (result == 0)
-        goto L_345c;
-    if (result == (s32)0x80211008 || result == (s32)0x80211009 ||
-        result == (s32)0x8021100d || result == (s32)0x80211017 ||
-        result == (s32)0x80010074 || result == (s32)0xc0212004)
-        goto L_344c;
-    if (result == (s32)0x80211020)
-        goto L_3434;
-    if (result == (s32)0x8021100f)
-        goto L_3390;
-    if (result == (s32)0x802110d0)
-        goto L_336c;
-    result = sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
-    if (result < 0)
-        goto L_32d0;
-L_328c:
-    if (umd9660_sub_4178())
-        goto L_3350;
-    if (!(30000000u < (u32)(sceKernelGetSystemTimeLow() - startTime)))
-        goto L_31d8;
-L_32bc:
-    result = sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
-    goto L_32d0;
-
-L_32d0:
-    if (sceUmdMan_driver_65E2B3E0() == 0)
-        goto L_32fc;
-    if (g_umd9660.unk1398 != 0)
-        goto L_32fc;
-    probe0 = 0;
-    probe1 = 0;
-    if (g_umd9660.unk139C == 0)
-        goto L_3314;
-L_32fc:
-    sceUmdCache_driver_CF91F80F();
-    sceUmdMan_driver_B0A43DA7();
-    g_umd9660.cacheEnabled = 0;
-    goto L_3070;
-
-L_3314:
-    if (umd9660_sub_5d4c((u32)tgtLba, prefetch, 0, 0, &probe0, &probe1) != 0)
-        goto L_32fc;
-    umd9660_sub_6d48((u32)tgtLba, prefetch, 0, 0);
-    goto L_32fc;
-
-L_345c:
-    result = sceUmdCache_driver_95E528B6(cacheBase);
-    sceKernelGetSystemTimeLow();
-    goto L_32d0;
-
-L_3474:
-    result = (s32)0x80210001;
-    sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
-    sceUmdCache_driver_CF91F80F();
-    sceUmdMan_driver_B0A43DA7();
-    goto L_3070;
-
-L_336c:
-    rc.op = 2;
-    rc.unk10 = 0;
-    rc.unk14 = 0;
-    result = umd9660_sub_3cac(pool, &rc);
-    goto L_31d8;
-
-L_3390:
-    sceUmdMan_driver_2CBE959B(drive, senseBuf, 18);
-    {
-        s32 err = sceUmdMan_driver_C8D137FA(senseBuf);
-        result = err;
-        if (err == (s32)0x80210002 || err == (s32)0xc0210004)
-            goto L_32bc;
-        if (err == (s32)0x802110a0)
-            goto L_3418;
-        if (err != (s32)0x802110a1)
-            goto L_328c;
-        *(s32 *)((u8 *)drive + 0x10) = 32;
-        *(s32 *)((u8 *)drive + 0x0c) = 32;
-    }
-    goto L_3404;
-L_3418:
-    *(s32 *)((u8 *)drive + 0x0c) = 16;
-    *(s32 *)((u8 *)drive + 0x10) = 32;
-L_3404:
-    sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
-    result = (s32)0x80210003;
-    goto L_32d0;
-
-L_3434:
-    sceKernelDelayThread(5000);
-    sceUmdMan_driver_1FE34641();
-    goto L_328c;
-L_344c:
-    sceKernelDelayThread(1000);
-    goto L_328c;
-
-L_3350:
-    result = sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
-    if (result < 0)
-        goto L_32d0;
-    result = (s32)0x80210001;
-    goto L_32d0;
-
-L_34a0:
-    sceUmdCache_driver_BBB3F604();
-    sceUmdCache_driver_40632C0B(req.handle, 0);
-    sceUmdCache_driver_0E629562(req.handle);
-    req = (Umd9660CacheReq){ 0 };
-    sceUmdCache_driver_CF91F80F();
-    goto L_307c;
-
-    return 0;   /* unreachable: the worker loops until the thread is deleted */
+    return 0;   /* not reached: the worker loops until the thread is deleted */
 }
 
 /*
