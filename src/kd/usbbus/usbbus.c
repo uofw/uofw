@@ -107,6 +107,52 @@ struct UsbConfiguration {
 #define USB_ENDPOINT_DESC_STRIDE  16
 
 /*
+ * The USB controller's hardware register block (MMIO at 0xBD800000). Endpoints
+ * have two register banks, each 0x20 bytes apart; the global registers follow.
+ */
+#define USB_HW_BASE          0xBD800000
+#define USB_HW_GLOBAL        (USB_HW_BASE + 0x000)       /* bit6 busy, bit8 kick */
+#define USB_HW_EP_A(ep)      (USB_HW_BASE + 0x000 + (ep) * 0x20)
+#define USB_HW_EP_B(ep)      (USB_HW_BASE + 0x200 + (ep) * 0x20)
+#define USB_HW_DMA_ARM       (USB_HW_BASE + 0x40C)
+#define USB_HW_DMA_FLAG      (USB_HW_BASE + 0x410)
+#define USB_HW_REQ_START     (USB_HW_BASE + 0x414)
+#define USB_HW_DMA_ENABLE    (USB_HW_BASE + 0x418)       /* per-endpoint enable bitmask */
+
+/*
+ * Per-endpoint software state that lives inside the control block. The bus
+ * driver keeps a request queue and a hardware descriptor-ring entry for each
+ * endpoint. These overlay the reserved regions of UsbBusCtrl and are reached
+ * through the helpers below; their layout is pinned from the retail disassembly.
+ */
+typedef struct {
+    /* 0x00 */ void *q0;
+    /* 0x04 */ s32   active;     /* non-zero while the endpoint queue is primed */
+    /* 0x08 */ s32   state;      /* endpoint state (128 configured, 255 halted) */
+    /* 0x0C */ s32   q12;
+    /* 0x10 */ struct UsbdDeviceReq *head;
+    /* 0x14 */ struct UsbdDeviceReq *tail;
+} UsbEpQueue;
+
+typedef struct {
+    /* 0x00 */ UsbEpQueue *ctx;  /* the endpoint's queue control block */
+    /* 0x04 */ s32 r4;
+    /* 0x08 */ s32 flags;        /* bit0 queued, bit3, bit5, bits6-7 (0xC0) busy */
+    /* 0x0C */ s32 r12, r16, r20, r24, r28, r32;
+} UsbEpRing;
+
+#define USB_REQQ(ep)    (((UsbEpQueue *)((char *)&g_ctrl + 0x004))[ep])
+#define USB_EPRING(ep)  (((UsbEpRing  *)((char *)&g_ctrl + 0x250))[ep])
+#define USB_EP0RING     ((UsbEpRing  *)((char *)&g_ctrl + 0x394))
+#define USB_PKT_READY   (*(u16 *)((char *)&g_ctrl + 0x472))
+#define USB_EP0_PKT     (*(u16 *)((char *)&g_ctrl + 0x470))
+
+/* Pack a data buffer address into the hardware DMA descriptor word: bit30 is
+   set for a cached (< 0x80000000) address, bits 0..28 hold the low address. */
+#define USB_DESCWORD(d) \
+    (((((u32)(d) >> 31) ^ 1u) << 30) | ((u32)(d) & 0x1FFFFFFF))
+
+/*
  * The USB bus driver's global control block. A single instance lives in the
  * module's .data/.bss. Fields are named as they are identified; offsets that
  * are not yet understood are kept as reserved padding so that every known
@@ -119,7 +165,8 @@ typedef struct {
                                                     driver found here with DRIVER_IS_SYSTEM */
     u8  reserved_4[0xDC - 0x4];
     /* 0x0DC */ s32 started;                 /* non-zero once the bus driver is started */
-    u8  reserved_e0[0xE8 - 0xE0];
+    u8  reserved_e0[0xE4 - 0xE0];
+    /* 0x0E4 */ s32 unkE4;                    /* connection state, checked by sub_3304 */
     /* 0x0E8 */ s32 unkE8;                    /* USB state word, OR'd by sceUsbGetState */
     /* 0x0EC */ s32 unkEC;                    /* USB state word, OR'd by sceUsbGetState */
     /* 0x0F0 */ s32 unkF0;                    /* USB state word, OR'd by sceUsbGetState */
@@ -395,6 +442,175 @@ s32 sceUsb_89DE0DC5(SceUID cbid)
     }
     sceKernelCpuResumeIntr(intr);
     pspSetK1(oldK1);
+    return ret;
+}
+
+/*
+ * Request-queue / descriptor-ring engine. sceUsbbdReqSend queues a chain of
+ * transfer requests onto an endpoint and kicks the hardware DMA.
+ */
+
+/* Mask off every endpoint that is not configured so the controller stops
+   servicing it. */
+// Subroutine sub_405c - Address 0x0000405C
+static void sub_405c(void) __attribute__((noinline));
+static void sub_405c(void)
+{
+    s32 i;
+
+    for (i = 0; i < g_ctrl.totalEndpoints; i++)
+        if (USB_REQQ(i).state != 128)
+            HW(USB_HW_EP_B(i)) |= 0x80;
+}
+
+/* Stop DMA on an endpoint and drop it from the packet-ready bitmap. */
+// Subroutine sub_4278 - Address 0x00004278
+static void sub_4278(s32 ep) __attribute__((noinline));
+static void sub_4278(s32 ep)
+{
+    UsbEpRing *r = (ep == 0) ? USB_EP0RING : &USB_EPRING(ep);
+    s32 mask = 1 << ep;
+
+    if ((r->flags & 1) == 0)
+        return;
+    r->flags &= ~1;
+    HW(USB_HW_DMA_ENABLE) |= mask;
+    if (ep == 0)
+        USB_EP0_PKT = 0;
+    if (r->ctx->active == 1) {
+        USB_PKT_READY &= ~mask;
+        if ((USB_PKT_READY & 0xffff) == 0)
+            HW(USB_HW_DMA_FLAG) |= 0x20;
+    }
+}
+
+/* Abort the endpoint's current transfer. */
+// Subroutine sub_4424 - Address 0x00004424
+static void sub_4424(s32 ep) __attribute__((noinline));
+static void sub_4424(s32 ep)
+{
+    UsbEpRing *r = &USB_EPRING(ep);
+
+    if ((r->flags & 1) == 0)
+        return;
+    r->flags &= ~8;
+    HW(USB_HW_EP_B(ep)) |= 0x80;
+    r->flags &= ~1;
+}
+
+/* Kick the hardware to start servicing the endpoint's queued request. */
+// Subroutine sub_40b8 - Address 0x000040B8
+static void sub_40b8(s32 ep) __attribute__((noinline));
+static void sub_40b8(s32 ep)
+{
+    UsbEpRing *r = (ep == 0) ? USB_EP0RING : &USB_EPRING(ep);
+    UsbEpQueue *ctx;
+
+    if (r->flags & 0xC0) {
+        sub_4278(ep);
+        if (r->ctx->state == 255)
+            sub_4424(ep);
+        return;
+    }
+    if (r->flags & 1)
+        return;
+
+    if (ep == 0) {
+        r->flags = 9;
+        if (HW(USB_HW_GLOBAL) & 0x40)
+            HW(USB_HW_GLOBAL) |= 0x100;
+        if (HW(USB_HW_GLOBAL) & 0x40) {
+            sub_405c();
+            USB_EP0_PKT = 1;
+        } else {
+            HW(USB_HW_REQ_START) = 1;
+            pspSync();
+            HW(USB_HW_DMA_ENABLE) &= ~1;
+        }
+    } else {
+        HW(USB_HW_REQ_START) = 1 << ep;
+        if (HW(USB_HW_EP_A(ep)) & 0x40)
+            HW(USB_HW_EP_A(ep)) |= 0x100;
+        pspSync();
+        HW(USB_HW_DMA_ENABLE) &= ~(1 << ep);
+    }
+
+    ctx = r->ctx;
+    if (ctx->active == 1) {
+        HW(USB_HW_DMA_ARM) = 32;
+        pspSync();
+        USB_PKT_READY |= (1 << ep);
+        HW(USB_HW_DMA_FLAG) &= ~0x20;
+    }
+    r->flags |= 1;
+}
+
+/* Validate a request chain against the current bus state and the endpoint.
+   Returns 0 if the whole chain may be queued, otherwise a USB error. */
+// Subroutine sub_3304 - Address 0x00003304
+static s32 sub_3304(struct UsbdDeviceReq *req) __attribute__((noinline));
+static s32 sub_3304(struct UsbdDeviceReq *req)
+{
+    struct UsbdDeviceReq *p;
+    s32 ep;
+
+    if (g_ctrl.unkE8 != 512 || g_ctrl.unkEC != 32 || g_ctrl.unkF0 == 4
+        || g_ctrl.unkE4 == 32)
+        return SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED;
+    if (req == NULL)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+    if (((0x220202 >> (((u32)req->data >> 27) & 0x1f)) & 1) == 0)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+
+    ep = req->endp->busEndpNumber;
+    for (p = req; p != NULL; p = (struct UsbdDeviceReq *)p->unk1c) {
+        if (p->endp->busEndpNumber != ep)
+            return SCE_ERROR_USB_INVALID_ARGUMENT;
+        if (p->retcode > 0)
+            return SCE_ERROR_USB_ALREADY_DONE;
+        if (p->size == 0 && p->unkc == 0)
+            return SCE_ERROR_USB_INVALID_ARGUMENT;
+    }
+    return 0;
+}
+
+// Subroutine sceUsbbdReqSend - Address 0x00002328 - Export 0x23E51D8F
+int sceUsbbdReqSend(struct UsbdDeviceReq *req)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = sub_3304(req);
+    if (ret >= 0) {
+        s32 ep = req->endp->busEndpNumber;
+        UsbEpQueue *q = &USB_REQQ(ep);
+        struct UsbdDeviceReq *p;
+
+        if (q->active == 0)
+            req->unkc = 1;
+        req->retcode = 1;
+        req->link = (void *)USB_DESCWORD(req->data);
+        req->recvsize = 0;
+        if (q->tail == NULL) {
+            q->head = req;
+        } else {
+            q->tail->unk1c = (s32)req;
+        }
+        for (p = req; p->unk1c != 0; ) {
+            struct UsbdDeviceReq *n = (struct UsbdDeviceReq *)p->unk1c;
+
+            if (q->active == 0)
+                n->unkc = 1;
+            p = n;
+            p->recvsize = 0;
+            p->link = (void *)USB_DESCWORD(p->data);
+            p->retcode = 1;
+        }
+        q->tail = p;
+        sub_40b8(ep);
+    }
+    sceKernelCpuResumeIntr(intr);
     return ret;
 }
 
