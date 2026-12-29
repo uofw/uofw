@@ -84,6 +84,8 @@ extern u32 sceUmdMan_driver_F31D8208(void);                 /* base LBA offset f
 extern void *sceUmdMan_driver_D1478023(void);               /* return the current drive context */
 extern s32 sceUmdMan_driver_3A05AC3C(void);                 /* a cached disc-info snapshot is available */
 extern s32 sceUmdMan_driver_78287331(SceUmdDiscInfo *info); /* fill a UMD disc-info buffer from the drive */
+extern s32 sceUmdMan_driver_3A6DE7D6(void *cb, void *ctx);  /* register the DVD-cache mount callback */
+extern s32 sceUmdMan_driver_57FDAC38(void);                 /* unregister the DVD-cache mount callback */
 
 /*
  * sceUmdCache_driver entry points used by the read path (no public header). The
@@ -274,7 +276,9 @@ typedef struct {
     s32 unk139C;                            /* 0x139c: non-zero suppresses the watchdog */
     s32 unk13A0;                            /* 0x13a0 */
     s32 cacheEnabled;                       /* 0x13a4: non-zero when the UMD cache is active */
-    u8 unk13a8[0x1418 - 0x13a8];            /* 0x13a8 */
+    u8 unk13a8[0x13b0 - 0x13a8];            /* 0x13a8 */
+    SceUID dvdHeap;                         /* 0x13b0: "SceUmd9660Dvd" heap for the DVD-cache mount buffers */
+    u8 unk13b4[0x1418 - 0x13b4];            /* 0x13b4 */
     u8 unk1418;                             /* 0x1418 (getter sub_61c4) */
     u8 unk1419;                             /* 0x1419 (getter sub_61dc) */
     u8 unk141A;                             /* 0x141a (getter sub_61d0) */
@@ -288,7 +292,11 @@ typedef struct {
     s32 unk1434;                            /* 0x1434 (export 887C3193): layer-0 base LBA */
     s32 unk1438;                            /* 0x1438 (export C0933C16): layer-1 base LBA */
     s32 unk143C;                            /* 0x143C (export 56D806DD) */
-    u8 unk1440[0x1470 - 0x1440];            /* 0x1440 */
+    s32 unk1440;                            /* 0x1440 */
+    void *dvdBuf1;                          /* 0x1444: DVD-cache descriptor buffer 1 (2048 bytes) */
+    void *dvdBuf2;                          /* 0x1448: DVD-cache descriptor buffer 2 (2048 bytes) */
+    u8 unk144c[0x146c - 0x144c];            /* 0x144c */
+    u8 dvdCbCtx[0x1470 - 0x146c];           /* 0x146c: context handed to the DVD-cache mount callback */
     s32 unk1470;                            /* 0x1470: read-timing scratch (sector count) */
     s32 unk1474;                            /* 0x1474: read-timing drive state (0 / 2) */
     s32 unk1478;                            /* 0x1478: read-timing flag */
@@ -355,6 +363,9 @@ static s32 umd9660_sub_4778(void);
 static s32 umd9660_sub_4bb0(void);
 static s32 umd9660_sub_4c10(SceIoIob *iob);
 static s32 umd9660_sub_4d98(void);
+static s32 umd9660_sub_6250(s32 arg);                               /* DVD-cache mount callback @0x6250 */
+static s32 umd9660_sub_4e7c(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl);       /* @0x4e7c (stub) */
+static s32 umd9660_sub_5028(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl, s32 arg); /* @0x5028 (stub) */
 static s32 umd9660_sub_59ec(void);
 static void umd9660_sub_6c2c(void);
 /* C3 read-ahead cache-directory and read-timing model (callees of sub_5d4c). */
@@ -665,8 +676,112 @@ static s32 umd9660_sub_4c10(SceIoIob *iob)
 
     return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
 }
-static s32 umd9660_sub_4d98(void) { return 0; }
-static s32 umd9660_sub_59ec(void) { return 0; }
+/*
+ * sub_4d98: bring up the DVD-cache mount context. Creates the "SceUmd9660Dvd"
+ * heap (8 KiB) and two 2048-byte descriptor buffers, then registers the mount
+ * callback (sub_6250) with umdman. Any allocation failure unwinds what was set
+ * up and returns the error. The retail code stores the heap id before testing
+ * the first allocation, so dvdHeap holds the id even on the early failure paths.
+ */
+static s32 umd9660_sub_4d98(void)
+{
+    SceUID heap;
+    void *buf1, *buf2;
+
+    heap = sceKernelCreateHeap(1, 8192, 1, "SceUmd9660Dvd");
+    if (heap < 0)
+        return heap;
+    g_umd9660.dvdHeap = heap;
+
+    buf1 = sceKernelAllocHeapMemory(heap, 2048);
+    g_umd9660.dvdBuf1 = buf1;
+    if (buf1 == NULL) {
+        sceKernelDeleteHeap(g_umd9660.dvdHeap);
+        g_umd9660.dvdHeap = -1;
+        return SCE_ERROR_ERRNO_NO_MEMORY;
+    }
+
+    buf2 = sceKernelAllocHeapMemory(g_umd9660.dvdHeap, 2048);
+    g_umd9660.dvdBuf2 = buf2;
+    if (buf2 == NULL) {
+        sceKernelFreeHeapMemory(g_umd9660.dvdHeap, g_umd9660.dvdBuf1);
+        sceKernelDeleteHeap(g_umd9660.dvdHeap);
+        g_umd9660.dvdHeap = -1;
+        g_umd9660.dvdBuf1 = NULL;
+        return SCE_ERROR_ERRNO_NO_MEMORY;
+    }
+
+    sceUmdMan_driver_3A6DE7D6((void *)umd9660_sub_6250, &g_umd9660.dvdCbCtx);
+    return 0;
+}
+
+/*
+ * sub_6250: DVD-cache mount callback registered by sub_4d98. Mounts "umd0:" by
+ * reading the ISO9660 primary volume descriptor (sub_4e7c), then, if that
+ * succeeded, builds the dual-layer layout from the root directory descriptor
+ * (sub_5028). The caller-supplied argument is forwarded to sub_5028.
+ */
+static s32 umd9660_sub_6250(s32 arg)
+{
+    Umd9660ReadCmd cmd;
+    s32 ret;
+
+    ret = umd9660_sub_4e7c("umd0:", &cmd, 0);
+    if (ret >= 0)
+        ret = umd9660_sub_5028("umd0:", &cmd, 0, arg);
+    return ret;
+}
+
+/*
+ * sub_4e7c / sub_5028: ISO9660 primary-volume-descriptor read and dual-layer
+ * mount workers for the DVD-cache path (reached only through sub_6250). Still
+ * stubbed — their bodies, and the leaf helpers they pull in (sub_5690 and the
+ * USER_L1.IMG layout validators sub_57e4 / sub_5228 / sub_5adc / sub_5d40),
+ * belong to the DVD-cache mount/dual-layer cluster reconstructed separately.
+ * Kept non-inline so the callback's call structure matches retail.
+ */
+static s32 umd9660_sub_4e7c(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl) __attribute__((noinline));
+static s32 umd9660_sub_4e7c(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl)
+{
+    (void)dev;
+    (void)cmd;
+    (void)useDevctl;
+    return 0;
+}
+static s32 umd9660_sub_5028(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl, s32 arg) __attribute__((noinline));
+static s32 umd9660_sub_5028(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl, s32 arg)
+{
+    (void)dev;
+    (void)cmd;
+    (void)useDevctl;
+    (void)arg;
+    return 0;
+}
+
+/*
+ * sub_59ec: tear down the DVD-cache mount context set up by sub_4d98. Drops the
+ * mount callback, frees the two descriptor buffers (returning early if freeing
+ * the second one fails) and deletes the heap, reporting the delete result. The
+ * first buffer's free result is intentionally discarded, matching retail.
+ */
+static s32 umd9660_sub_59ec(void)
+{
+    s32 ret;
+
+    sceUmdMan_driver_57FDAC38();
+
+    if (g_umd9660.dvdBuf1 != NULL) {
+        sceKernelFreeHeapMemory(g_umd9660.dvdHeap, g_umd9660.dvdBuf1);
+        g_umd9660.dvdBuf1 = NULL;
+    }
+    if (g_umd9660.dvdBuf2 != NULL) {
+        ret = sceKernelFreeHeapMemory(g_umd9660.dvdHeap, g_umd9660.dvdBuf2);
+        if (ret < 0)
+            return ret;
+        g_umd9660.dvdBuf2 = NULL;
+    }
+    return sceKernelDeleteHeap(g_umd9660.dvdHeap);
+}
 /*
  * sub_6c2c: clear the read-ahead cache directory - both block-address rings
  * (232 + 8 entries) and their ring indices.
