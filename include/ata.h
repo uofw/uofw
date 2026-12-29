@@ -173,4 +173,31 @@ s32 sceAtaCheckPacketCmdComplete(SceAtaCtx *ctx);
 s32 sceAtaExecSetFeaturesCmd(SceAtaCtx *ctx, s32 feature, s32 arg3, s32 arg4,
     s32 arg5);
 
+/* ------------------------------------------------------------------------- */
+/* AHB host-bridge helpers                                                   */
+/*                                                                           */
+/* These two exports are still unnamed in the public NID databases           */
+/* (psplibdoc 6.60 lists them as sceAta_driver_<NID>), so the placeholder     */
+/* names are kept here; their signatures were recovered from the retail      */
+/* module. They touch the AHB bridge register block at 0xBD600000, not the    */
+/* ATA task-file block.                                                       */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Program the fixed AHB bridge configuration word: writes 0x00010100 to the
+ * AHB control register at 0xBD600038. Takes no arguments.
+ */
+void sceAta_driver_A06499E5(void);
+
+/**
+ * Enable or disable the AHB host bridge run bit (bit 0 of the AHB control
+ * register at 0xBD600040), gated on the bridge-ready bit (bit 1). When
+ * disabling it spins until the bridge reports idle.
+ *
+ * @param enable Non-zero to set the run bit, zero to clear it.
+ *
+ * @return 0.
+ */
+s32 sceAta_driver_A52D77C0(s32 enable);
+
 #endif /* ATA_H */
