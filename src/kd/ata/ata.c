@@ -1725,11 +1725,124 @@ s32 sceAtaCheckDeviceReady(SceAtaCtx *ctx)
     return 0x80210001;
 }
 
-s32 sceAtaExecSetFeaturesCmd(SceAtaCtx *ctx, s32 feature, s32 arg3, s32 arg4,
-    s32 arg5)
+/*
+ * SET FEATURES "set transfer mode" (subcommand 0x03) helper. Derives the
+ * transfer-mode byte for the task file from the AHB configuration block (whose
+ * selector lives at ctx+0x08) and the requested mode, and writes it to @p out.
+ */
+static s32 ataSetXferModeByte(SceAtaCtx *ctx, s32 mode, u8 *out)    /* 0x35c0 */
 {
-    (void)ctx; (void)feature; (void)arg3; (void)arg4; (void)arg5;
+    const u8 *blk = (const u8 *)sceAtaAhbGetAtaBlock();
+    u32 sel = *(const u32 *)((const u8 *)ctx + 8);
+    s32 inRange = (mode == 8 || mode == 0x10);
+    u8 base;
+
+    if (sel == 0xB0) {
+        base = 8;
+    } else if (sel == 0xC0) {
+        base = 1;
+    } else {
+        *out = 0;
+        return 0x8021101D;
+    }
+
+    *out = inRange ? blk[8] : (u8)(blk[4] | base);
     return 0;
+}
+
+/*
+ * Build the SET FEATURES task-file image into @p desc. Only subcommand 0x03
+ * (set transfer mode, @p feature == 3) is supported.
+ */
+static s32 ataBuildSetFeaturesTaskFile(SceAtaCtx *ctx, s32 feature, s32 devSel,
+    s32 mode, SceAtaCmdDesc *desc)                                  /* 0x3284 */
+{
+    u8 modeByte;
+    s32 r;
+
+    if (feature != 3)
+        return 0x8021101D;
+
+    r = ataSetXferModeByte(ctx, mode, &modeByte);
+    if (r)
+        return r;
+
+    desc->taskFile[6] = (u8)(devSel << 4);
+    desc->taskFile[2] = modeByte;
+    desc->taskFile[3] = 0;
+    desc->taskFile[4] = 0;
+    desc->taskFile[5] = 0;
+    return 0;
+}
+
+/*
+ * Populate the SET FEATURES descriptor: mark the context as a non-data command,
+ * stash the feature byte and build the rest of the task file. @p arg5 is unused
+ * (kept to mirror the caller).
+ */
+static s32 ataPrepSetFeatures(SceAtaCtx *ctx, s32 feature, s32 devSel, s32 mode,
+    SceAtaCmdDesc *desc)                                            /* 0x25dc */
+{
+    s32 r;
+
+    if (ctx == NULL || desc == NULL)
+        return 0x800001FF;
+
+    ctx->packetClass = 1;
+    desc->buf = NULL;
+    desc->taskFile[1] = (u8)feature;
+
+    r = ataBuildSetFeaturesTaskFile(ctx, feature, devSel, mode, desc);
+    if (r)
+        return r;
+
+    desc->taskFile[7] = 0xEF;
+    return 0;
+}
+
+/*
+ * Attach a prepared descriptor to the context as desc1 and clear its data
+ * buffer pointer. Returns 0x80211008 on a null context or descriptor.
+ */
+static s32 ataAttachDesc1(SceAtaCtx *ctx, SceAtaCmdDesc *desc, void *buf)
+{                                                                   /* 0x2640 */
+    if (ctx == NULL || desc == NULL)
+        return 0x80211008;
+
+    desc->buf = buf;
+    ctx->desc1 = desc;
+    return 0;
+}
+
+/**
+ * Execute a SET FEATURES command (NID 52F330AB). Builds the task file for the
+ * "set transfer mode" subcommand, then issues the 0xEF command, retrying up to
+ * 20 times while it keeps failing.
+ */
+s32 sceAtaExecSetFeaturesCmd(SceAtaCtx *ctx, s32 feature, s32 arg3, s32 arg4,
+    s32 arg5)                                                       /* 0x2544 */
+{
+    SceAtaCmdDesc tf;
+    s32 iter;
+    s32 r;
+
+    (void)arg5;
+
+    r = ataPrepSetFeatures(ctx, feature & 0xFF, (s8)arg4, (s8)arg3, &tf);
+    if (r)
+        return r;
+
+    ataAttachDesc1(ctx, &tf, NULL);
+
+    iter = 0;
+    do {
+        r = ataDispatch(ctx, 0xEF, 1, NULL);
+        iter++;
+        if (r == 0)
+            return 0;
+    } while (iter < 20);
+
+    return r;
 }
 
 /*
