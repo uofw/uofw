@@ -672,23 +672,603 @@ static s32 umd9660_sub_6dd0(u32 base, s32 count, s32 ring, s32 *outNext, s32 *ou
 }
 
 /*
- * sub_62b8: mechanical read-timing model for a seek + read. Stubbed until the
- * C3 timing pass (COMMIT 5); sub_5d4c already drives it.
+ * sub_62b8: cycle-accurate read-timing model for a seek + read. Measures the
+ * time elapsed since the previous read stamp, estimates how long the physical
+ * seek + transfer should have taken (from the sector count, the seek distance,
+ * the drive zone and the dual-layer boundary), and spins on sceKernelDelayThread
+ * until at least that long has passed. Transcribed instruction-faithfully from
+ * the 6.60 retail driver; the address labels mirror the retail basic blocks.
  */
-static s32 umd9660_sub_62b8(u32 lbn, s32 sectors, s32 arg2, s32 arg3, s32 arg4, s32 arg5)
+static s32 umd9660_sub_62b8(u32 lbn, s32 sectors, s32 seekDist, s32 variant, s32 zone, s32 flag)
 {
-    (void)lbn; (void)sectors; (void)arg2; (void)arg3; (void)arg4; (void)arg5;
-    return 0;
+    u32 v0, v1, a0, a1, a2, a3;
+    u32 t0, t1, t2, t3, t4, t5, t6, t7, t8, t9;
+    u32 s0, s1, s2, s3, s4, s5, s6, s7, s8;
+    u32 sp0, sp4;
+
+    t4 = (u32)g_umd9660.unk148C;            /* 62c0 */
+    t3 = (u32)g_umd9660.lastReadTimeHi;     /* 62c4 */
+    s2 = lbn;                               /* 62d0 */
+    a0 = (t3 < t4);                         /* 62d4 */
+    s7 = (u32)zone;                         /* 62e0 */
+    s6 = (u32)seekDist;                     /* 62ec */
+    s1 = (u32)sectors;                      /* 62f4 */
+    sp0 = (u32)variant;                     /* 6310 */
+    sp4 = (u32)flag;                        /* 6318 */
+    if (a0)                                 /* 6314 */
+        goto L_6760;
+    if (t4 == t3) {                         /* 631c beql */
+        a2 = (u32)g_umd9660.unk1488;        /* 6320 (delay, taken) */
+        goto L_6750;
+    }
+    /* 6324 lui s5 (base, elided) -> fall to L_6328 */
+    goto L_6328;
+
+L_6328:
+    a2 = (u32)g_umd9660.lastReadTimeLo;     /* 6328 */
+    a3 = (u32)g_umd9660.lastReadTimeHi;     /* 6334 */
+    s4 = (u32)g_umd9660.unk148C;            /* 6338 */
+    t8 = (u32)g_umd9660.lastReadTimeLo;     /* 6340 */
+    s3 = 0;                                 /* 6344 */
+    t7 = a2;                                /* 6348 sll t7,a2,0 */
+    s0 = 0;                                 /* 634c */
+    t6 = (s3 < s4);                         /* 6350 */
+    t5 = t7 - s0;                           /* 6354 */
+    t3 = ~t8;                               /* 6358 nor */
+    t4 = s3 - s4;                           /* 635c */
+    t1 = t5 - t6;                           /* 6360 */
+    t0 = 0;                                 /* 6364 */
+    s4 = t4 | t3;                           /* 6368 */
+    s5 = t1 | t0;                           /* 636c */
+
+L_6370:
+    v1 = s1 - 129;                          /* 6370 */
+    s8 = (v1 < 128);                        /* 6374 */
+    a1 = s1 - 65;                           /* 637c (delay) */
+    if (s8 == 0)                            /* 6378 */
+        goto L_671c;
+    t2 = 1878;                              /* 6384 */
+    v1 = 504;                               /* 638c */
+    g_umd9660.timeCoeffA = (s32)t2;         /* 6390 */
+L_6394:
+    g_umd9660.timeCoeffB = (s32)v1;         /* 6394 */
+    t1 = (u32)g_umd9660.unk1434;            /* 63a0 */
+    t3 = (u32)g_umd9660.timeCoeffB;         /* 63a4 */
+    a3 = sceKernelGetSystemTimeLow();       /* 63a8 */
+    s0 = t3 + t1;                           /* 63ac (delay) */
+    a0 = 0x6c0bf;                           /* 63b4 */
+    t0 = (a0 < s2);                         /* 63bc */
+    if (t0) {                               /* 63c0 bnezl */
+        a0 = s2 - a0;                       /* 63c4 (delay, taken) */
+        goto L_66dc;
+    }
+    t5 = (s2 < s0);                         /* 63c8 */
+    s0 = (u32)g_umd9660.timeCoeffB;         /* 63d0 (delay) */
+    if (t5 == 0)                            /* 63cc */
+        goto L_66b0;
+    a2 = (u32)g_umd9660.timeCoeffA;         /* 63d4 */
+L_63d8:
+    a0 = (s1 < 2048);                       /* 63d8 */
+L_63dc:
+    t3 = (s1 < 1024);                       /* 63e0 (delay) */
+    if (a0)                                 /* 63dc */
+        goto L_6634;
+    t1 = s1 << 2;                           /* 63e4 */
+    t0 = t1 + s1;                           /* 63e8 */
+    a3 = (t0 >> 10) & 0x1FFFFF;             /* 63ec ext */
+    a0 = a3 + 1000;                         /* 63f0 */
+L_63f4:
+    t1 = (a0 != 0);                         /* 63f4 */
+    v0 = (s1 != 0);                         /* 63f8 */
+    t0 = t1 | v0;                           /* 63fc */
+    a1 = 0;                                 /* 6404 (delay) */
+    if (t0 == 0)                            /* 6400 */
+        goto L_642c;
+    t4 = (u32)((s32)a0 * (s32)s1);          /* 6408 mult/mflo */
+    t3 = 0x10624dd3;                        /* 640c */
+    a0 = (u32)(((u64)t4 * (u64)t3) >> 32);  /* 6418 multu/mfhi */
+    v1 = a0 >> 6;                           /* 6420 */
+    a1 = (u32)((s32)v1 * (s32)a2);          /* 6424 mult/mflo */
+L_642c:
+    s2 = sp0;                               /* 642c variant */
+    a2 = 1;                                 /* 6430 */
+    t6 = (s1 < 128);                        /* 6438 (delay) */
+    if (s2 == a2)                           /* 6434 */
+        goto L_6620;
+    s1 = 0x20000;                           /* 643c (clobbers sectors) */
+    v0 = 0x20000 | 0x49f0;                  /* 6444 (delay) */
+    if (t6 == 0)                            /* 6440 bnez t6 -> 6450 (else-body when t6==0) */
+        v0 = 0x30000 | 0xbd08;              /* 6448 */
+    /* 6450 */
+    a1 = a1 + v0;                           /* 6454 */
+    v0 = (u32)g_umd9660.unk1478;            /* 6458 */
+    s0 = v0 & 1;                            /* 645c */
+    t1 = s6 << 2;                           /* 6464 (delay) */
+    if (s0 == 0)                            /* 6460 */
+        goto L_6484;
+    a3 = sp4;                               /* 6468 flag */
+    v0 = v0 & 0xF0000000;                   /* 646c ins */
+    s8 = (v0 != 0);                         /* 6470 */
+    t2 = (a3 < 1);                          /* 6474 */
+    t9 = s8 & t2;                           /* 6478 */
+    s3 = a1 + 20480;                        /* 647c */
+    if (t9) a1 = s3;                        /* 6480 movn */
+L_6484:
+    t0 = s7 & 1;                            /* 6484 */
+    a0 = t1 + s6;                           /* 648c (delay) */
+    if (t0 == 0)                            /* 6488 */
+        goto L_6498;
+    a0 = a0 + 0xc350;                       /* 6494 (+50000) */
+L_6498:
+    t3 = (u32)g_umd9660.unk1474;            /* 649c */
+    s0 = s7 & 2;                            /* 64a4 (delay) */
+    if (t3)                                 /* 64a0 */
+        goto L_6570;
+    t6 = (u32)g_umd9660.unk1474;            /* 64ac (delay) */
+    if (s0 == 0)                            /* 64a8 */
+        goto L_6574;
+    v0 = s6 - 10753;                        /* 64b0 */
+    t4 = 0xd5fe;                            /* 64b4 */
+    s7 = (t4 < v0);                         /* 64b8 */
+    v0 = 0x60000;                           /* 64c0 (delay) */
+    if (s7 == 0)                            /* 64bc */
+        goto L_64dc;
+    a2 = 0x10000;                           /* 64c4 */
+    t5 = (a2 < s6);                         /* 64c8 */
+    s6 = 0x20000;                           /* 64cc (clobbers seekDist) */
+    v0 = 0x20000 | 0x8000;                  /* 64d4 (delay) */
+    if (t5 == 0)                            /* 64d0 */
+        goto L_64dc;
+    v0 = 0xa0000;                           /* 64d8 */
+L_64dc:
+    a0 = a0 + v0;                           /* 64dc */
+    s3 = 0x280000;                          /* 64e0 */
+L_64e4:
+    t7 = s3 | 0x847a;                       /* 64e4 */
+    t8 = (t7 < a0);                         /* 64e8 */
+    if (t8) a0 = t7;                        /* 64ec movn (clamp) */
+    t6 = a1 + a0;                           /* 64f0 */
+    a2 = t6;                                /* 64f4 */
+    a3 = 0;                                 /* 64f8 */
+L_64fc:
+    a1 = (s5 < a3);                         /* 64fc */
+    a0 = a2 - s4;                           /* 6504 (delay) */
+    if (a1)                                 /* 6500 */
+        goto L_6558;
+    a1 = (a3 == s5);                        /* 6508 (compare before 650c clobbers s5) */
+    s5 = (s4 < a2);                         /* 650c (delay) */
+    if (a1)                                 /* 6508 beq */
+        goto L_6550;
+L_6510:
+    if (s0 == 0) {                          /* 6510 beqzl */
+        g_umd9660.unk1474 = 0;              /* 6514 (delay, taken) */
+        goto L_6520;
+    }
+    s4 = 2;                                 /* 6518 */
+    g_umd9660.unk1474 = (s32)s4;            /* 651c */
+L_6520:
+    return 0;                               /* 6520 epilogue */
+L_6550:
+    a0 = a2 - s4;                           /* 6554 (delay) */
+    if (s5 == 0)                            /* 6550 */
+        goto L_6510;
+L_6558:
+    if (a0 == 0)                            /* 6558 */
+        goto L_6510;
+    sceKernelDelayThread(a0);               /* 6560 */
+    goto L_64fc;                            /* 6568 */
+
+L_6570:
+    t6 = (u32)g_umd9660.unk1474;            /* 6570 */
+L_6574:
+    s2 = t6 & 2;                            /* 6574 */
+    v1 = (s6 < 65);                         /* 657c (delay) */
+    if (s2 == 0)                            /* 6578 */
+        goto L_65d4;
+    t7 = (s6 < 12289);                      /* 6584 (delay) */
+    if (s0)                                 /* 6580 */
+        goto L_65d4;
+    v0 = 0x30000;                           /* 658c (delay) */
+    if (t7)                                 /* 6588 */
+        goto L_64dc;
+    v1 = 0xffff;                            /* 6590 */
+    t8 = (0xffff < s6);                     /* 6594 */
+    v0 = 0x80000;                           /* 659c (delay) */
+    if (t8 == 0)                            /* 6598 */
+        goto L_64dc;
+    s8 = 0xfffeffff;                        /* 65a0 */
+    t9 = s6 + s8;                           /* 65a8 */
+    s3 = (0xffff < t9);                     /* 65ac */
+    v0 = 0x50000;                           /* 65b4 (delay) */
+    if (s3 == 0)                            /* 65b0 */
+        goto L_64dc;
+    t0 = 0x20000 | 0xffff;                  /* 65b8 */
+    a3 = (t0 < s6);                         /* 65c0 */
+    s3 = 0x280000;                          /* 65c8 (delay) */
+    if (a3)                                 /* 65c4 */
+        goto L_64e4;
+    v0 = 0xa0000;                           /* 65d0 (delay) */
+    goto L_64dc;                            /* 65cc */
+L_65d4:
+    s3 = 0x280000;                          /* 65d8 (delay) */
+    if (v1)                                 /* 65d4 */
+        goto L_64e4;
+    s7 = s6 - 513;                          /* 65dc */
+    t3 = (s7 < 496);                        /* 65e4 */
+    v0 = 0x10000 | 0x5000;                  /* 65ec (delay) */
+    if (t3)                                 /* 65e8 */
+        goto L_64dc;
+    a2 = s6 - 1009;                         /* 65f0 */
+    t5 = (a2 < 3088);                       /* 65f4 */
+    if (t5 == 0) {                          /* 65f8 beqzl */
+        v0 = s6 - 4097;                     /* 65fc (delay, taken) */
+        goto L_6608;
+    }
+    a0 = a0 + 20480;                        /* 6604 (delay) */
+    goto L_64e4;                            /* 6600 */
+L_6608:
+    s2 = 0xefff;                            /* 6608 */
+    s6 = (0xefff < v0);                     /* 660c */
+    s3 = 0x280000;                          /* 6614 (delay) */
+    if (s6)                                 /* 6610 */
+        goto L_64e4;
+    v0 = 0x90000;                           /* 661c (delay) */
+    goto L_64dc;                            /* 6618 */
+
+L_6620:
+    s0 = s7 & 2;                            /* 6620 */
+    a2 = a1;                                /* 6624 */
+    a3 = 0;                                 /* 6628 */
+    goto L_64fc;                            /* 662c */
+
+L_6634:
+    t6 = (s1 < 512);                        /* 6638 (delay) */
+    if (t3)                                 /* 6634 bnez t3 (s1<1024) */
+        goto L_6650;
+    s2 = s1 << 2;                           /* 663c (clobbers lbn) */
+    t5 = s2 + s1;                           /* 6640 */
+    t4 = (t5 >> 9) & 0x3FFFFF;              /* 6644 ext */
+    a0 = t4 + 950;                          /* 664c (delay) */
+    goto L_63f4;                            /* 6648 */
+L_6650:
+    v1 = a3 & 0x1f;                         /* 6654 (delay) */
+    if (t6)                                 /* 6650 bnez t6 (s1<512) */
+        goto L_666c;
+    t8 = s1 << 2;                           /* 6658 */
+    s0 = t8 + s1;                           /* 665c */
+    t7 = (s0 >> 8) & 0x7FFFFF;              /* 6660 ext */
+    a0 = t7 + 900;                          /* 6668 (delay) */
+    goto L_63f4;                            /* 6664 */
+L_666c:
+    s3 = (s1 < 256);                        /* 666c */
+    a0 = v1 + 860;                          /* 6674 (delay) */
+    if (s3 == 0)                            /* 6670 */
+        goto L_63f4;
+    t9 = (s1 < 128);                        /* 6678 */
+    a0 = v1 + 840;                          /* 6680 (delay) */
+    if (t9 == 0)                            /* 667c */
+        goto L_63f4;
+    s8 = (s1 < 64);                         /* 6684 */
+    a0 = v1 + 820;                          /* 668c (delay) */
+    if (s8 == 0)                            /* 6688 */
+        goto L_63f4;
+    t2 = (s1 < 32);                         /* 6690 */
+    a0 = v1 + 800;                          /* 6698 (delay) */
+    if (t2 == 0)                            /* 6694 */
+        goto L_63f4;
+    a1 = (s1 < 8);                          /* 669c */
+    a0 = v1 + 780;                          /* 66a4 (delay) */
+    if (a1 == 0)                            /* 66a0 */
+        goto L_63f4;
+    a0 = v1 + 750;                          /* 66ac (delay) */
+    goto L_63f4;                            /* 66a8 */
+
+L_66b0:
+    t6 = s2 / s0;                           /* 66b0 divu (+zero guard) / 66c0 mflo */
+    t7 = (u32)g_umd9660.timeCoeffA;         /* 66bc */
+    a2 = t7 - t6;                           /* 66c4 */
+    s2 = (a2 < 1000);                       /* 66c8 */
+    if (s2) {                               /* 66cc bnezl */
+        a2 = 1000;                          /* 66d0 (delay, taken) */
+        goto L_63d8;
+    }
+    a0 = (s1 < 2048);                       /* 66d8 (delay) */
+    goto L_63dc;                            /* 66d4 */
+L_66dc:
+    t8 = (a0 < s0);                         /* 66dc */
+    a2 = 1000;                              /* 66e4 (delay) */
+    if (t8)                                 /* 66e0 */
+        goto L_63d8;
+    a1 = (u32)g_umd9660.timeCoeffB;         /* 66e8 */
+    t2 = a0 / a1;                           /* 66ec divu (+zero guard) / 6700 mflo */
+    s3 = (u32)g_umd9660.timeCoeffA;         /* 66f8 */
+    a2 = t2 + 1000;                         /* 6704 */
+    v1 = (a2 < 1000);                       /* 6708 */
+    t9 = (s3 < a2);                         /* 670c */
+    if (v1) a2 = 1000;                      /* 6710 movn */
+    if (t9) a2 = s3;                        /* 6718 movn (delay) */
+    goto L_63d8;                            /* 6714 */
+
+L_671c:
+    a0 = (a1 < 64);                         /* 671c (a1 = s1-65) */
+    if (a0 == 0)                            /* 6720 */
+        goto L_673c;
+    a2 = 2232;                              /* 6728 */
+    v1 = 359;                               /* 6730 */
+    g_umd9660.timeCoeffA = (s32)a2;         /* 6738 (delay) */
+    goto L_6394;                            /* 6734 */
+L_673c:
+    a3 = 1773;                              /* 673c */
+    g_umd9660.timeCoeffA = (s32)a3;         /* 6740 */
+    v1 = 772;                               /* 674c (delay) */
+    goto L_6394;                            /* 6748 */
+
+L_6750:
+    a1 = (u32)g_umd9660.lastReadTimeLo;     /* 6750 */
+    a0 = (a1 < a2);                         /* 6754 (a2 = unk1488) */
+    if (a0 == 0)                            /* 6758 beqzl */
+        goto L_6328;                        /* 675c (delay, taken) */
+    /* fall to L_6760 */
+L_6760:
+    v0 = (u32)g_umd9660.unk1488;            /* 6764 */
+    v1 = (u32)g_umd9660.unk148C;            /* 676c */
+    a0 = (u32)g_umd9660.lastReadTimeLo;     /* 6774 */
+    a1 = (u32)g_umd9660.lastReadTimeHi;     /* 677c */
+    a3 = (v0 < a0);                         /* 6780 borrow */
+    s4 = v0 - a0;                           /* 6784 */
+    v0 = v1 - a1;                           /* 6788 */
+    s5 = v0 - a3;                           /* 6790 (delay) */
+    goto L_6370;                            /* 678c */
 }
 
 /*
- * sub_6794: mechanical read-timing model for a sequential read-ahead. Stubbed
- * until the C3 timing pass (COMMIT 5); sub_5d4c already drives it.
+ * sub_6794: cycle-accurate read-timing model for a sequential read-ahead. Like
+ * sub_62b8 but single-shot (it issues at most one sceKernelDelayThread rather
+ * than spinning), with its own coefficient table. Transcribed instruction-
+ * faithfully from the 6.60 retail driver; the labels mirror the retail blocks.
  */
-static s32 umd9660_sub_6794(u32 lbn, s32 sectors, s32 arg2, s32 arg3, s32 arg4)
+static s32 umd9660_sub_6794(u32 lbn, s32 sectors, s32 seekDist, s32 variant, s32 zone)
 {
-    (void)lbn; (void)sectors; (void)arg2; (void)arg3; (void)arg4;
-    return 0;
+    u32 v0, v1, a0, a1, a2, a3;
+    u32 t0, t1, t2, t3, t4, t5, t6, t7, t8, t9;
+    u32 s0, s1, s2, s3, s4, s5, s6, s7, s8;
+
+    t2 = (u32)g_umd9660.unk1488;            /* 67e0 */
+    t3 = (u32)g_umd9660.unk148C;            /* 67e8 */
+    s8 = (u32)seekDist;                     /* 67a0 */
+    s6 = (u32)zone;                         /* 67ac */
+    s3 = (u32)variant;                      /* 67bc */
+    s1 = lbn;                               /* 67cc */
+    s0 = (u32)sectors;                      /* 67d4 */
+    t5 = (u32)g_umd9660.unk1434;            /* 67ec */
+    v0 = (u32)g_umd9660.lastReadTimeLo;     /* 67f4 */
+    v1 = (u32)g_umd9660.lastReadTimeHi;     /* 67fc */
+    t4 = (u32)g_umd9660.timeCoeffB;         /* 6800 */
+    t1 = (t2 < v0);                         /* 6804 borrow */
+    s4 = t2 - v0;                           /* 6808 elapsed lo */
+    v0 = t3 - v1;                           /* 680c */
+    s5 = v0 - t1;                           /* 6810 elapsed hi */
+    t0 = sceKernelGetSystemTimeLow();       /* 6814/6824 */
+    s7 = t4 + t5;                           /* 6818 (delay) coeffB + unk1434 */
+    a0 = s0 - 129;                          /* 681c */
+    v1 = (a0 < 128);                        /* 6820 */
+    a3 = 0;                                 /* 682c (delay) */
+    if (v1 == 0)                            /* 6828 */
+        goto L_6aec;
+    a2 = 1832;                              /* 6830 */
+    a0 = 531;                               /* 6838 */
+    g_umd9660.timeCoeffA = (s32)a2;         /* 683c */
+L_6840:
+    g_umd9660.timeCoeffB = (s32)a0;         /* 6840 */
+L_6844:
+    a0 = 0x6c0bf;                           /* 6848 */
+    t1 = (a0 < s1);                         /* 684c */
+    if (t1) {                               /* 6850 bnezl */
+        a0 = s1 - a0;                       /* 6854 (delay, taken) */
+        goto L_6aa8;
+    }
+    v1 = (s1 < s7);                         /* 6858 */
+    a2 = (u32)g_umd9660.timeCoeffB;         /* 6860 (delay) */
+    if (v1 == 0)                            /* 685c */
+        goto L_6a70;
+    a2 = (u32)g_umd9660.timeCoeffA;         /* 6868 (s1 -> &g; a2 = coeffA) */
+L_686c:
+    v1 = (s0 < 2048);                       /* 686c */
+    if (v1)                                 /* 6870 */
+        goto L_69ac;
+    s2 = (s0 < 1024);                       /* 6874 (delay) */
+    a3 = s0 << 2;                           /* 6878 */
+    s1 = a3 + s0;                           /* 687c sectors*5 */
+    a3 = (s1 >> 10) & 0x1FFFFF;             /* 6880 ext */
+    a0 = a3 + 980;                          /* 6884 */
+L_6888:
+    s1 = (u32)((s32)a0 * (s32)s0);          /* 6888 mult/mflo */
+    t1 = 0x10624dd3;                        /* 6890 */
+    t4 = 2;                                 /* 6894 */
+    a0 = (u32)(((u64)s1 * (u64)t1) >> 32);  /* 689c multu/mfhi */
+    v0 = a0 >> 6;                           /* 68a4 */
+    a2 = (u32)((s32)v0 * (s32)a2);          /* 68a8 mult/mflo */
+    v1 = a2 << 3;                           /* 68b4 (delay) */
+    if (s3 == t4)                           /* 68b0 variant==2 */
+        goto L_6998;
+L_68b8:
+    t2 = (u32)g_umd9660.unk1474;            /* 68b8 */
+    t3 = t0 & 0x4fff;                       /* 68c4 (delay) */
+    if (t2 != s6) {                         /* 68c0 beq t2,s6 -> 68d0 */
+        t0 = t3 + 4096;                     /* 68c8 */
+        a2 = a2 + t0;                       /* 68cc */
+    }
+    t6 = (s0 < 17);                         /* 68d0 */
+    a3 = a2 + 5000;                         /* 68d4 */
+    if (t6) a2 = a3;                        /* 68d8 movn */
+    s0 = 1;                                 /* 68dc */
+    t0 = a2;                                /* 68e4 (delay) */
+    if (s3 == s0)                           /* 68e0 variant==1 */
+        goto L_6918;
+    t9 = s8 << 2;                           /* 68e8 */
+    a1 = t9 + s8;                           /* 68f0 seekDist*5 */
+    s8 = 0x28847a;                          /* 68f4 (clobbers seekDist) */
+    t7 = (s8 < a1);                         /* 68f8 */
+    s3 = s6 & 1;                            /* 68fc (zone&1) */
+    a1 = t7 ? s8 : a1;                      /* 6904 movn (delay) clamp */
+    if (s3 == 0)                            /* 6900 */
+        goto L_6910;
+    a1 = a1 + 0xc350;                       /* 690c +50000 */
+L_6910:
+    t4 = a2 + a1;                           /* 6910 */
+    t0 = t4;                                /* 6914 */
+L_6918:
+    t1 = 0;                                 /* 6918 */
+    a2 = (s5 < t1);                         /* 691c */
+    a0 = t0 - s4;                           /* 6924 (delay) */
+    if (a2)                                 /* 6920 */
+        goto L_6980;
+    a2 = (t1 == s5);                        /* 6928 (compare before 692c) */
+    s5 = (s4 < t0);                         /* 692c (delay) */
+    if (a2)                                 /* 6928 beq */
+        goto L_6974;
+    s4 = s6 & 2;                            /* 6930 */
+L_6934:
+    if (s4 == 0) {                          /* 6934 beqzl */
+        g_umd9660.unk1474 = 0;              /* 6938 (delay, taken) */
+        goto L_6944;
+    }
+    s6 = 2;                                 /* 693c */
+    g_umd9660.unk1474 = (s32)s6;            /* 6940 */
+L_6944:
+    return 0;                               /* 6944 epilogue */
+L_6974:
+    if (s5 == 0) {                          /* 6974 beqzl */
+        s4 = s6 & 2;                        /* 6978 (delay, taken) */
+        goto L_6934;
+    }
+    a0 = t0 - s4;                           /* 697c */
+L_6980:
+    s4 = s6 & 2;                            /* 6984 (delay) */
+    if (a0 == 0)                            /* 6980 */
+        goto L_6934;
+    sceKernelDelayThread(a0);               /* 6988 */
+    goto L_6934;                            /* 6990 */
+
+L_6998:
+    s7 = a2 + v1;                           /* 6998 (v1 = a2*8) */
+    a1 = (s0 < 65);                         /* 699c */
+    a2 = v1;                                /* 69a0 */
+    if (a1 == 0) a2 = s7;                   /* 69a8 movz (delay) */
+    goto L_68b8;                            /* 69a4 */
+
+L_69ac:
+    t2 = (s0 < 256);                        /* 69b0 (delay) */
+    if (s2)                                 /* 69ac bnez s2 (s0<1024) */
+        goto L_69c8;
+    a1 = s0 << 2;                           /* 69b4 */
+    s7 = a1 + s0;                           /* 69b8 sectors*5 */
+    a3 = (s7 >> 9) & 0x3FFFFF;              /* 69bc ext */
+    a0 = a3 + 870;                          /* 69c4 (delay) */
+    goto L_6888;                            /* 69c0 */
+L_69c8:
+    v1 = (s0 < 128);                        /* 69cc (delay) */
+    if (t2)                                 /* 69c8 bnez t2 (s0<256) */
+        goto L_6a10;
+    t3 = 2;                                 /* 69d0 */
+    if (s3 == t3) {                         /* 69d4 beql variant==2 */
+        a0 = 100;                           /* 69d8 (delay, taken) */
+        goto L_69e8;
+    }
+L_69dc:
+    t1 = t0 & 0x1f;                         /* 69dc */
+    a0 = t1 + 850;                          /* 69e4 (delay) */
+    goto L_6888;                            /* 69e0 */
+L_69e8:
+    t5 = (u32)((s32)s0 * (s32)a0);          /* 69e8 mult/mflo (s0*100) */
+    t7 = 0x11170;                           /* 69f0 */
+    t4 = (u32)((s32)t5 >> 31);              /* 69f8 sra */
+    t9 = t4 >> 24;                          /* 69fc srl */
+    t8 = t5 + t9;                           /* 6a00 */
+    t6 = (u32)((s32)t8 >> 8);               /* 6a04 sra */
+    a3 = t6 + t7;                           /* 6a0c (delay) */
+    goto L_69dc;                            /* 6a08 */
+
+L_6a10:
+    t8 = (s0 < 64);                         /* 6a14 (delay) */
+    if (v1)                                 /* 6a10 bnez v1 (s0<128) */
+        goto L_6a54;
+    s1 = 2;                                 /* 6a18 */
+    t7 = 100;                               /* 6a20 (delay) */
+    if (s3 == s1)                           /* 6a1c beq variant==2 */
+        goto L_6a2c;
+L_6a24:
+    a0 = 800;                               /* 6a28 (delay) */
+    goto L_6888;                            /* 6a24 */
+L_6a2c:
+    t3 = (u32)((s32)s0 * (s32)t7);          /* 6a2c mult/mflo (s0*100) */
+    s7 = 0x11170;                           /* 6a34 */
+    a3 = (u32)((s32)t3 >> 31);              /* 6a3c sra */
+    t2 = a3 >> 25;                          /* 6a40 srl */
+    a1 = t3 + t2;                           /* 6a44 */
+    s2 = (u32)((s32)a1 >> 7);               /* 6a48 sra */
+    a3 = s2 + s7;                           /* 6a50 (delay) */
+    goto L_6a24;                            /* 6a4c */
+L_6a54:
+    a0 = 750;                               /* 6a58 (delay) */
+    if (t8 == 0)                            /* 6a54 beqz t8 (s0>=64) */
+        goto L_6888;
+    t5 = (s0 < 32);                         /* 6a5c */
+    a0 = 710;                               /* 6a60 */
+    t9 = 640;                               /* 6a64 */
+    if (t5) a0 = t9;                        /* 6a6c movn (delay) */
+    goto L_6888;                            /* 6a68 */
+
+L_6a70:
+    s7 = s1 / a2;                           /* 6a74 divu (+guard) / 6a84 mflo */
+    a1 = (u32)g_umd9660.timeCoeffA;         /* 6a80 */
+    s2 = (a1 < s7);                         /* 6a88 */
+    a2 = a1 - s7;                           /* 6a90 (delay) */
+    if (s2)                                 /* 6a8c bnez s2 */
+        goto L_6aa0;
+    t3 = (a2 < 1000);                       /* 6a94 */
+    if (t3 == 0)                            /* 6a98 beqz t3 */
+        goto L_686c;
+L_6aa0:
+    a2 = 1000;                              /* 6aa4 (delay) */
+    goto L_686c;                            /* 6aa0 */
+L_6aa8:
+    t6 = (a0 < s7);                         /* 6aa8 (a0 = lbn-0x6c0bf) */
+    a2 = 1000;                              /* 6ab0 (delay) */
+    if (t6)                                 /* 6aac bnez t6 */
+        goto L_686c;
+    t1 = (u32)g_umd9660.timeCoeffB;         /* 6ab4 */
+    t4 = a0 / t1;                           /* 6abc divu (+guard) / 6ad0 mflo */
+    t7 = (u32)g_umd9660.timeCoeffA;         /* 6acc */
+    a2 = t4 + 1000;                         /* 6ad4 */
+    t5 = (a2 < 1000);                       /* 6ad8 */
+    t8 = (t7 < a2);                         /* 6adc */
+    if (t5) a2 = 1000;                      /* 6ae0 movn */
+    if (t8) a2 = t7;                        /* 6ae8 movn (delay) */
+    goto L_686c;                            /* 6ae4 */
+
+L_6aec:
+    t3 = s0 - 65;                           /* 6aec */
+    t2 = (t3 < 64);                         /* 6af0 */
+    t9 = s0 - 33;                           /* 6af8 (delay) */
+    if (t2 == 0)                            /* 6af4 beqz t2 */
+        goto L_6b10;
+    t7 = 2262;                              /* 6afc */
+    a0 = 350;                               /* 6b04 */
+    g_umd9660.timeCoeffA = (s32)t7;         /* 6b0c (delay) */
+    goto L_6840;                            /* 6b08 */
+L_6b10:
+    t8 = (t9 < 32);                         /* 6b10 (t9 = s0-33) */
+    t4 = 573;                               /* 6b18 (delay) */
+    if (t8 == 0)                            /* 6b14 beqz t8 */
+        goto L_6b30;
+    t5 = 1717;                              /* 6b20 */
+    g_umd9660.timeCoeffA = (s32)t5;         /* 6b24 */
+    a0 = 617;                               /* 6b2c (delay) */
+    goto L_6840;                            /* 6b28 */
+L_6b30:
+    g_umd9660.timeCoeffB = (s32)t4;         /* 6b34 (delay) = 573 */
+    goto L_6844;                            /* 6b30 */
 }
 
 /*
