@@ -22,6 +22,7 @@
 #include <interruptman.h>
 #include <sysmem_kernel.h>
 #include <sysmem_sysclib.h>
+#include <sysmem_utils_kernel.h>
 #include <threadman_kernel.h>
 #include <usbbus.h>
 
@@ -146,6 +147,27 @@ typedef struct {
 #define USB_EP0RING     ((UsbEpRing  *)((char *)&g_ctrl + 0x394))
 #define USB_PKT_READY   (*(u16 *)((char *)&g_ctrl + 0x472))
 #define USB_EP0_PKT     (*(u16 *)((char *)&g_ctrl + 0x470))
+#define USB_DMA_BUSY    (*(u16 *)((char *)&g_ctrl + 0x46E))
+
+/* One completed-transfer descriptor the controller writes into the harvest
+   ring: the DMA buffer address and the byte count it transferred. */
+typedef struct {
+    /* 0x00 */ void *buf;
+    /* 0x04 */ s32   len;
+} UsbDmaCompDesc;
+
+/* Per-endpoint harvest cursor, laid out immediately after the epRing array.
+   produced is the controller's write index, consumed the driver's read index,
+   both into the descBase array of completion descriptors. */
+typedef struct {
+    /* 0x00 */ void          *d0;
+    /* 0x04 */ s32            d4;
+    /* 0x08 */ s32            produced;
+    /* 0x0C */ s32            consumed;
+    /* 0x10 */ UsbDmaCompDesc *descBase;
+} UsbEpDma;
+
+#define USB_DMACUR(ep)  (((UsbEpDma *)((char *)&g_ctrl + 0x3B8))[ep])
 
 /* Pack a data buffer address into the hardware DMA descriptor word: bit30 is
    set for a cached (< 0x80000000) address, bits 0..28 hold the low address. */
@@ -545,6 +567,232 @@ static void sub_40b8(s32 ep)
     r->flags |= 1;
 }
 
+/* The receive-side DMA harvest engine. These four routines form a mutually
+   recursive cycle (4328 -> 4480 -> 27f4 -> 4328, plus 4328 -> 4930), so they
+   are forward-declared together. */
+static void sub_27f4(UsbEpQueue *ctx, s32 res) __attribute__((noinline));
+static void sub_4328(s32 ep) __attribute__((noinline));
+static s32  sub_4480(s32 ep) __attribute__((noinline));
+static s32  sub_4930(UsbEpRing *r) __attribute__((noinline));
+
+/* Program one hardware DMA descriptor for the endpoint and point the engine at
+   it. Returns the number of bytes armed, or -1 when nothing can be armed. The
+   active descriptor block ping-pongs between r16 and r20 (selected by r24), and
+   ctx->q0 points at a block whose field 4 holds the hardware endpoint index. */
+// Subroutine sub_4930 - Address 0x00004930
+static s32 sub_4930(UsbEpRing *r)
+{
+    UsbEpQueue *ctx = r->ctx;
+    s32 hwep = ((s32 *)ctx->q0)[1];
+    u32 *desc = ((u32 **)((char *)r + 16))[r->r24];
+    s32 q12 = ctx->q12;
+    struct UsbdDeviceReq *head = ctx->head;
+    s32 f = r->flags;
+    s32 rem;
+    s32 n;
+
+    if (hwep == 0 && (f & 4)) {
+        r->flags = f | 0x400;
+        desc[0] &= ~0xF0000000u;
+        *(u16 *)desc = 0;
+        desc[0] |= 0x08000000;
+        desc[2] = (u32)USB_DMACUR(0).d0 & 0x1FFFFFFF;
+        HW(USB_HW_BASE + 0x214) = (u32)desc & 0x1FFFFFFF;
+        return 0;
+    }
+    if (f & 0x400)
+        return -1;
+    if (head == NULL) {
+        r->flags = f & ~8;
+        HW(USB_HW_EP_B(hwep)) |= 0x80;
+        return -1;
+    }
+    rem = head->size - head->recvsize;
+    n = (q12 < rem) ? q12 : rem;
+    if (n == 0 && head->unkc != 1)
+        return 0;
+    desc[0] &= ~0xF0000000u;
+    *(u16 *)desc = 0;
+    desc[0] |= 0x08000000;
+    desc[2] = (u32)head->link + head->recvsize;
+    HW(USB_HW_BASE + 0x214 + hwep * 0x20) = (u32)desc & 0x1FFFFFFF;
+    r->flags = f | 0x400;
+    return n;
+}
+
+/* Harvest the descriptors the controller has completed for the endpoint,
+   coalescing physically contiguous full-size chunks, copying each request's
+   payload out of the DMA buffer (with the matching cache maintenance) and
+   completing requests as they fill. Returns 1 if the ring wrapped with work
+   still queued, -1 if the ring was empty, 0 otherwise. */
+// Subroutine sub_4480 - Address 0x00004480
+static s32 sub_4480(s32 ep)
+{
+    UsbEpRing  *r = &USB_EPRING(ep);
+    UsbEpDma   *cur = &USB_DMACUR(ep);
+    UsbEpQueue *ctx = r->ctx;
+    struct UsbdDeviceReq *req = ctx->head;
+    s32 ret = 0;
+
+    if (cur->produced == cur->consumed) {
+        cur->produced = 0;
+        cur->consumed = 0;
+        r->flags &= ~0x10;
+        return -1;
+    }
+    r->flags |= 0x20;
+    if (req == NULL)
+        goto finish;
+
+    for (;;) {
+        s32 idx = cur->consumed;
+        UsbDmaCompDesc *d = &cur->descBase[idx];
+        void *dst = (char *)req->data + req->recvsize;
+        s32 len = d->len;
+
+        if (len != 0) {
+            void *src = d->buf;
+            s32 total = len;
+            s32 rem = req->size - req->recvsize;
+            u32 s, lo, e;
+
+            if (len == ctx->q12 && len < rem && cur->produced != idx + 1) {
+                s32 k = idx + 1;
+                UsbDmaCompDesc *nd = &cur->descBase[idx + 1];
+
+                cur->consumed = k;
+                for (;;) {
+                    s32 nlen = nd->len;
+
+                    len = nlen;
+                    total += nlen;
+                    if (!(nlen == ctx->q12 && total < rem))
+                        break;
+                    nd++;
+                    k++;
+                    if (cur->produced == k)
+                        break;
+                    cur->consumed = k;
+                }
+            }
+            s = (u32)src;
+            lo = s & ~0x3fu;
+            e = (s + total - 1) | 0x3f;
+            sceKernelDcacheInvalidateRange((void *)lo, (e + 1) - lo);
+            sceKernelMemcpy(dst, src, total);
+            if ((211 >> ((u32)dst >> 29)) & 1)
+                sceKernelDcacheWritebackRange(dst, total);
+            req->recvsize += total;
+        }
+
+        if (!(req->recvsize < req->size && len >= ctx->q12)) {
+            sub_27f4(ctx, 0);
+            if (ep == 0) {
+                r->flags |= 8;
+                HW(USB_HW_GLOBAL) |= 0x100;
+                if (HW(USB_HW_GLOBAL) & 0x40) {
+                    sub_405c();
+                    USB_EP0_PKT = 2;
+                }
+            }
+            req = ctx->head;
+        }
+
+        if (cur->produced == cur->consumed + 1) {
+            cur->produced = 0;
+            cur->consumed = 0;
+            r->flags &= ~0x10;
+            if (ctx->head != NULL)
+                ret = 1;
+            goto finish;
+        }
+        cur->consumed = cur->consumed + 1;
+        if (req == NULL)
+            goto finish;
+    }
+
+finish:
+    r->flags &= ~0x20;
+    return ret;
+}
+
+/* Complete the request at the head of the endpoint queue: unlink it, re-arm the
+   hardware for the next request in the chain, store the final result code, bill
+   the transferred byte count and fire the driver's completion callback. */
+// Subroutine sub_27f4 - Address 0x000027F4
+static void sub_27f4(UsbEpQueue *ctx, s32 res)
+{
+    struct UsbdDeviceReq *req = ctx->head;
+    struct UsbdDeviceReq *next;
+    struct UsbEndpoint *endp;
+    void *cb;
+    s32 total;
+
+    if (req == NULL)
+        return;
+    next = (struct UsbdDeviceReq *)req->unk1c;
+    if (next == NULL) {
+        ctx->tail = NULL;
+        ctx->head = NULL;
+        if (g_ctrl.unkE8 == 512 && g_ctrl.unkE4 != 32) {
+            if (req->size != 0)
+                sub_4278(req->endp->busEndpNumber);
+            else
+                sub_4424(req->endp->busEndpNumber);
+        }
+        if (res == -2)
+            res = -3;
+    } else {
+        ctx->head = next;
+        if (g_ctrl.unkE8 == 512 && g_ctrl.unkE4 != 32 && res != -2) {
+            if (next->retcode == 2)
+                sub_4328(req->endp->busEndpNumber);
+            else
+                sub_40b8(req->endp->busEndpNumber);
+        }
+    }
+    req->retcode = res;
+    endp = req->endp;
+    total = endp->transferred + req->recvsize;
+    cb = req->func;
+    req->unk1c = 0;
+    if (cb != NULL)
+        ((void (*)(struct UsbdDeviceReq *))cb)(req);
+    else
+        endp->transferred = total;
+}
+
+/* Try to arm the endpoint for the next receive: clear any error, harvest what
+   the controller already finished, program the next descriptor and poke the
+   hardware when the engine is idle. */
+// Subroutine sub_4328 - Address 0x00004328
+static void sub_4328(s32 ep)
+{
+    UsbEpRing *r = &USB_EPRING(ep);
+    s32 f = r->flags;
+
+    if (f & 0x20)
+        return;
+    if (f & 0xC0) {
+        sub_4424(ep);
+        return;
+    }
+    if (f & 0x400)
+        return;
+    if (f & 0x10) {
+        if (sub_4480(ep) == 0)
+            return;
+    }
+    if (sub_4930(r) < 0)
+        return;
+    if (r->flags & 1)
+        return;
+    r->flags |= 8;
+    if (USB_DMA_BUSY == 0 && USB_EP0_PKT == 0)
+        HW(USB_HW_EP_B(ep)) |= 0x100;
+    r->flags |= 1;
+}
+
 /* Validate a request chain against the current bus state and the endpoint.
    Returns 0 if the whole chain may be queued, otherwise a USB error. */
 // Subroutine sub_3304 - Address 0x00003304
@@ -609,6 +857,46 @@ int sceUsbbdReqSend(struct UsbdDeviceReq *req)
         }
         q->tail = p;
         sub_40b8(ep);
+    }
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+// Subroutine sceUsbbdReqRecv - Address 0x00002444 - Export 0x913EC15D
+int sceUsbbdReqRecv(struct UsbdDeviceReq *req)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = sub_3304(req);
+    if (ret >= 0) {
+        s32 ep = req->endp->busEndpNumber;
+        UsbEpQueue *q = &USB_REQQ(ep);
+        struct UsbdDeviceReq *p;
+
+        if (q->active == 0)
+            req->unkc = 1;
+        req->retcode = 2;
+        req->link = (void *)USB_DESCWORD(req->data);
+        req->recvsize = 0;
+        if (q->tail == NULL) {
+            q->head = req;
+        } else {
+            q->tail->unk1c = (s32)req;
+        }
+        for (p = req; p->unk1c != 0; ) {
+            struct UsbdDeviceReq *n = (struct UsbdDeviceReq *)p->unk1c;
+
+            if (q->active == 0)
+                n->unkc = 1;
+            p = n;
+            p->recvsize = 0;
+            p->link = (void *)USB_DESCWORD(p->data);
+            p->retcode = 2;
+        }
+        q->tail = p;
+        sub_4328(ep);
     }
     sceKernelCpuResumeIntr(intr);
     return ret;
