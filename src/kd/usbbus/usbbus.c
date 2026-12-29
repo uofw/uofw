@@ -1983,7 +1983,7 @@ extern s32 sceGpioPortClear(s32 bits);
 extern s32 sceGpioSetPortMode(s32 port, s32 mode);
 extern s32 _sceSysconGetBaryonVersion(void);
 extern s32 scePowerBatteryDisableUsbCharging(void);
-extern s32 scePowerGetUsbChargingCapable(void);
+extern s32 scePowerGetUsbChargingCapability(void);
 extern s32 sceIdStorageLookup(u32 key, u32 offset, void *buf, u32 len);
 extern s32 sceIdStorageGetLeafSize(void);
 extern s32 sceOpenPSIDGetOpenPSID(void *openpsid);
@@ -3197,4 +3197,51 @@ int sceUsbActivate(u32 pid)
     ret = sub_0078(pid, 0);
     pspSetK1(oldK1);
     return ret;
+}
+
+// Subroutine sceUsbActivateWithCharging - Address 0x00000000 - Export 0xE20B23A6
+int sceUsbActivateWithCharging(u32 pid, s32 enableCharging)
+{
+    s32 oldK1;
+    int ret;
+
+    oldK1 = pspShiftK1();
+    if (enableCharging == 1) {
+        /* Charging requested: honour it only if the hardware supports USB
+           charging, otherwise fall back to activating without charging. */
+        if (scePowerGetUsbChargingCapability() == 0)
+            enableCharging = 0;
+        ret = sub_0078(pid, enableCharging);
+    } else if (enableCharging != 0) {
+        ret = SCE_ERROR_USB_INVALID_ARGUMENT;
+    } else {
+        ret = sub_0078(pid, enableCharging);
+    }
+    pspSetK1(oldK1);
+    return ret;
+}
+
+// Subroutine module_reboot_before - Address 0x00002E88
+s32 module_reboot_before(void)
+{
+    struct UsbDriverName entry;
+
+    if (g_ctrl.started == 1) {
+        /* Tear the bus down cleanly before the reboot: deactivate it if it is
+           currently activated, then stop every registered driver one by one,
+           and finally the bus driver itself. */
+        if (g_ctrl.unkE8 == 512)
+            sceUsbDeactivate();
+
+        entry.size = sizeof(struct UsbDriverName);
+        while (sceUsbGetDrvList(1, &entry, 1) > 0) {
+            if (sceUsbStop(entry.name, 0, NULL) < 0)
+                break;
+        }
+        sceUsbStop("USBBusDriver", 0, NULL);
+    }
+
+    sceKernelDeleteSema(g_ctrl.sema);
+    g_ctrl.sema = 0;
+    return 0;
 }
