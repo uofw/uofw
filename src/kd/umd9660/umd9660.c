@@ -24,6 +24,7 @@
 #include <iofilemgr_kernel.h>
 #include <mediaman_kernel.h>
 #include <modulemgr_kernel.h>
+#include <sysmem_kdebug.h>
 #include <sysmem_kernel.h>
 #include <sysmem_sysclib.h>
 #include <sysmem_utils_kernel.h>
@@ -341,14 +342,14 @@ static s32 umd9660CloseFile(SceIoIob *iob);           /* sub_4470 */
  * to later clusters (ISO9660 mount / sector IO). Declared here and stubbed
  * below; they are replaced with their reversed bodies in clusters C3..C5.
  */
-static s32 umd9660_sub_4204(void);
+static void umd9660_sub_4204(void);
 static s32 umd9660_sub_4750(void);
 static s32 umd9660_sub_4778(void);
 static s32 umd9660_sub_4bb0(void);
 static s32 umd9660_sub_4c10(SceIoIob *iob);
 static s32 umd9660_sub_4d98(void);
 static s32 umd9660_sub_59ec(void);
-static s32 umd9660_sub_6c2c(void);
+static void umd9660_sub_6c2c(void);
 /* C3 read-ahead cache-directory and read-timing model (callees of sub_5d4c). */
 static s32 umd9660_sub_70b0(u32 start, u32 len, u32 *alignedStart, u32 *alignedEnd);
 static s32 umd9660_sub_70e8(u32 blockEnd, s32 ring);
@@ -476,7 +477,21 @@ static s32 umd9660CloseFile(SceIoIob *iob)
 /* reconstructed.                                                             */
 /* ------------------------------------------------------------------------- */
 static s32 umd9660InsertEjectCb(void) { return 0; }
-static s32 umd9660_sub_4204(void) { return 0; }
+/*
+ * sub_4204: configure the read-cache integrity watchdog from the hardware
+ * DIP switches. Switch 19 arms the signature (0x1234), switch 18 enables the
+ * watchdog gate; the suppress flag is set only when both the gate is on and the
+ * signature is armed.
+ */
+static void umd9660_sub_4204(void)
+{
+    s32 gate;
+
+    g_umd9660.cacheSig = (sceKernelDipsw(19) != 0) ? 0x1234 : 0;
+    gate = (sceKernelDipsw(18) != 0);
+    g_umd9660.unk1398 = gate;
+    g_umd9660.unk139C = (gate && g_umd9660.cacheSig != 0) ? 1 : 0;
+}
 static s32 umd9660_sub_4750(void) { return 0; }
 static s32 umd9660_sub_4778(void) { return 0; }
 /*
@@ -517,7 +532,25 @@ static s32 umd9660_sub_4c10(SceIoIob *iob)
 }
 static s32 umd9660_sub_4d98(void) { return 0; }
 static s32 umd9660_sub_59ec(void) { return 0; }
-static s32 umd9660_sub_6c2c(void) { return 0; }
+/*
+ * sub_6c2c: clear the read-ahead cache directory - both block-address rings
+ * (232 + 8 entries) and their ring indices.
+ */
+static void umd9660_sub_6c2c(void)
+{
+    s32 i;
+
+    for (i = 0; i < 232; i++) {
+        g_umd9660.blocksA[i].addr = 0;
+        g_umd9660.blocksA[i].valid = 0;
+    }
+    for (i = 0; i < 8; i++) {
+        g_umd9660.blocksB[i].addr = 0;
+        g_umd9660.blocksB[i].valid = 0;
+    }
+    g_umd9660.blockCountA = 0;
+    g_umd9660.blockCountB = 0;
+}
 
 /* sub_0d6c: extract the handle sub-mode from the open flags (bits 16..19). */
 static s32 umd9660OpenFlagsField(s32 flags)
