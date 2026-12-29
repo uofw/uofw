@@ -49,6 +49,15 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define UMD9660_DISC_CHANGED 0x5678
 
 /*
+ * Load-time value of Umd9660Mgr.discChangeFlag: the UMD-cache-driver state word
+ * starts "not yet probed". sceUmd9660_driver_44FD6377 resolves it on its first
+ * call (searching for "sceUmdCache_driver") and latches it to UMD9660_DISC_CHANGED
+ * (present) or 0 (absent). Retail carries this in the module's .data image; a
+ * zero start would make the first probe report "absent" and never latch.
+ */
+#define UMD9660_CACHE_UNPROBED 15
+
+/*
  * sceUmdMan_driver entry points imported by this module but not declared in
  * umdman.h; declared here with their observed ABI. The stub import library
  * exports them under exactly these sceUmdMan_driver_<NID> symbol names.
@@ -353,7 +362,9 @@ typedef struct {
     s32 unk1D10;                            /* 0x1d10: prefetch sizer scratch */
 } Umd9660Mgr;
 
-static Umd9660Mgr g_umd9660;
+/* The .data image initialises the cache-driver state word; the read-timing
+   coefficients at 0x8/0xc are scratch (written per read-size class before use). */
+static Umd9660Mgr g_umd9660 = { .discChangeFlag = UMD9660_CACHE_UNPROBED };
 
 /* ========================================================================= */
 /* Forward declarations                                                      */
@@ -2297,7 +2308,7 @@ L_5e44:
             if ((lbn >> 4) == (a0v >> 4))
                 goto L_5f30;
         } else if (a0v < lbn) {
-            if ((lbn & 0xfffffff0u) == (a0v >> 4))
+            if ((lbn & 0x0ffffff0u) == (a0v >> 4))
                 goto L_5f2c;
         }
     }
@@ -4859,9 +4870,10 @@ void sceUmd9660_driver_FE3A8B67(void)
 
 /*
  * Export 44FD6377 (@0x419c): probe for the UMD cache driver. The cache-driver
- * state word starts at the sentinel 15 (uninitialised); on the first call it is
- * resolved by searching for the "sceUmdCache_driver" module and latched to
- * 0x5678 (present) or 0 (absent). Later calls just report the latched state.
+ * state word starts at the sentinel UMD9660_CACHE_UNPROBED (15, from the .data
+ * image); on the first call it is resolved by searching for the
+ * "sceUmdCache_driver" module and latched to 0x5678 (present) or 0 (absent).
+ * Later calls just report the latched state.
  * Returns 1 when the cache driver is present, 0 otherwise. The device-name
  * argument is accepted for call-site compatibility but unused.
  */
@@ -4870,7 +4882,7 @@ s32 sceUmd9660_driver_44FD6377(const char *dev)
     s32 state = g_umd9660.discChangeFlag;
 
     (void)dev;
-    if (state != 15)
+    if (state != UMD9660_CACHE_UNPROBED)
         return (state == UMD9660_DISC_CHANGED) ? 1 : 0;
     if (sceKernelSearchModuleByName("sceUmdCache_driver") > 0) {
         g_umd9660.discChangeFlag = UMD9660_DISC_CHANGED;
