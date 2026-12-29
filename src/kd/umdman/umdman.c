@@ -124,11 +124,18 @@ static s32    g_lpnWakeupHold;             /* v0xA260 - when set, LPNNegateWakeu
  * worker-thread code is reversed, so the struct size is provisional.
  */
 typedef struct {
-    SceAtaCtx *ata;               /* +0x00 cached sceAta device context */
-    u8         reserved04[0x40];  /* +0x04 (not yet recovered; incl. +0x40 disc-id) */
+    SceAtaCtx *ata;                  /* +0x00 cached sceAta device context (the
+                                      * context whose +0x04 Stop clears) */
+    u8         reserved04[0x844 - 4];/* +0x04 .. (not yet recovered; incl. +0x40
+                                      * disc-id read by the insert path) */
 } UmdManDrive;
 
-static UmdManDrive g_umdDrive;             /* v0x91CC */
+/*
+ * Two drive/request contexts, retail .bss at v0x91CC and v0x9A10 (0x844 apart);
+ * sceUmdManStop walks them by index. Only drive 0 is populated by the exports
+ * reversed so far (GetUmdDrive); drive 1 is set up by the lifecycle code.
+ */
+static UmdManDrive g_umdDrive[2];          /* v0x91CC, v0x9A10 */
 
 /* GPIO line that drives the Lepton (UMD) wake-up request (bit 25) */
 #define UMDMAN_LPN_WAKEUP_GPIO 0x02000000
@@ -219,6 +226,9 @@ static s32 umdManAtaEnd(void *drive, s32 code);
 
 static s32 umdManNotifyDriveStatus(s32 status);
 static s32 umdManDispatchInsEject(s32 event, s32 arg2);
+
+/* DMA bus-clock/busy reset helper, defined with the DMA engine below. */
+static s32 umdManDmaReset(void) __attribute__((noinline));
 
 /*
  * ATAPI command leaves defined further down but called by the earlier
@@ -621,10 +631,51 @@ void *sceUmdManStart(s32 device)
     return drive;
 }
 
-// 0x365c  0xcad31025  TODO: reverse
-s32 sceUmdManStop(void)
+/*
+ * 0x2e4 - enable the UMD DMA engine: if its enable register (0xBDF00008) is
+ * clear, set bit 0. A shared leaf of the stop / restart paths.
+ */
+static s32 umdManDmaEngineEnable(void) __attribute__((noinline));
+static s32 umdManDmaEngineEnable(void)
 {
+    pspSync();
+    if (*(volatile u32 *)0xBDF00008 == 0) {
+        *(volatile u32 *)0xBDF00008 |= 1;
+        pspSync();
+    }
     return 0;
+}
+
+/*
+ * 0x365c  0xCAD31025 - stop the drive(s) and clear the pending-request field
+ * (+0x04 of the sceAta command context) of the selected drive. 'mode' 1 stops
+ * drive 1, 16 stops both drives, anything else stops drive 0 (also finalising
+ * any in-progress sceAta transfer first). The drive is reset and the DMA engine
+ * re-enabled in every case.
+ */
+void sceUmdManStop(s32 mode)
+{
+    u8 buf[16];
+    int i;
+
+    if (mode == 1) {
+        umdManDmaReset();
+        umdManDmaEngineEnable();
+        sceAtaStop(0);
+        *(s32 *)((u8 *)g_umdDrive[1].ata + 4) = 0;
+    } else if (mode == 16) {
+        umdManDmaReset();
+        umdManDmaEngineEnable();
+        sceAtaStop(128);
+        for (i = 0; i < 2; i++)
+            *(s32 *)((u8 *)g_umdDrive[i].ata + 4) = 0;
+    } else {
+        sceAta_driver_80FFF6B3(buf);
+        umdManDmaReset();
+        umdManDmaEngineEnable();
+        sceAtaStop(0);
+        *(s32 *)((u8 *)g_umdDrive[0].ata + 4) = 0;
+    }
 }
 
 // 0x371c  0x266580bb  TODO: reverse
@@ -644,9 +695,9 @@ void *sceUmdManGetUmdDrive(s32 arg)
 
     if (arg == 0) {
         SceAtaCtx *ata = sceAtaGetAtaDrive();
-        g_umdDrive.ata = ata;
+        g_umdDrive[0].ata = ata;
         if (ata != NULL)
-            ret = &g_umdDrive;
+            ret = &g_umdDrive[0];
     }
     return ret;
 }
