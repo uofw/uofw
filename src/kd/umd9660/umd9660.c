@@ -23,6 +23,7 @@
 #include <interruptman.h>
 #include <iofilemgr_kernel.h>
 #include <mediaman_kernel.h>
+#include <modulemgr_init.h>
 #include <modulemgr_kernel.h>
 #include <sysmem_kdebug.h>
 #include <sysmem_kernel.h>
@@ -278,7 +279,10 @@ typedef struct {
     s32 cacheEnabled;                       /* 0x13a4: non-zero when the UMD cache is active */
     u8 unk13a8[0x13b0 - 0x13a8];            /* 0x13a8 */
     SceUID dvdHeap;                         /* 0x13b0: "SceUmd9660Dvd" heap for the DVD-cache mount buffers */
-    u8 unk13b4[0x1418 - 0x13b4];            /* 0x13b4 */
+    s32 unk13B4;                            /* 0x13b4 */
+    void *dvdBufA;                          /* 0x13b8: CONT_L0.IMG container read buffer (sub_5228) */
+    void *dvdBufB;                          /* 0x13bc: UMD_AUTH.DAT read buffer (sub_5adc) */
+    u8 unk13C0[0x1418 - 0x13c0];            /* 0x13c0 */
     u8 unk1418;                             /* 0x1418 (getter sub_61c4) */
     u8 unk1419;                             /* 0x1419 (getter sub_61dc) */
     u8 unk141A;                             /* 0x141a (getter sub_61d0) */
@@ -363,9 +367,14 @@ static s32 umd9660_sub_4778(void);
 static s32 umd9660_sub_4bb0(void);
 static s32 umd9660_sub_4c10(SceIoIob *iob);
 static s32 umd9660_sub_4d98(void);
-static s32 umd9660_sub_6250(s32 arg);                               /* DVD-cache mount callback @0x6250 */
-static s32 umd9660_sub_4e7c(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl);       /* @0x4e7c (stub) */
-static s32 umd9660_sub_5028(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl, s32 arg); /* @0x5028 (stub) */
+static s32 umd9660_sub_6250(s32 *arg);                              /* DVD-cache mount callback @0x6250 */
+static s32 umd9660_sub_4e7c(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl);       /* @0x4e7c */
+static s32 umd9660_sub_5028(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl, s32 *arg); /* @0x5028: dual-layer mount worker */
+static s32 umd9660_sub_5690(void);                                  /* @0x5690: locate USER_L0.IMG; set layer-0 LBA/size */
+static s32 umd9660_sub_57e4(void);                                  /* @0x57e4: locate USER_L1.IMG; set layer-1 LBA */
+static s32 umd9660_sub_5228(const char *dev, s32 useDevctl, s32 *out); /* @0x5228: parse the CONT_L0.IMG container */
+static s32 umd9660_sub_5adc(const char *dev, s32 useDevctl);        /* @0x5adc: apply the UMD_AUTH.DAT layer offsets */
+static void umd9660_sub_5d40(s32 value);                            /* @0x5d40: set manager field 0x143c */
 static s32 umd9660_sub_59ec(void);
 static void umd9660_sub_6c2c(void);
 /* C3 read-ahead cache-directory and read-timing model (callees of sub_5d4c). */
@@ -721,7 +730,7 @@ static s32 umd9660_sub_4d98(void)
  * succeeded, builds the dual-layer layout from the root directory descriptor
  * (sub_5028). The caller-supplied argument is forwarded to sub_5028.
  */
-static s32 umd9660_sub_6250(s32 arg)
+static s32 umd9660_sub_6250(s32 *arg)
 {
     Umd9660ReadCmd cmd;
     s32 ret;
@@ -786,21 +795,341 @@ static s32 umd9660_sub_4e7c(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl)
 }
 
 /*
- * sub_5028: dual-layer mount worker for the DVD-cache path (reached only through
- * sub_6250). Still stubbed — its body and the leaf helpers it pulls in (sub_5690
- * and the USER_L1.IMG layout validators sub_57e4 / sub_5228 / sub_5adc /
- * sub_5d40, with the retail 0x5134 block being its own continuation) belong to
- * the DVD-cache dual-layer cluster reconstructed separately. Kept non-inline so
- * the callback's call structure matches retail.
+ * sub_5d40: store the UMD_AUTH.DAT layer-0 byte offset (manager field 0x143c),
+ * so the dual-layer sector remap can bias against it. Reset to 0 when no valid
+ * authentication offset applies. Kept non-inline to match the retail callers.
  */
-static s32 umd9660_sub_5028(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl, s32 arg) __attribute__((noinline));
-static s32 umd9660_sub_5028(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl, s32 arg)
+static void umd9660_sub_5d40(s32 value) __attribute__((noinline));
+static void umd9660_sub_5d40(s32 value)
 {
-    (void)dev;
-    (void)cmd;
-    (void)useDevctl;
-    (void)arg;
+    g_umd9660.unk143C = value;
+}
+
+/*
+ * sub_5690: walk the mounted root directory (read into dvdBuf2) for the
+ * "USER_L0.IMG" dual-layer container. When found, latch its extent LBA as the
+ * layer-0 base (0x1434) and its length rounded up to whole sectors as the
+ * layer-0 sector count (0x1440). Returns 0 on success, SCE_ERROR_ERRNO_FILE_
+ * NOT_FOUND when the directory ends or holds an over-long name first.
+ */
+static s32 umd9660_sub_5690(void) __attribute__((noinline));
+static s32 umd9660_sub_5690(void)
+{
+    char name[32];
+    s32 off = 0;
+
+    for (;;) {
+        u8 *rec = (u8 *)g_umd9660.dvdBuf2 + off;
+
+        if (rec[0] == 0)
+            return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+        if (rec[32] >= 32)
+            return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+        memcpy(name, rec + 33, rec[32]);
+        name[rec[32]] = '\0';
+        if (strncmp(name, "USER_L0.IMG;1", rec[32]) == 0 ||
+            strncmp(name, "USER_L0.IMG", rec[32]) == 0) {
+            u32 len = rec[10] | (rec[11] << 8) | (rec[12] << 16) | (rec[13] << 24);
+            s32 sectors = (s32)(len >> 11);
+
+            g_umd9660.unk1434 = (s32)(rec[2] | (rec[3] << 8) | (rec[4] << 16) | (rec[5] << 24));
+            if ((len & 0x7ff) != 0)
+                sectors++;
+            g_umd9660.unk1440 = sectors;
+            return 0;
+        }
+        off += rec[0];
+    }
+}
+
+/*
+ * sub_57e4: the layer-1 counterpart of sub_5690. Locates "USER_L1.IMG" in the
+ * root directory and latches its extent LBA as the layer-1 base (0x1438).
+ * Returns 0 on success, SCE_ERROR_ERRNO_FILE_NOT_FOUND otherwise.
+ */
+static s32 umd9660_sub_57e4(void) __attribute__((noinline));
+static s32 umd9660_sub_57e4(void)
+{
+    char name[32];
+    s32 off = 0;
+
+    for (;;) {
+        u8 *rec = (u8 *)g_umd9660.dvdBuf2 + off;
+
+        if (rec[0] == 0)
+            return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+        if (rec[32] >= 32)
+            return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+        memcpy(name, rec + 33, rec[32]);
+        name[rec[32]] = '\0';
+        if (strncmp(name, "USER_L1.IMG;1", rec[32]) == 0 ||
+            strncmp(name, "USER_L1.IMG", rec[32]) == 0) {
+            g_umd9660.unk1438 = (s32)(rec[2] | (rec[3] << 8) | (rec[4] << 16) | (rec[5] << 24));
+            return 0;
+        }
+        off += rec[0];
+    }
+}
+
+/*
+ * sub_5adc: locate "UMD_AUTH.DAT" in the root directory, read its first 128
+ * bytes and, when the record is tagged (byte 5 == 'Y'), subtract the stored
+ * 24-bit authentication offset from the layer-0 sector count (0x1424, clamped to
+ * -1) and the running end (0x1428), and record the offset via sub_5d40. An
+ * untagged record resets that offset to 0. Returns 0 (or the read/devctl error,
+ * or SCE_ERROR_ERRNO_FILE_NOT_FOUND when the file is absent).
+ */
+static s32 umd9660_sub_5adc(const char *dev, s32 useDevctl) __attribute__((noinline));
+static s32 umd9660_sub_5adc(const char *dev, s32 useDevctl)
+{
+    char name[32];
+    Umd9660ReadCmd cmd;
+    s32 off = 0;
+    s32 ret;
+    u8 *buf;
+    u8 *rec;
+
+    for (;;) {
+        rec = (u8 *)g_umd9660.dvdBuf2 + off;
+        if (rec[0] == 0)
+            return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+        if (rec[32] >= 32)
+            return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+        memcpy(name, rec + 33, rec[32]);
+        name[rec[32]] = '\0';
+        if (strncmp(name, "UMD_AUTH.DAT;1", rec[32]) == 0 ||
+            strncmp(name, "UMD_AUTH.DAT", rec[32]) == 0)
+            break;
+        off += rec[0];
+    }
+
+    cmd.unk00 = 0;
+    cmd.flags = 240;
+    cmd.lbn = rec[2] | (rec[3] << 8) | (rec[4] << 16) | (rec[5] << 24);
+    cmd.sectors = 1;
+    cmd.bytes = 128;
+    cmd.bytesDup = 0;
+    cmd.unk18 = 0;
+    cmd.unk1c = 128;
+
+    buf = sceKernelAllocHeapMemory(g_umd9660.dvdHeap, 2048);
+    g_umd9660.dvdBufB = buf;
+    if (buf == NULL)
+        return SCE_ERROR_ERRNO_NO_MEMORY;
+
+    if (useDevctl != 0) {
+        ret = sceIoDevctl(dev, 0x1E380C0, &cmd, 36, buf, 128);
+        if (ret != 0) {
+            sceKernelFreeHeapMemory(g_umd9660.dvdHeap, buf);
+            g_umd9660.dvdBufB = NULL;
+            return ret;
+        }
+    } else {
+        ret = umd9660ReadSectors(umd9660GetPool(0), buf, 128, &cmd);
+        if (ret < 0) {
+            sceKernelFreeHeapMemory(g_umd9660.dvdHeap, buf);
+            g_umd9660.dvdBufB = NULL;
+            return ret;
+        }
+    }
+
+    if (buf[5] == 89) {
+        u32 authVal = buf[80] | (buf[81] << 8) | (buf[82] << 16);
+
+        g_umd9660.unk1428 -= (s32)authVal;
+        if ((u32)g_umd9660.unk1424 < authVal)
+            g_umd9660.unk1424 = -1;
+        else
+            g_umd9660.unk1424 -= (s32)authVal;
+        umd9660_sub_5d40((s32)authVal);
+    } else {
+        umd9660_sub_5d40(0);
+    }
+    sceKernelFreeHeapMemory(g_umd9660.dvdHeap, buf);
     return 0;
+}
+
+/*
+ * sub_5228: locate and parse the "CONT_L0.IMG" container. Reads its first three
+ * sectors, decodes the container header flag nibbles (0x1418..0x1420) and the
+ * layer bounds (0x1424/0x1428) from the two 24-bit big-endian size fields, then
+ * compares the 32-byte container signature at sector 3 against the cached one
+ * (0x144c): a mismatch (or a boot-time application type, or a first-entry
+ * container) refreshes the cache and reports *out = 1; otherwise *out = 0.
+ * Returns 0 on success, the read/devctl error, SCE_ERROR_ERRNO_NO_MEMORY,
+ * SCE_ERROR_ERRNO_FILE_NOT_FOUND, or SCE_ERROR_ERRNO_INVALID_ARGUMENT.
+ */
+static s32 umd9660_sub_5228(const char *dev, s32 useDevctl, s32 *out) __attribute__((noinline));
+static s32 umd9660_sub_5228(const char *dev, s32 useDevctl, s32 *out)
+{
+    char name[32];
+    Umd9660ReadCmd cmd;
+    s32 off = 0;
+    s32 ret;
+    u8 *buf;
+    u8 *rec;
+    u32 flags16;
+    s32 flagBit0;
+    u32 val2;
+
+    if (dev == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    for (;;) {
+        rec = (u8 *)g_umd9660.dvdBuf2 + off;
+        if (rec[0] == 0)
+            return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+        if (rec[32] >= 32)
+            return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+        memcpy(name, rec + 33, rec[32]);
+        name[rec[32]] = '\0';
+        if (strncmp(name, "CONT_L0.IMG;1", rec[32]) == 0 ||
+            strncmp(name, "CONT_L0.IMG", rec[32]) == 0)
+            break;
+        off += rec[0];
+    }
+
+    cmd.unk00 = 0;
+    cmd.flags = 240;
+    cmd.lbn = rec[2] | (rec[3] << 8) | (rec[4] << 16) | (rec[5] << 24);
+    cmd.sectors = 3;
+    cmd.bytes = 5120;
+    cmd.bytesDup = 4096;
+    cmd.unk18 = 0;
+    cmd.unk1c = 1024;
+
+    buf = sceKernelAllocHeapMemory(g_umd9660.dvdHeap, 6144);
+    g_umd9660.dvdBufA = buf;
+    if (buf == NULL)
+        return SCE_ERROR_ERRNO_NO_MEMORY;
+
+    if (useDevctl != 0) {
+        ret = sceIoDevctl(dev, 0x1E380C0, &cmd, 36, buf, 5120);
+        if (ret != 0) {
+            sceKernelFreeHeapMemory(g_umd9660.dvdHeap, buf);
+            g_umd9660.dvdBufA = NULL;
+            return ret;
+        }
+    } else {
+        ret = umd9660ReadSectors(umd9660GetPool(0), buf, 5120, &cmd);
+        if (ret < 0) {
+            sceKernelFreeHeapMemory(g_umd9660.dvdHeap, buf);
+            g_umd9660.dvdBufA = NULL;
+            return ret;
+        }
+    }
+
+    g_umd9660.unk1418 = buf[0] & 0xf;
+    g_umd9660.unk1419 = buf[0] >> 4;
+    g_umd9660.unk141A = (buf[2] >> 4) & 1;
+    g_umd9660.unk141C[0] = (buf[2] >> 5) & 3;
+    g_umd9660.unk141B = buf[3];
+
+    flags16 = buf[17] | (buf[18] << 8);
+    flagBit0 = (s32)(flags16 & 1);
+    g_umd9660.unk1420 = 0;
+    if (flags16 & 1)
+        g_umd9660.unk1420 = 4112;
+    if (flags16 & 2)
+        g_umd9660.unk1420 |= 0x4020;
+    if (flags16 & 4)
+        g_umd9660.unk1420 |= 0x2040;
+    if (flags16 & 0x100)
+        g_umd9660.unk1420 |= 0x80;
+
+    val2 = (buf[9] << 16) | (buf[10] << 8) | buf[11];
+    if (g_umd9660.unk141C[0] == 0) {
+        u32 v = val2 + 0xfffd0000u;
+
+        g_umd9660.unk1424 = (s32)v;
+        g_umd9660.unk1428 = (s32)v;
+    } else if (g_umd9660.unk141A == 0) {
+        u32 v = val2 + 0xfffd0000u;
+
+        g_umd9660.unk1424 = (s32)v;
+        g_umd9660.unk1428 = (s32)(v - ((~val2) & 0x00ffffffu) + 1);
+    } else {
+        u32 val1 = (buf[13] << 16) | (buf[14] << 8) | buf[15];
+        u32 v = val1 + 0xfffd0000u;
+
+        g_umd9660.unk1424 = (s32)v;
+        g_umd9660.unk1428 = (s32)(v + (val2 - ((~val1) & 0x00ffffffu)) + 1);
+    }
+
+    if (memcmp(g_umd9660.unk144c, buf + 4096, 32) != 0) {
+        memcpy(g_umd9660.unk144c, buf + 4096, 32);
+        *out = 1;
+        sceKernelFreeHeapMemory(g_umd9660.dvdHeap, buf);
+        return 0;
+    }
+    *out = 0;
+    if (sceKernelApplicationType() != 256 && flagBit0 != 0) {
+        sceKernelFreeHeapMemory(g_umd9660.dvdHeap, buf);
+        return 0;
+    }
+    memcpy(g_umd9660.unk144c, buf + 4096, 32);
+    *out = 1;
+    sceKernelFreeHeapMemory(g_umd9660.dvdHeap, buf);
+    return 0;
+}
+
+/*
+ * sub_5028: dual-layer mount worker for the DVD-cache path (reached only through
+ * sub_6250). Reads the mounted volume's root-directory extent (its LBA taken
+ * from the PVD root record at dvdBuf1+158) into dvdBuf2, then resolves the
+ * USER_L0 / USER_L1 / CONT_L0 / UMD_AUTH layer layout. A USER_L1.IMG whose base
+ * does not follow layer 0 contiguously is reported through KDebug but not
+ * rejected. Kept non-inline so the callback's call structure matches retail.
+ */
+static s32 umd9660_sub_5028(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl, s32 *arg) __attribute__((noinline));
+static s32 umd9660_sub_5028(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl, s32 *arg)
+{
+    u8 *pvd;
+    s32 ret;
+
+    if (dev == NULL || cmd == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    pvd = (u8 *)g_umd9660.dvdBuf1;
+    cmd->unk00 = 0;
+    cmd->flags = 240;
+    cmd->lbn = pvd[158] | (pvd[159] << 8) | (pvd[160] << 16) | (pvd[161] << 24);
+    cmd->sectors = 1;
+    cmd->bytes = 2048;
+    cmd->bytesDup = 2048;
+    cmd->unk18 = 0;
+    cmd->unk1c = 0;
+    if (useDevctl != 0)
+        ret = sceIoDevctl(dev, 0x1E380C0, cmd, 36, g_umd9660.dvdBuf2, 2048);
+    else
+        ret = umd9660ReadSectors(umd9660GetPool(0), g_umd9660.dvdBuf2, 2048, cmd);
+    if (ret < 0)
+        return ret;
+
+    ret = umd9660_sub_5690();
+    if (ret != 0)
+        return ret;
+
+    if (umd9660_sub_57e4() == 0 &&
+        g_umd9660.unk1434 + g_umd9660.unk1440 != g_umd9660.unk1438) {
+        Kprintf("====================================================\n");
+        Kprintf("========= USER_L1.IMG layout is wrong !! ===========\n");
+        Kprintf("========= LBA L0=[0x%x], LBA L1=[0x%x] ===========\n",
+                g_umd9660.unk1434, g_umd9660.unk1438);
+        Kprintf("====================================================\n");
+    }
+
+    g_umd9660.unk1424 = g_umd9660.unk1434 + g_umd9660.unk1440 - 1;
+    ret = umd9660_sub_5228(dev, useDevctl, arg);
+    if (ret != 0)
+        return ret;
+
+    ret = umd9660_sub_5adc(dev, useDevctl);
+    if (ret == (s32)SCE_ERROR_ERRNO_FILE_NOT_FOUND) {
+        umd9660_sub_5d40(0);
+        return 0;
+    }
+    return ret;
 }
 
 /*
