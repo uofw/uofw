@@ -2630,9 +2630,77 @@ s32 sceUmdManLPNNegateWakeup(void)
     return 0;
 }
 
-// 0x7f2c  0x7bd87f0c  TODO: reverse
-s32 sceUmdManGetPowerStat(void)
+/*
+ * 0x7f2c  0x7BD87F0C - query the drive power state with an ATAPI GET EVENT
+ * STATUS NOTIFICATION (allocation length 8) and cache the decoded power-mode
+ * bitmask in the drive context at +4. The command is retried under a 10-second
+ * alarm; a fired timer soft-resets the drive and re-arms rather than aborting,
+ * a busy status (0x8021100F) issues a REQUEST SENSE, and the status byte
+ * (response byte 5) is mapped differently for UMD and DVD media.
+ */
+s32 sceUmdManGetPowerStat(s32 arg)
 {
+    void *drive;
+    u8 cdb[16];
+    u8 buf[8];
+    SceUID alarmId;
+    s32 ret;
+    s32 status;
+    s32 mapped;
+
+    if (arg != 0)
+        return 0x80010013;
+    drive = sceUmdManGetUmdDrive(0);
+    if (drive == NULL)
+        return 0x80010016;
+
+    cdb[0] = 8;
+    cdb[1] = 0;
+    cdb[2] = 4;
+    cdb[3] = 1;
+    alarmId = sceUmdManSetAlarm(10000000);
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            sceAtaDoSoftResetBit();
+            alarmId = sceUmdManSetAlarm(10000000);
+        }
+        ret = sceUmdExecGetEventStatusCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F) {
+            sceKernelDelayThread(5000);
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        }
+        sceKernelDelayThread(50000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+
+    status = buf[5];
+    if (sceAtaIsDvdDrive() != 0) {
+        switch (status) {
+        case 1:  mapped = 1;   break;
+        case 2:  mapped = 8;   break;
+        case 3:  mapped = 64;  break;
+        case 4:  mapped = 256; break;
+        default: return 0x80010016;
+        }
+    } else {
+        switch (status) {
+        case 1:  mapped = 1;   break;
+        case 2:  mapped = 8;   break;
+        case 3:  mapped = 64;  break;
+        case 4:  mapped = 256; break;
+        case 5:  mapped = 2;   break;
+        case 6:  mapped = 8;   break;
+        case 7:  mapped = 16;  break;
+        case 8:  mapped = 32;  break;
+        case 9:  mapped = 64;  break;
+        case 10: mapped = 64;  break;
+        default: return 0x80010016;
+        }
+    }
+    *(s32 *)((u8 *)drive + 4) = mapped;
     return 0;
 }
 
