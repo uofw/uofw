@@ -97,7 +97,7 @@ s32 sceDisplay_driver_8475E040(void);
 SceSysEventHandler g_displaySysEvent = {
     .size = sizeof(SceSysEventHandler),
     .name = "SceDisplay",
-    .typeMask = 0x00FFFF00, /* TODO: confirm mask (suspend + resume events). */
+    .typeMask = 0x00FFFF00, /* the power/suspend/resume event range */
     .handler = displaySysEventHandler,
     .gp = 0,
     .busy = SCE_FALSE,
@@ -800,11 +800,8 @@ s32 sceDisplayInit(void)
 }
 
 /* ------------------------------------------------------------------------- */
-/* Init closure - stubbed callees, fleshed out in the following commits. The  */
-/* stubs called for their (ignored) side effects - vblankSetup - are optimised */
-/* away here because they do nothing yet; their sceDisplayInit call sites      */
-/* become verifiable once each real body lands. The address-taken stubs are    */
-/* emitted as-is.                                                             */
+/* The VBLANK machinery and the per-frame display worker set up by            */
+/* sceDisplayInit: interrupt bring-up, the dispatch handlers and the worker.  */
 /* ------------------------------------------------------------------------- */
 
 /*
