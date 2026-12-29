@@ -199,7 +199,9 @@ typedef struct {
  */
 typedef struct {
     s32 discChangeFlag;                     /* 0x0000: UMD9660_DISC_CHANGED while a disc swap is pending */
-    u8 unk0004[0x0c];                       /* 0x0004 */
+    s32 unk0004;                            /* 0x0004 */
+    s32 timeCoeffA;                         /* 0x0008: read-timing fixed-latency coefficient (scratch) */
+    s32 timeCoeffB;                         /* 0x000c: read-timing per-op coefficient (scratch) */
     SceSysmemPartitionInfo partInfo;        /* 0x0010: user-memory bounds (queried in start) */
     u8 unk0020[0x08];                       /* 0x0020 */
     Umd9660Ctx ctx;                         /* 0x0028 */
@@ -227,7 +229,11 @@ typedef struct {
     s32 unk1434;                            /* 0x1434 (export 887C3193): layer-0 base LBA */
     s32 unk1438;                            /* 0x1438 (export C0933C16): layer-1 base LBA */
     s32 unk143C;                            /* 0x143C (export 56D806DD) */
-    u8 unk1440[0x1480 - 0x1440];            /* 0x1440 */
+    u8 unk1440[0x1470 - 0x1440];            /* 0x1440 */
+    s32 unk1470;                            /* 0x1470: read-timing scratch (sector count) */
+    s32 unk1474;                            /* 0x1474: read-timing drive state (0 / 2) */
+    s32 unk1478;                            /* 0x1478: read-timing flag */
+    s32 unk147C;                            /* 0x147c: previous read-end LBA (seek model) */
     s32 lastReadTimeLo;                     /* 0x1480: sceKernelGetSystemTimeWide low word */
     s32 lastReadTimeHi;                     /* 0x1484: sceKernelGetSystemTimeWide high word */
     s32 unk1488;                            /* 0x1488 */
@@ -285,6 +291,9 @@ static s32 umd9660_sub_4c10(SceIoIob *iob);
 static s32 umd9660_sub_4d98(void);
 static s32 umd9660_sub_59ec(void);
 static s32 umd9660_sub_6c2c(void);
+/* C3 read-ahead cache-directory and read-timing model (callees of sub_5d4c). */
+static s32 umd9660_sub_70b0(u32 start, u32 len, u32 *alignedStart, u32 *alignedEnd);
+static s32 umd9660_sub_70e8(u32 blockEnd, s32 ring);
 static int umd9660OpenFile(SceIoIob *iob, char *path, int flags, Umd9660Pool *unit);
 static SceSSize umd9660ReadFile(SceIoIob *iob, Umd9660File *handle, void *buf, SceSize size);
 static s32 umd9660ReadStackHandler(void *args);                 /* @0x147c */
@@ -562,11 +571,300 @@ static s32 umd9660_sub_3cac(Umd9660Pool *unit, Umd9660RecoverCmd *rc)
     return result;
 }
 
-/* sub_5d4c: read-ahead contiguity probe (stubbed until the C3 leaf pass). */
-static s32 umd9660_sub_5d4c(u32 lbn, s32 sectors, s32 flagA, s32 flagB, s32 *out0, s32 *out1)
+/*
+ * sub_6dbc: hand the prefetch sizer the elapsed time (lo/hi words) since the
+ * previous read, so the read-ahead window can be scaled by how long the drive
+ * sat idle (consumed by sub_70e8 / sub_7118).
+ */
+static void umd9660_sub_6dbc(s32 gapLo, s32 gapHi)
 {
-    (void)lbn; (void)sectors; (void)flagA; (void)flagB; (void)out0; (void)out1;
+    g_umd9660.prefetchBase = gapLo;         /* 0x14a0 */
+    g_umd9660.prefetchCount = gapHi;        /* 0x14a4 */
+}
+
+/*
+ * sub_6b38: classify the seek from the previous read-end LBA (unk147C) to the
+ * requested range and return the seek distance in sectors; *zone receives a
+ * head-zone/direction code (0..3) that selects the per-zone timing coefficients.
+ * 0x6c0bf is the last LBA of layer 0 on a dual-layer disc, so a seek that spans
+ * it is measured as the sum of the two single-layer legs.
+ */
+static s32 umd9660_sub_6b38(u32 lbn, u32 prevEnd, s32 *zone)
+{
+    u32 cur = lbn;
+    u32 last = (u32)g_umd9660.unk147C;
+    u32 pos = (u32)g_umd9660.unk1388;
+    u32 a, b;
+
+    *zone = 0;
+    if (last < cur) {
+        if (0x6c0bfu < cur) {
+            if (0x6c0beu < prevEnd) {
+                *zone = 2;
+                return (s32)(cur - prevEnd);
+            }
+            *zone = (0x6c0bfu < pos) ? 2 : 3;
+            a = 0x6c0bfu - last;
+            b = cur - 0x6c0bfu;
+            return (s32)(a < b ? b - a : a - b);
+        }
+        return (s32)(cur - prevEnd);
+    }
+    if (!(0x6c0bfu < prevEnd)) {
+        *zone = 2;
+        return (s32)(prevEnd - cur);
+    }
+    if (0x6c0beu < cur) {
+        *zone = 2;
+        return (s32)(prevEnd - cur);
+    }
+    *zone = (0x6c0bfu < pos) ? 1 : 0;
+    a = 0x6c0bfu - cur;
+    b = prevEnd - 0x6c0bfu;
+    return (s32)(a < b ? b - a : a - b);
+}
+
+/*
+ * Scan one cache-directory ring (from its current index, wrapping) for the run
+ * of `count` 16-sector blocks starting at `base`. Returns non-zero when every
+ * block of the run is present; outNext/outRemain report the next block address
+ * still needed and how many blocks of the run remain. Retail inlines this scan
+ * once per ring; it is factored here into one helper.
+ */
+static s32 umd9660FindCachedRun(const Umd9660CacheBlock *blocks, s32 cap, s32 counter,
+                                u32 base, s32 count, s32 *outNext, s32 *outRemain)
+{
+    s32 idx = counter;
+    s32 iter;
+    s32 matches = 0;
+
+    for (iter = 0; iter < 9; iter++) {
+        if (idx >= cap)
+            idx = 0;
+        if (blocks[idx].valid == 1) {
+            if (blocks[idx].addr == base) {
+                matches++;
+                if (count == matches)
+                    return 1;
+            } else if (matches != 0) {
+                matches = 0;
+            }
+            *outNext = (s32)(base + (u32)(matches * 16));
+            *outRemain = count - matches;
+        }
+        idx++;
+    }
+    return (count == matches) ? 1 : 0;
+}
+
+/*
+ * sub_6dd0: look the requested block run up in one of the two cache rings.
+ * A non-zero `ring` selects the small ring (blocksB[8]); zero selects the large
+ * ring (blocksA[232]).
+ */
+static s32 umd9660_sub_6dd0(u32 base, s32 count, s32 ring, s32 *outNext, s32 *outRemain)
+{
+    if (ring != 0)
+        return umd9660FindCachedRun(g_umd9660.blocksB, 8, g_umd9660.blockCountB,
+                                    base, count, outNext, outRemain);
+    return umd9660FindCachedRun(g_umd9660.blocksA, 232, g_umd9660.blockCountA,
+                                base, count, outNext, outRemain);
+}
+
+/*
+ * sub_62b8: mechanical read-timing model for a seek + read. Stubbed until the
+ * C3 timing pass (COMMIT 5); sub_5d4c already drives it.
+ */
+static s32 umd9660_sub_62b8(u32 lbn, s32 sectors, s32 arg2, s32 arg3, s32 arg4, s32 arg5)
+{
+    (void)lbn; (void)sectors; (void)arg2; (void)arg3; (void)arg4; (void)arg5;
     return 0;
+}
+
+/*
+ * sub_6794: mechanical read-timing model for a sequential read-ahead. Stubbed
+ * until the C3 timing pass (COMMIT 5); sub_5d4c already drives it.
+ */
+static s32 umd9660_sub_6794(u32 lbn, s32 sectors, s32 arg2, s32 arg3, s32 arg4)
+{
+    (void)lbn; (void)sectors; (void)arg2; (void)arg3; (void)arg4;
+    return 0;
+}
+
+/*
+ * sub_6c80: probe the cache rings for the byte range [start, start+len). With
+ * `gate` non-zero the probe is skipped (returns 0). The range is split into
+ * 16-aligned blocks; if they are all present in ring `ring` the function returns
+ * 1 (and, for the large ring, sizes a follow-on prefetch at the aligned end).
+ * Otherwise it re-probes the large ring, reporting the miss through outA/outB.
+ */
+static s32 umd9660_sub_6c80(u32 start, s32 len, s32 gate, s32 ring, s32 *outA, s32 *outB)
+{
+    u32 alignedStart;
+    u32 alignedEnd;
+    s32 count;
+
+    if (gate != 0)
+        return 0;
+    count = umd9660_sub_70b0(start, (u32)len, &alignedStart, &alignedEnd);
+    if (umd9660_sub_6dd0(alignedStart, count, ring, (s32 *)&alignedEnd, outB) != 0) {
+        if (ring == 0)
+            umd9660_sub_70e8(alignedEnd, 0);
+        return 1;
+    }
+    return umd9660_sub_6dd0(alignedStart, 0, 0, outA, outB) != 0;
+}
+
+/*
+ * sub_5d4c: read-ahead + UMD read-timing orchestrator. From how the requested
+ * range relates to the previous read (unk1388 = last read-end LBA) it decides
+ * whether the access is sequential, measures the elapsed time since the last
+ * read, drives the mechanical read-timing model (sub_62b8 seek+read, or sub_6794
+ * sequential read-ahead), and records the new drive state. Returns the
+ * "fully cached" flag produced by the ring probe (sub_6c80).
+ *
+ * Transcribed goto-faithfully from retail: the control flow is a dense state
+ * machine, and the labels mirror the retail basic blocks (L_xxxx = offset xxxx).
+ */
+static s32 umd9660_sub_5d4c(u32 lbn, s32 sectors, s32 mode, s32 flag, s32 *out0, s32 *out1)
+{
+    s32 s3 = 0;                 /* ring-probe result (return value) */
+    s32 s5 = 0;                 /* sequential-access flag */
+    s32 s0 = mode;              /* reused: 0, or seek distance, or lbn+sectors */
+    s32 zone = 0;               /* head-zone/direction code from sub_6b38 */
+    s32 timeLo = 0;
+    s32 timeHi = 0;
+    s32 a3arg = 0;              /* timing-model zone argument */
+    u32 a1v = 0;
+    u32 pos = 0;
+    s64 t;
+
+    if (mode == 0)
+        goto L_5fec;
+
+L_5d94:
+    a1v = (u32)g_umd9660.unk1388;
+    if ((((flag & 2) | s3) == 0) && (sectors < 65)) {
+        u32 dist = (lbn < a1v) ? (a1v - lbn) : (lbn - a1v);
+        if ((u32)((u32)sectors + dist) < 65u) {
+            if (a1v != 0)
+                s5 = (lbn >= a1v) ? 1 : 0;
+        }
+    }
+    if (((s0 == 0 ? 1 : 0) & s3) == 0)
+        goto L_5fd0;
+    s0 = 0;
+
+L_5de8:
+    t = sceKernelGetSystemTimeWide();
+    timeLo = (s32)(u32)t;
+    timeHi = (s32)(u32)((u64)t >> 32);
+    {
+        s32 prevLo = g_umd9660.unk1490;
+        s32 prevHi = g_umd9660.unk1494;
+        g_umd9660.unk1488 = timeLo;
+        g_umd9660.unk148C = timeHi;
+        if ((prevLo | prevHi) != 0)
+            goto L_5fa4;
+    }
+    pos = (u32)g_umd9660.unk1388;
+
+L_5e28:
+    if (lbn == pos)
+        goto L_5f84;
+    if (lbn >= pos)
+        goto L_5e44;
+    if ((lbn >> 4) == (pos >> 4))
+        goto L_5f74;
+
+L_5e44:
+    if (s3 != 0)
+        goto L_5f60;
+    if (s5 != 0)
+        goto L_5f2c;
+    {
+        u32 a0v = (u32)g_umd9660.unk1388;
+        if (lbn < a0v) {
+            if ((lbn >> 4) == (a0v >> 4))
+                goto L_5f30;
+        } else if (a0v < lbn) {
+            if ((lbn & 0xfffffff0u) == (a0v >> 4))
+                goto L_5f2c;
+        }
+    }
+    goto L_5e90;
+
+L_5f84:
+    if ((s3 | s5) != 0)
+        goto L_5f60;
+    a3arg = 1;
+    goto L_5ea0;
+
+L_5e90:
+    a3arg = 3;
+
+L_5ea0:
+    umd9660_sub_62b8(lbn, sectors, s0, a3arg, zone, flag);
+    s0 = (s32)(lbn + (u32)sectors);
+
+L_5eac:
+    t = sceKernelGetSystemTimeWide();
+    timeLo = (s32)(u32)t;
+    timeHi = (s32)(u32)((u64)t >> 32);
+    g_umd9660.unk1470 = sectors;
+    g_umd9660.unk1490 = timeLo;
+    g_umd9660.unk1494 = timeHi;
+    g_umd9660.unk1388 = s0;
+    if (s3 != 0) {
+        g_umd9660.unk1478 = flag | (s32)0xf0000000u;
+        return s3;
+    }
+    g_umd9660.unk1478 = flag;
+    g_umd9660.unk147C = (s32)(s0 + g_umd9660.unk1D10);
+    return s3;
+
+L_5f2c:
+L_5f30:
+    a3arg = 2;
+    goto L_5f3c;
+
+L_5f60:
+    a3arg = 1;
+
+L_5f3c:
+    umd9660_sub_6794(lbn, sectors, s0, a3arg, zone);
+    {
+        s32 cond = (s3 == 0 ? 1 : 0) & s5;
+        s0 = (s32)(lbn + (u32)sectors);
+        if (cond == 0)
+            goto L_5eac;
+    }
+    s5 = s0 + 128;
+    g_umd9660.unk147C = s5;
+    goto L_5eac;
+
+L_5f74:
+    if ((s3 | s5) == 0)
+        goto L_5e90;
+    goto L_5f60;
+
+L_5fa4:
+    {
+        s32 prevLo = g_umd9660.unk1490;
+        s32 prevHi = g_umd9660.unk1494;
+        s32 borrow = ((u32)timeLo < (u32)prevLo) ? 1 : 0;
+        umd9660_sub_6dbc(timeLo - prevLo, (timeHi - prevHi) - borrow);
+    }
+    pos = (u32)g_umd9660.unk1388;
+    goto L_5e28;
+
+L_5fd0:
+    s0 = umd9660_sub_6b38(lbn, (u32)g_umd9660.unk147C, &zone);
+    goto L_5de8;
+
+L_5fec:
+    s3 = (umd9660_sub_6c80(lbn, sectors, mode, flag, out0, out1) != 0);
+    goto L_5d94;
 }
 
 /*
