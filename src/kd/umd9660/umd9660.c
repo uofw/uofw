@@ -2923,9 +2923,34 @@ static int umd9660DrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, Sce
 /* Exported driver API (sceUmd9660_driver_*, Sony-unnamed NIDs)              */
 /* ========================================================================= */
 
+/*
+ * Export 12A69916 (@0x44f4): validated entry point to the raw sector read.
+ * Rejects a NULL unit, buffer or command block, then reads with the byte count
+ * taken from the command block itself (cmd->bytes at +0x10).
+ */
+s32 sceUmd9660_driver_12A69916(Umd9660Pool *unit, void *buf, Umd9660ReadCmd *cmd)
+{
+    if (unit == NULL || buf == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (cmd == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    return umd9660ReadSectors(unit, buf, cmd->bytes, cmd);
+}
+
+/*
+ * Export 393951B3 (@0x4538): validated entry point to the raw sector read with
+ * an explicit byte count. Rejects a NULL unit, buffer or command block.
+ */
+s32 sceUmd9660_driver_393951B3(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd)
+{
+    if (unit == NULL || buf == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (cmd == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    return umd9660ReadSectors(unit, buf, bytes, cmd);
+}
+
 /* TODO: reverse (clusters C2..C6). */
-s32 sceUmd9660_driver_12A69916(void) { return 0; }
-s32 sceUmd9660_driver_393951B3(void) { return 0; }
 s32 sceUmd9660_driver_3CC9CE54(void) { return 0; }
 static s32 umd9660_sub_61ac(void) { return g_umd9660.unk1420; }
 static u8  umd9660_sub_61c4(void) { return g_umd9660.unk1418; }
