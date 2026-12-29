@@ -921,10 +921,55 @@ s32 sceUmdManSetDisableReadAhead(void *drive)
     return 0;
 }
 
-// 0x49ec  0x32fb5bb9  TODO: reverse
-s32 sceUmdManValidateUMD(void)
+/* 0x2f48 - SPK entry match predicate. An entry matches the request only if
+ * its key1 is negative (a wildcard-flagged entry) and the bitwise-OR of the
+ * two request words equals the entry key0. */
+static s32
+umdManSpkMatchKey(u32 key0, s32 key1, u32 arg0, u32 arg1)
 {
+    if (key1 >= 0)
+        return 0;
+    return ((arg0 | arg1) == key0) ? 1 : 0;
+}
+
+/* 0x2e1c - scan the SPK context's stride-24 entry table ('count' entries,
+ * the first 16 bytes past 'table') for one that matches the request; return 1
+ * on the first match, 0 if none. */
+static s32
+umdManSpkMatchReq(u32 *table, s32 count, u32 arg0, u32 arg1)
+{
+    u32 *entry = table + 4;             /* +0x10 */
+    s32  i;
+
+    for (i = 0; i < count; i++, entry += 6) {   /* stride 0x18 */
+        if (umdManSpkMatchKey(entry[0], (s32)entry[1], arg0, arg1) == 1)
+            return 1;
+    }
     return 0;
+}
+
+/* 0x2904 - validate a request against the live SPK context: the OR of the two
+ * request words must match a wildcard entry in the context table. */
+static s32
+umdManSpkValidateReq(u32 arg0, u32 arg1)
+{
+    return (umdManSpkMatchReq(g_spkCtx + 6, (s32)g_spkCtx[3], arg0, arg1) == 1)
+               ? 1 : 0;
+}
+
+/* 0x49ec  0x32FB5BB9 - validate a UMD media request. DVD media is always
+ * accepted; otherwise require present media and a request that matches the
+ * SPK context. The first argument is ignored (as in retail). */
+s32 sceUmdManValidateUMD(s32 unused, u32 *req)
+{
+    (void)unused;
+    if (req == NULL)
+        return 0x80010016;
+    if (sceAtaIsDvdDrive() != 0)
+        return 1;
+    if (sceUmdManMediaPresent() == 0)
+        return 0;
+    return umdManSpkValidateReq(req[1], req[2]);
 }
 
 /* 0x4b20  0x40BE225B - return the last recorded error status word */
