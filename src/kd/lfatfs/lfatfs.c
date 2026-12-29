@@ -26,6 +26,7 @@
 #include <lowio_nand.h>
 #include <lowio_sysreg.h>
 #include <modulemgr_init.h>
+#include <rtc.h>
 #include <sysmem_kdebug.h>
 #include <sysmem_sysclib.h>
 #include <threadman_kernel.h>
@@ -2375,7 +2376,487 @@ static SceSSize lfatfsDrvRead(SceIoIob *iob, void *data, SceSize size)
     sceKernelPowerUnlockForUser(0);
     return ret;
 }
-static SceSSize lfatfsDrvWrite(SceIoIob *iob, const void *data, SceSize size) { (void)iob; (void)data; (void)size; return 0; }
+/*
+ * 0x7968 : write count bytes at byteOffset into the FAT that starts at
+ * fatSector - the write counterpart of lfatfsReadFat. With 512-byte sectors
+ * the bytes go through the single-sector FAT cache (marking it dirty so the
+ * next flush writes it back to every copy); larger device sectors are written
+ * straight through lfatfsWriteRange.
+ */
+static int lfatfsWriteFat(LfatfsUnit *unit, int fatSector, int byteOffset, const void *src, int count)
+{
+    int sector, off, n, ret;
+
+    if (unit->bytesPerSector != 512)
+        return lfatfsWriteRange(unit, (fatSector << unit->sectorShift) + byteOffset, src, count);
+
+    sector = fatSector + (byteOffset >> 9);
+    if (count <= 0)
+        return count;
+    off = byteOffset & 0x1ff;
+    while (count > 0) {
+        n = 512 - off;
+        if (count < n)
+            n = count;
+        ret = lfatfsLoadFatSector(unit, sector);
+        if (ret < 0)
+            return ret;
+        memcpy(&unit->fatCache[off], src, n);
+        unit->flags |= 4;
+        count -= n;
+        src = (const u8 *)src + n;
+        sector++;
+        off = 0;
+    }
+    return 0;
+}
+
+/*
+ * 0x7360 : set the FAT entry for cluster to value, in whichever of FAT12 /
+ * FAT16 the volume uses. FAT12 entries are 12 bits packed two-per-three-bytes,
+ * so the byte that shares a cell with the neighbouring entry is read back and
+ * its nibble preserved. The entry is written to every FAT copy (highest copy
+ * first) when the mirror-all flag is set, otherwise to the single copy
+ * selected by unit->unk50.
+ */
+static int lfatfsWriteFatEntry(LfatfsUnit *unit, int cluster, int value)
+{
+    u8  buf[2];
+    int byteOffset, ret;
+    u32 sector;
+
+    if (unit->fatType == 0xfff) {
+        byteOffset = cluster + (cluster >> 1);
+        ret = lfatfsReadFat(unit, (int)unit->rsvdSecCnt, byteOffset, buf, 2);
+        if (ret < 0)
+            return ret;
+        if (cluster & 1) {
+            buf[0] = (u8)((buf[0] & 0x0f) | ((value & 0x0f) << 4));
+            buf[1] = (u8)(value >> 4);
+        } else {
+            buf[0] = (u8)value;
+            buf[1] = (u8)((buf[1] & 0xf0) | ((value >> 8) & 0x0f));
+        }
+    } else if (unit->fatType == 0xffff) {
+        byteOffset = cluster << 1;
+        buf[0] = (u8)value;
+        buf[1] = (u8)(value >> 8);
+    } else {
+        return -1;
+    }
+
+    if (unit->flags & 8) {
+        sector = unit->rsvdSecCnt + unit->fatSize * (unit->numFats - 1);
+        while (sector >= unit->rsvdSecCnt) {
+            ret = lfatfsWriteFat(unit, (int)sector, byteOffset, buf, 2);
+            if (ret < 0)
+                return ret;
+            sector -= unit->fatSize;
+        }
+        return 0;
+    }
+    sector = unit->rsvdSecCnt + unit->fatSize * unit->unk50;
+    return lfatfsWriteFat(unit, (int)sector, byteOffset, buf, 2);
+}
+
+/*
+ * 0x6020 : set the FAT entry for cluster to value and keep the free-cluster
+ * accounting in step - lower the allocation cursor to a just-touched cluster
+ * and bump the cached free count. Used by the chain-free and
+ * allocation-rollback paths.
+ */
+static int lfatfsSetFatTracked(LfatfsUnit *unit, int cluster, int value)
+{
+    int ret;
+
+    if (cluster < 2 || cluster >= (int)unit->maxCluster)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+    ret = lfatfsWriteFatEntry(unit, cluster, value);
+    if (ret < 0)
+        return ret;
+    if ((u32)cluster < unit->unk60)
+        unit->unk60 = (u32)cluster;
+    if (unit->unk5c != -1)
+        unit->unk5c++;
+    return ret;
+}
+
+/*
+ * 0x5f68 : allocate a free cluster. Scans the FAT from the search cursor for a
+ * zero (free) entry, marks it end-of-chain, advances the cursor past it and
+ * decrements the cached free count. Returns the cluster number, or
+ * SCE_ERROR_ERRNO_DEVICE_NO_FREE_SPACE when the volume is full.
+ */
+static int lfatfsAllocCluster(LfatfsUnit *unit)
+{
+    int cluster, ret;
+
+    for (cluster = (int)unit->unk60; cluster < (int)unit->maxCluster; cluster++) {
+        ret = lfatfsReadFatEntry(unit, cluster);
+        if (ret < 0)
+            return ret;
+        if (ret == 0) {
+            ret = lfatfsWriteFatEntry(unit, cluster, -8);   /* 0xfffffff8 : EOC */
+            if (ret < 0)
+                return ret;
+            unit->unk60 = (u32)(cluster + 1);
+            if (unit->unk5c != -1)
+                unit->unk5c--;
+            return cluster;
+        }
+    }
+    unit->unk60 = 2;
+    return SCE_ERROR_ERRNO_DEVICE_NO_FREE_SPACE;
+}
+
+/*
+ * 0x5d8c : write count bytes at byteOffset inside a cluster from src - the
+ * write counterpart of lfatfsReadData. cluster 0 is the fixed root-directory
+ * region; a NULL src zero-fills (through lfatfsWriteRange). Whole aligned
+ * device pages are written straight to the block device (lfatfsDevWrite) after
+ * invalidating any buffer-cache entries that overlap them; the misaligned head
+ * and trailing bytes go through lfatfsWriteRange.
+ */
+static int lfatfsWriteDataInner(LfatfsUnit *unit, int cluster, int offset, const void *src, int count)
+{
+    u32 baseSector;
+    int ret;
+
+    if (cluster == 0) {
+        if (offset - 64 < 0)
+            return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        offset -= 64;
+        return lfatfsWriteRange(unit, (int)(unit->rootDirSector << unit->sectorShift) + offset,
+                                src, count);
+    }
+    if ((int)unit->clusterBytes < offset + count)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    baseSector = unit->dataStartSector + (u32)(cluster - 2) * unit->secPerClus;
+
+    if (src == NULL || unit->devPageSize != unit->bytesPerSector
+        || count < (int)unit->clusterBytes || ((u32)src & 3) != 0)
+        return lfatfsWriteRange(unit, (int)(baseSector << unit->sectorShift) + offset, src, count);
+
+    /* aligned fast path: unaligned head through the cache, whole device pages
+       straight to the block device (dropping any cached copies first), trailing
+       bytes through the cache */
+    {
+        u32 mask = unit->bytesPerSector - 1;
+        u32 headMisalign = (u32)offset & mask;
+        int pages, bytes;
+
+        if (headMisalign != 0) {
+            int head = (int)(unit->bytesPerSector - headMisalign);
+            if (count < head)
+                head = count;
+            if (head > 0) {
+                ret = lfatfsWriteRange(unit, (int)(baseSector << unit->sectorShift) + offset,
+                                       src, head);
+                if (ret <= 0)
+                    return ret;
+                count -= ret;
+                baseSector += 1;
+                offset += ret;
+                src = (const u8 *)src + ret;
+            }
+        }
+        pages = count >> unit->devPageShift;
+        if (pages > 0) {
+            LfatfsBuf *b;
+            int endSector = (int)baseSector + pages;
+
+            for (b = g_lfatfsFs.bufList; b != NULL; b = b->next) {
+                if (b->unit == unit && b->sector >= (int)baseSector && b->sector < endSector)
+                    b->sector = -1;
+            }
+            ret = lfatfsDevWrite(unit, src, (int)baseSector, pages);
+            if (ret < 0)
+                return ret;
+            bytes = pages << unit->devPageShift;
+            baseSector += (u32)pages;
+            count -= bytes;
+            offset += bytes;
+            src = (const u8 *)src + bytes;
+        }
+        if (count > 0)
+            return lfatfsWriteRange(unit, (int)(baseSector << unit->sectorShift) + offset,
+                                    src, count);
+        return 0;
+    }
+}
+
+/*
+ * 0x74f0 : grow node's cluster chain by one cluster. Allocates a free cluster,
+ * zero-fills it when extending a directory, links it onto the node's current
+ * last cluster and (for directories) grows the stored directory size. On any
+ * failure after allocation the new cluster is released again. dirFlag != 0 is
+ * the directory path. Does not move the node's (currentCluster, clusterOff)
+ * cursor - the next chain walk picks up the freshly linked cluster.
+ */
+static int lfatfsExtendChain(LfatfsNode *node, int dirFlag)
+{
+    LfatfsUnit *unit = node->unit;
+    int newCluster, ret;
+
+    if (dirFlag && node->startCluster == 0)
+        return SCE_ERROR_ERRNO_DEVICE_NO_FREE_SPACE;
+
+    newCluster = lfatfsAllocCluster(unit);
+    if (newCluster < 0)
+        return newCluster;
+
+    if (dirFlag) {
+        ret = lfatfsWriteDataInner(unit, newCluster, 0, NULL, (int)unit->clusterBytes);
+        if (ret < 0) {
+            lfatfsSetFatTracked(unit, newCluster, 0);
+            return ret;
+        }
+    }
+    ret = lfatfsWriteFatEntry(unit, node->currentCluster, newCluster);
+    if (ret < 0) {
+        lfatfsSetFatTracked(unit, newCluster, newCluster);
+        return ret;
+    }
+    if (dirFlag)
+        node->fileSize += unit->clusterBytes;
+    return 0;
+}
+
+/*
+ * 0x6660 : write size bytes from data at the node's current position, crossing
+ * and extending cluster boundaries as needed, and advance the handle. Returns
+ * the number of bytes written, or a negative error. dirFlag != 0 is the
+ * directory path: the root directory (startCluster == 0) writes 32-byte entries
+ * straight into the fixed root-directory region, whose synthetic first two
+ * entries (the leading 64 bytes) are off limits.
+ */
+static int lfatfsWriteData(LfatfsNode *node, const void *data, int size, int dirFlag)
+{
+    LfatfsUnit *unit = node->unit;
+    int written = 0;
+    int chunk, ret;
+
+    while (size > 0) {
+        if (dirFlag && node->startCluster == 0) {
+            chunk = (int)(node->fileSize + 64 - node->position);
+            if (chunk > size)
+                chunk = size;
+            if (chunk <= 0)
+                break;
+            if (chunk != 32)
+                return SCE_ERROR_ERRNO_IO_ERROR;
+            if (node->position < 64)
+                return SCE_ERROR_ERRNO_IO_ERROR;
+            ret = lfatfsWriteDataInner(unit, 0, (int)node->position, data, 32);
+            if (ret < 0)
+                return ret;
+        } else {
+            if (lfatfsChainWalk(node, dirFlag) < 0) {
+                ret = lfatfsExtendChain(node, dirFlag);
+                if (ret < 0)
+                    return ret;
+            }
+            chunk = (int)(unit->clusterBytes - node->clusterOff);
+            if (chunk > size)
+                chunk = size;
+            ret = lfatfsWriteDataInner(unit, node->currentCluster, (int)node->clusterOff, data, chunk);
+            if (ret < 0)
+                return ret;
+            node->clusterOff += (u32)chunk;
+        }
+        size -= chunk;
+        written += chunk;
+        data = (const u8 *)data + chunk;
+        node->position += (u32)chunk;
+    }
+    return written;
+}
+
+/*
+ * Fill a FAT 16-bit date / time pair from the current clock (the
+ * sceRtcGetCurrentClock part of 0x5c08, folded into the entry write of 0x6fd4).
+ * On clock failure the entry gets the FAT epoch (1980-01-01 00:00:00); the year
+ * is clamped into the 1980..2107 the format can represent.
+ */
+static void lfatfsFatNow(u16 *fatDate, u16 *fatTime)
+{
+    pspTime t;
+
+    if (sceRtcGetCurrentClock(&t, 0) < 0) {
+        *fatDate = (u16)((0 << 9) | (1 << 5) | 1);   /* 1980-01-01 */
+        *fatTime = 0;
+        return;
+    }
+    if ((u32)(t.year - 1980) >= 128)
+        t.year = 1980;
+    *fatDate = (u16)(((t.year - 1980) << 9) | (t.month << 5) | t.day);
+    *fatTime = (u16)((t.hour << 11) | (t.minutes << 5) | (t.seconds >> 1));
+}
+
+/*
+ * 0x6fd4 : write node's directory entry back to its slot in the parent
+ * directory. The on-disk entry is re-read, its size and last-write timestamp
+ * refreshed, and - when cluster >= 0 - its first-cluster fields set from
+ * cluster, then the 32-byte entry is written back. cluster < 0 leaves the
+ * stored first cluster untouched.
+ */
+static int lfatfsNodeFlush(LfatfsNode *node, int cluster)
+{
+    LfatfsUnit *unit = node->unit;
+    u8  entry[32];
+    u16 fatDate, fatTime;
+    int ret;
+
+    ret = lfatfsReadData(unit, (int)node->entryCluster, (int)node->entryOffset, entry, 32);
+    if (ret < 0)
+        return ret;
+
+    entry[28] = (u8)node->fileSize;
+    entry[29] = (u8)(node->fileSize >> 8);
+    entry[30] = (u8)(node->fileSize >> 16);
+    entry[31] = (u8)(node->fileSize >> 24);
+
+    lfatfsFatNow(&fatDate, &fatTime);
+    entry[22] = (u8)fatTime;
+    entry[23] = (u8)(fatTime >> 8);
+    entry[24] = (u8)fatDate;
+    entry[25] = (u8)(fatDate >> 8);
+
+    if (cluster >= 0) {
+        entry[20] = (u8)((u32)cluster >> 16);
+        entry[21] = (u8)((u32)cluster >> 24);
+        entry[26] = (u8)cluster;
+        entry[27] = (u8)((u32)cluster >> 8);
+    }
+
+    ret = lfatfsWriteDataInner(unit, (int)node->entryCluster, (int)node->entryOffset, entry, 32);
+    return ret < 0 ? ret : 0;
+}
+
+/* arguments handed to the write worker through sceKernelExtendKernelStack */
+typedef struct {
+    SceIoIob   *iob;    /* +0x00 */
+    const void *data;   /* +0x04 */
+    int         size;   /* +0x08 */
+} LfatfsWriteArg;
+
+/*
+ * 0x4080 : write size bytes of data to an open file at its current position.
+ * Refuses a read-only file, allocates a first cluster for an empty file, writes
+ * the data, grows the stored size, and persists the directory entry -
+ * immediately on a write-through volume (also rewriting the cached
+ * free-cluster record into its reserved slot), otherwise just marking the node
+ * dirty for a later flush. Returns the number of bytes written.
+ */
+static int lfatfsWriteReal(SceIoIob *iob, const void *data, int size)
+{
+    LfatfsNode *node = (LfatfsNode *)iob->i_private;
+    LfatfsUnit *unit = node->unit;
+    int newCluster = 0;
+    int n, ret;
+
+    if (size <= 0)
+        return 0;
+    if (node->dirEntry[0x0b] & 0x1)
+        return SCE_ERROR_ERRNO_OPERATION_NOT_PERMITTED;
+
+    if (node->startCluster == 0) {
+        newCluster = lfatfsAllocCluster(unit);
+        if (newCluster < 0)
+            return newCluster;
+        node->startCluster = (u32)newCluster;
+        node->currentCluster = newCluster;
+    }
+
+    n = lfatfsWriteData(node, data, size, 0);
+    if (n < 0)
+        return n;
+    if (node->position > node->fileSize)
+        node->fileSize = node->position;
+
+    if (unit->flags & 0x10) {
+        ret = lfatfsFlushUnit(unit);
+        if (ret < 0)
+            return ret;
+        if (unit->unk58 != 0) {
+            u32 info[2];
+
+            info[0] = (u32)unit->unk5c;
+            info[1] = unit->unk60;
+            lfatfsWriteRange(unit, (int)(unit->unk58 << unit->sectorShift) + 488, info, 8);
+        }
+        ret = lfatfsNodeFlush(node, newCluster != 0 ? newCluster : -1);
+        if (ret < 0)
+            return ret;
+    } else {
+        if (newCluster != 0) {
+            ret = lfatfsNodeFlush(node, newCluster);
+            if (ret < 0)
+                return ret;
+        }
+        node->reserved50 = 1;
+    }
+    return n;
+}
+
+/* 0x33b0 : unpack the write request and run it on the extended kernel stack */
+static s32 lfatfsWriteWorker(void *argp)
+{
+    LfatfsWriteArg *arg = (LfatfsWriteArg *)argp;
+
+    return lfatfsWriteReal(arg->iob, arg->data, arg->size);
+}
+
+/*
+ * 0x2a64 : gate a mutating operation on the device unit and the caller's I/O
+ * privilege level. Unit 1 (and units above 3) are unrestricted; units 0 and 3
+ * require VSH- or kernel-level access; unit 2 requires kernel level.
+ */
+static int lfatfsCheckWritePerm(SceIoIob *iob)
+{
+    int level;
+
+    if (iob->i_unit == 2) {
+        level = sceIoGetIobUserLevel(iob);
+        return (level == 8) ? 0 : SCE_ERROR_ERRNO_NO_PERM;
+    }
+    if (iob->i_unit >= 3) {
+        if (iob->i_unit != 3)
+            return 0;
+    } else if (iob->i_unit != 0) {
+        return 0;
+    }
+    level = sceIoGetIobUserLevel(iob);
+    return (level == 4 || level == 8) ? 0 : SCE_ERROR_ERRNO_NO_PERM;
+}
+
+/*
+ * 0x1cd4 : write to an open flashfat file. Checks the caller's write
+ * permission, then - like the read path - takes the power lock and driver
+ * mutex and runs the write on an extended kernel stack.
+ */
+static SceSSize lfatfsDrvWrite(SceIoIob *iob, const void *data, SceSize size)
+{
+    LfatfsWriteArg arg;
+    int ret;
+
+    ret = lfatfsCheckWritePerm(iob);
+    if (ret != 0)
+        return ret;
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    arg.iob = iob;
+    arg.data = data;
+    arg.size = (int)size;
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsWriteWorker, &arg);
+    lfatfsFlush();
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
 
 /*
  * 0x30c0 : reposition an open file. The new absolute position is computed from
