@@ -44,6 +44,8 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define SCE_WLAN_ERROR_NO_ETHER_ADDR            0x80410D0E  /* cached MAC not valid yet */
 #define SCE_WLAN_ERROR_NOT_IN_GAMEMODE          0x80410D14  /* not in the GameMode-active state */
 #define SCE_WLAN_ERROR_IN_GAMEMODE              0x80410D82  /* op needs the non-GameMode state */
+#define SCE_WLAN_ERROR_INVALID_ID               0x80410D83  /* id value does not fit the field width */
+#define SCE_WLAN_ERROR_ALREADY_CONFIGURED       0x80410D88  /* one-shot parameter already set */
 #define SCE_WLAN_ERROR_INVALID_PARAM            0x80410003  /* null out-ptr / out-of-range value */
 
 /*
@@ -689,9 +691,18 @@ s32 sceWlanDrv_lib_40B0AA4A(s32 arg0)
     return 0;
 }
 
-s32 sceWlanDrv_lib_8D5F551B(s32 arg0)
+/*
+ * Store a 24-bit identifier into the device context (ctx+0x1D4). The top byte
+ * must be clear; a value that does not fit is rejected.
+ */
+s32 sceWlanDrv_lib_8D5F551B(s32 id)
 {
-    (void)arg0;
+    WlanContext *ctx = g_wlanCtx;
+
+    if ((u32)id & 0xFF000000u)
+        return SCE_WLAN_ERROR_INVALID_ID;
+
+    *(u32 *)((u8 *)ctx + 0x1D4) = (u32)id;
     return 0;
 }
 
@@ -701,27 +712,73 @@ s32 sceWlanDrv_driver_90E5530F(s32 arg0)
     return 0;
 }
 
-s32 sceWlanDrv_driver_7DD3787C(s32 arg0)
+/*
+ * Report the current WLAN state as a small code derived from the context flags:
+ * GameMode (0x800) -> 3, wake-up pending (0x8) -> 2, attached (0x1) -> 4, else 1.
+ */
+s32 sceWlanDrv_driver_7DD3787C(void)
 {
-    (void)arg0;
+    u32 flags = g_wlanCtx->flags;
+
+    if (flags & 0x800)
+        return 3;
+    if (flags & 0x8)
+        return 2;
+    return (flags & 0x1) ? 4 : 1;
+}
+
+/*
+ * Set the one-shot value at ctx+0x1F4 (a positive limit/count). It may be set
+ * only once: a non-positive argument is rejected, and a second set fails.
+ */
+s32 sceWlanDrv_lib_1AE1B369(s32 value)
+{
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+    s32 *slot = (s32 *)((u8 *)ctx + 0x1F4);
+    s32 ret = 0;
+
+    if (value <= 0)
+        ret = SCE_NET_WLAN_ERROR_INVALID_ARG;
+    else if (*slot > 0)
+        ret = SCE_WLAN_ERROR_ALREADY_CONFIGURED;
+    else
+        *slot = value;
+
+    pspSetK1(oldK1);
+    return ret;
+}
+
+/* Clear the one-shot value set by sceWlanDrv_lib_1AE1B369. */
+s32 sceWlanDrv_lib_4ADEA1CF(void)
+{
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+
+    *(s32 *)((u8 *)ctx + 0x1F4) = 0;
+
+    pspSetK1(oldK1);
     return 0;
 }
 
-s32 sceWlanDrv_lib_1AE1B369(s32 arg0)
+/*
+ * Store a 3-byte identifier (e.g. a GameMode group address) into ctx+0x178.
+ * The index argument must be 0, and none of the three bytes may be zero.
+ */
+s32 sceWlanDrv_driver_EDD207B1(s32 index, const u8 *id)
 {
-    (void)arg0;
-    return 0;
-}
+    WlanContext *ctx = g_wlanCtx;
+    u8 *slot;
 
-s32 sceWlanDrv_lib_4ADEA1CF(s32 arg0)
-{
-    (void)arg0;
-    return 0;
-}
+    if (index != 0)
+        return -1;
+    if (id[0] == 0 || id[1] == 0 || id[2] == 0)
+        return (s32)0x80000101;
 
-s32 sceWlanDrv_driver_EDD207B1(s32 arg0)
-{
-    (void)arg0;
+    slot = (u8 *)ctx + 0x178;
+    slot[0] = id[0];
+    slot[1] = id[1];
+    slot[2] = id[2];
     return 0;
 }
 
@@ -895,4 +952,4 @@ s32 sceWlanDrv_driver_53F89D4E(void *) __attribute__((alias("sceWlanDrv_lib_56F4
 s32 sceWlanDrv_driver_A082E6A2(s32) __attribute__((alias("sceWlanDrv_lib_40B0AA4A")));
 s32 sceWlanDrv_driver_561FD176(s32) __attribute__((alias("sceWlanDrv_lib_8D5F551B")));
 s32 sceWlanDrv_driver_1AE1B369(s32) __attribute__((alias("sceWlanDrv_lib_1AE1B369")));
-s32 sceWlanDrv_driver_4ADEA1CF(s32) __attribute__((alias("sceWlanDrv_lib_4ADEA1CF")));
+s32 sceWlanDrv_driver_4ADEA1CF(void) __attribute__((alias("sceWlanDrv_lib_4ADEA1CF")));
