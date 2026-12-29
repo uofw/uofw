@@ -6,6 +6,6 @@ OBJS = usbbus.o
 
 #DEBUG = 1
 
-LIBS = -lThreadManForKernel -lInterruptManagerForKernel
+LIBS = -lThreadManForKernel -lInterruptManagerForKernel -lSysclibForKernel
 
 include $(ROOT_DIR)/lib/build.mak

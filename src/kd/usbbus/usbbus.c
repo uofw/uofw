@@ -20,6 +20,7 @@
 
 #include <common_imp.h>
 #include <interruptman.h>
+#include <sysmem_sysclib.h>
 #include <threadman_kernel.h>
 #include <usbbus.h>
 
@@ -29,10 +30,25 @@ SCE_MODULE_INFO("sceUSB_Driver", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP
 SCE_SDK_VERSION(SDK_VERSION);
 
 /* uOFW note: exact SCE names unknown, values verified from the usb.prx disassembly. */
+#define SCE_ERROR_USB_ALREADY_DONE            0x80243001
 #define SCE_ERROR_USB_INVALID_ARGUMENT        0x80243002
+#define SCE_ERROR_USB_DRIVER_NOT_FOUND        0x80243005
+#define SCE_ERROR_USB_DRIVER_IS_SYSTEM        0x80243006
 #define SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED  0x80243007
 #define SCE_ERROR_USB_WAIT_TIMEOUT            0x80243008
 #define SCE_ERROR_USB_WAIT_CANCELED           0x80243009
+
+/*
+ * A USB driver's interface selector (pspsdk UsbInterface). The public
+ * usbbus.h references "struct UsbInterface *" but only defines the unrelated
+ * "struct UsbInterfaces", so complete the type here. The bus driver reads the
+ * interface number (-1 selects every interface) and the interface count.
+ */
+struct UsbInterface {
+    /* 0x00 */ s32 interfaceNumber;
+    /* 0x04 */ s32 alternateSetting;
+    /* 0x08 */ s32 numInterfaces;
+};
 
 /*
  * The USB bus driver's global control block. A single instance lives in the
@@ -41,7 +57,8 @@ SCE_SDK_VERSION(SDK_VERSION);
  * field keeps the exact offset it has in the retail module.
  */
 typedef struct {
-    u8  reserved_0[0xDC];
+    /* 0x000 */ struct UsbDriver *sysDriverList; /* head of the built-in (system) driver list */
+    u8  reserved_4[0xDC - 0x4];
     /* 0x0DC */ s32 started;                 /* non-zero once the bus driver is started */
     u8  reserved_e0[0xE8 - 0xE0];
     /* 0x0E8 */ s32 unkE8;                    /* USB state word, OR'd by sceUsbGetState */
@@ -54,16 +71,20 @@ typedef struct {
     /* 0x190 */ s32 unk190;                  /* set to 1 at module start */
     u8  reserved_194[0x198 - 0x194];
     /* 0x198 */ s32 unk198;                  /* set to -1 at module start */
-    u8  reserved_19c[0x640 - 0x19c];
-    /* 0x640 */ s32 unk640;                  /* cleared by usbAccReset */
+    u8  reserved_19c[0x244 - 0x19c];
+    /* 0x244 */ const char *gpsDebugName;    /* "USBGpsDebug_Driver" (init data) */
+    u8  reserved_248[0x640 - 0x248];
+    /* 0x640 */ struct UsbDriver *driverList; /* head of the registered driver list */
     /* 0x644 */ s32 accUseHostPower;         /* accessory host-power request flag */
     /* 0x648 */ void *acc648;
     /* 0x64c */ s32 accHostPowerStat;
     /* 0x650 */ s32 accAuthStat;             /* accessory authentication status */
-    u8  reserved_654[0x6c4 - 0x654];
+    u8  reserved_654[0x6bc - 0x654];
+    /* 0x6bc */ s32 gpsDebugFlag;            /* bit0 tracks the GPS-debug driver */
+    u8  reserved_6c0[0x6c4 - 0x6c0];
 } UsbBusCtrl;
 
-static UsbBusCtrl g_ctrl;
+static UsbBusCtrl g_ctrl = { .gpsDebugName = "USBGpsDebug_Driver" };
 
 /* Empty reserved hook invoked at module start (retail: returns 0, no side effects).
    noipa keeps the (otherwise side-effect-free) call from being optimised away so the
@@ -95,7 +116,7 @@ static s32 sub_5eb0(void)
 // Subroutine sub_873c - Address 0x0000873C
 static s32 sub_873c(void)
 {
-    g_ctrl.unk640 = 0;
+    g_ctrl.driverList = NULL;
     return 0;
 }
 
@@ -233,4 +254,142 @@ s32 sceUsbbdAccessoryAuthenticated(void)
     if (g_ctrl.accUseHostPower != 0)
         g_ctrl.accAuthStat = 1;
     return 1;
+}
+
+/* Return the first driver in the list whose name matches, else NULL. */
+// Subroutine sub_811c - Address 0x0000811C
+static struct UsbDriver *usbFindDriver(struct UsbDriver *node, const char *name)
+    __attribute__((noinline));
+static struct UsbDriver *usbFindDriver(struct UsbDriver *node, const char *name)
+{
+    while (node != NULL) {
+        if (strncmp(name, node->name, strlen(node->name)) == 0)
+            return node;
+        node = node->link;
+    }
+    return NULL;
+}
+
+/* Like usbFindDriver, but also report the matching driver's predecessor
+   (NULL when the match is the list head) so the caller can unlink it. */
+// Subroutine sub_817c - Address 0x0000817C
+static struct UsbDriver *usbFindDriverPrev(struct UsbDriver *node,
+                                           struct UsbDriver **prev,
+                                           const char *name) __attribute__((noinline));
+static struct UsbDriver *usbFindDriverPrev(struct UsbDriver *node,
+                                           struct UsbDriver **prev,
+                                           const char *name)
+{
+    *prev = NULL;
+    while (node != NULL) {
+        if (strncmp(name, node->name, strlen(node->name)) == 0)
+            return node;
+        *prev = node;
+        node = node->link;
+    }
+    return NULL;
+}
+
+/* Append drv to the tail of the list headed by head. Returns the node drv was
+   linked after, or NULL if the list was empty (drv becomes the new head). */
+// Subroutine sub_81f0 - Address 0x000081F0
+static struct UsbDriver *usbAppendDriver(struct UsbDriver *head, struct UsbDriver *drv)
+    __attribute__((noinline));
+static struct UsbDriver *usbAppendDriver(struct UsbDriver *head, struct UsbDriver *drv)
+{
+    struct UsbDriver *node;
+
+    if (head == NULL) {
+        drv->link = NULL;
+        return NULL;
+    }
+    node = head;
+    while (node->link != NULL)
+        node = node->link;
+    node->link = drv;
+    drv->link = NULL;
+    return node;
+}
+
+/* Track the GPS-debug driver: set bit 0 of gpsDebugFlag when it registers,
+   clear it when it unregisters. */
+// Subroutine sub_8d60 - Address 0x00008D60
+static void usbSetGpsDebugFlag(const char *name, s32 unregistering)
+    __attribute__((noinline));
+static void usbSetGpsDebugFlag(const char *name, s32 unregistering)
+{
+    if (strncmp(name, g_ctrl.gpsDebugName, strlen(g_ctrl.gpsDebugName)) == 0) {
+        if (unregistering)
+            g_ctrl.gpsDebugFlag &= ~1;
+        else
+            g_ctrl.gpsDebugFlag |= 1;
+    }
+}
+
+// Subroutine sceUsbbdRegister - Address 0x00008224 - Export 0xB1644BE7
+int sceUsbbdRegister(struct UsbDriver *drv)
+{
+    struct UsbInterface *iface;
+    s32 total;
+    int ret;
+
+    if (drv == NULL || drv->name == NULL
+        || drv->start_func == NULL || drv->stop_func == NULL)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+
+    iface = (struct UsbInterface *)drv->intp;
+    if (iface->interfaceNumber < 0)
+        total = iface->numInterfaces;
+    else
+        total = iface->interfaceNumber + iface->numInterfaces;
+    if (total >= 9)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+
+    if (sceKernelWaitSema(g_ctrl.sema, 1, NULL) < 0)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+
+    if (usbFindDriver(g_ctrl.sysDriverList, drv->name) != NULL
+        || usbFindDriver(g_ctrl.driverList, drv->name) != NULL) {
+        ret = SCE_ERROR_USB_ALREADY_DONE;
+    } else {
+        if (usbAppendDriver(g_ctrl.driverList, drv) == NULL)
+            g_ctrl.driverList = drv;
+        usbSetGpsDebugFlag(drv->name, 0);
+        ret = 0;
+    }
+
+    sceKernelSignalSema(g_ctrl.sema, 1);
+    return ret;
+}
+
+// Subroutine sceUsbbdUnregister - Address 0x00008364 - Export 0xC1E2A540
+int sceUsbbdUnregister(struct UsbDriver *drv)
+{
+    struct UsbDriver *prev;
+    struct UsbDriver *found;
+    int ret;
+
+    if (drv == NULL)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+
+    if (sceKernelWaitSema(g_ctrl.sema, 1, NULL) < 0)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+
+    found = usbFindDriverPrev(g_ctrl.driverList, &prev, drv->name);
+    if (found == NULL) {
+        if (usbFindDriver(g_ctrl.sysDriverList, drv->name) != NULL)
+            ret = SCE_ERROR_USB_DRIVER_IS_SYSTEM;
+        else
+            ret = SCE_ERROR_USB_DRIVER_NOT_FOUND;
+    } else {
+        if (prev == NULL)
+            g_ctrl.driverList = found->link;
+        else
+            prev->link = found->link;
+        usbSetGpsDebugFlag(drv->name, 1);
+        ret = 0;
+    }
+
+    sceKernelSignalSema(g_ctrl.sema, 1);
+    return ret;
 }
