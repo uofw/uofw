@@ -34,6 +34,14 @@ SCE_SDK_VERSION(SDK_VERSION);
 extern int sceKernelSendMbx(SceUID mbxId, void *msg);
 
 /*
+ * sceNetIfhandle_driver imports (external library, no uOFW module yet; linked
+ * against a local stub). Named by NID; the pair below register/unregister the
+ * WLAN network interface embedded in the device context.
+ */
+extern s32 sceNetIfhandle_driver_54D1AEA1(void *iface);
+extern s32 sceNetIfhandle_driver_C9344A59(void *iface);
+
+/*
  * uOFW note: value taken from the 6.60 disassembly; no published SCE name.
  * Returned by sceWlanGPRegisterCallback when a GP callback is already set.
  */
@@ -141,9 +149,25 @@ s32 sceWlanDevAttach(void)
     return 0;
 }
 
-s32 sceWlanDevDetach(void)
+/*
+ * Tear down the WLAN network interface. When a device context exists, the
+ * network-interface object embedded at ctx+0x188 is unregistered and its first
+ * word cleared. No status is reported.
+ */
+void sceWlanDevDetach(void)
 {
-    return 0;
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+
+    if (ctx != NULL) {
+        void *iface = (u8 *)ctx + 0x188;
+
+        sceNetIfhandle_driver_54D1AEA1(iface);
+        sceNetIfhandle_driver_C9344A59(iface);
+        *(u32 *)iface = 0;
+    }
+
+    pspSetK1(oldK1);
 }
 
 /*
@@ -1058,7 +1082,7 @@ s32 sceWlanDrv_driver_325F7172(u32 count, u32 base)
 
 s32 sceWlanDrv_driver_A9E6A56D(SceSize args, void *argp) __attribute__((alias("module_start")));
 s32 sceWlanDrv_driver_1C18F5FE(void) __attribute__((alias("sceWlanDevAttach")));
-s32 sceWlanDrv_driver_8DF43D4C(void) __attribute__((alias("sceWlanDevDetach")));
+void sceWlanDrv_driver_8DF43D4C(void) __attribute__((alias("sceWlanDevDetach")));
 s32 sceWlanDrv_driver_0CAB500F(s32, const void *) __attribute__((alias("sceWlanSetWakeUp")));
 s32 sceWlanDrv_driver_58EDD140(s32, const void *) __attribute__((alias("sceWlanSetHostDiscover")));
 s32 sceWlanDrv_driver_C4BCD411(s32, s32) __attribute__((alias("sceWlanDevSetGPIO")));
