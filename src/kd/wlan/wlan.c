@@ -40,6 +40,7 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define SCE_WLAN_ERROR_DEVICE_NOT_READY         0x80410D0C  /* chip powered off / no HW handle */
 #define SCE_WLAN_ERROR_NOT_ATTACHED             0x80410D0D  /* no device context */
 #define SCE_WLAN_ERROR_NO_ETHER_ADDR            0x80410D0E  /* cached MAC not valid yet */
+#define SCE_WLAN_ERROR_NOT_IN_GAMEMODE          0x80410D14  /* not in the GameMode-active state */
 
 /*
  * Wi-Fi device context. Field offsets are verified against the 6.60 retail
@@ -50,8 +51,13 @@ typedef struct {
     u32 flags;              /* 0x000: bit0x200 = MAC cached, bit0x800 = GameMode */
     u8  unk004[0xB4];       /* 0x004 */
     u8  etherAddr[6];       /* 0x0B8: cached Ethernet/MAC address */
-    u8  unk0BE[0xC6];       /* 0x0BE */
-    void *hwDev;            /* 0x184: low-level device handle (status word at +0, bit0 = power on) */
+    u8  unk0BE[0xB2];       /* 0x0BE */
+    SceUID lock;            /* 0x170: device mutex (binary semaphore) */
+    u8  unk174[8];          /* 0x174 */
+    SceUID vpl;             /* 0x17C: packet-buffer memory pool (VPL) */
+    u8  unk180[4];          /* 0x180 */
+    void *hwDev;            /* 0x184: low-level device handle (status word at +0, bit0 = power on;
+                               method pointers in a table, e.g. +0xE0) */
     u8  unk188[0x44];       /* 0x188 */
     s32 gpCallback;         /* 0x1CC: GameMode (GP) receive callback UID, 0 if none */
     s32 switchState;        /* 0x1D0: cached WLAN switch position */
@@ -59,6 +65,22 @@ typedef struct {
 
 /* Global device-context pointer (retail: single relocated global). */
 static WlanContext *g_wlanCtx;
+
+/* ------------------------------------------------------------------------- */
+/* Device-context primitives (small internal helpers, reused widely).        */
+/* ------------------------------------------------------------------------- */
+
+/* Acquire the device mutex. */
+static s32 wlanLock(WlanContext *ctx)
+{
+    return sceKernelWaitSema(ctx->lock, 1, NULL);
+}
+
+/* Release the device mutex. */
+static s32 wlanUnlock(WlanContext *ctx)
+{
+    return sceKernelSignalSema(ctx->lock, 1);
+}
 
 /* ------------------------------------------------------------------------- */
 /* Scaffolding - temporary stub bodies (replaced incrementally).             */
@@ -204,10 +226,52 @@ s32 sceWlanDevIsGameMode(void)
     return (s32)((g_wlanCtx->flags >> 11) & 1);
 }
 
-s32 sceWlanGPPrevEstablishActive(s32 arg0, s32 arg1)
+/*
+ * Worker behind sceWlanGPPrevEstablishActive: under the device lock, and only
+ * while the chip is in the GameMode-active state (flags masked by 0x3800 equal
+ * 0x800), invoke the low-level device method at hwDev+0xE0 with the caller's
+ * argument. A NULL method or a negative HW result is reported as INVALID_ARG.
+ */
+static s32 wlanGPPrevEstablishActiveLocked(WlanContext *ctx, void *arg)
 {
-    (void)arg0; (void)arg1;
-    return 0;
+    void *hw;
+    s32 ret;
+
+    wlanLock(ctx);
+    hw = ctx->hwDev;
+
+    if ((ctx->flags & 0x3800) != 0x800) {
+        ret = SCE_WLAN_ERROR_NOT_IN_GAMEMODE;
+    } else {
+        s32 (*method)(void *, void *) =
+            *(s32 (**)(void *, void *))((u8 *)hw + 0xE0);
+
+        if (method == NULL)
+            ret = SCE_NET_WLAN_ERROR_INVALID_ARG;
+        else {
+            ret = method(hw, arg);
+            if (ret < 0)
+                ret = SCE_NET_WLAN_ERROR_INVALID_ARG;
+        }
+    }
+
+    wlanUnlock(ctx);
+    return ret;
+}
+
+s32 sceWlanGPPrevEstablishActive(void *arg)
+{
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+    s32 ret;
+
+    if (!pspK1PtrOk(arg))
+        ret = SCE_NET_WLAN_ERROR_INVALID_ARG;
+    else
+        ret = wlanGPPrevEstablishActiveLocked(ctx, arg);
+
+    pspSetK1(oldK1);
+    return ret;
 }
 
 s32 sceWlanDrv_lib_6D5C839E(s32 arg0, s32 arg1)
@@ -369,7 +433,7 @@ s32 sceWlanDrv_driver_67645D5F(void *) __attribute__((alias("sceWlanDevGetStateG
 s32 sceWlanDrv_driver_EE744B5C(SceSize, void *) __attribute__((alias("module_stop")));
 s32 sceWlanDrv_driver_0387523A(void) __attribute__((alias("sceWlanDevIsPowerOn")));
 s32 sceWlanDrv_driver_7C0EC2A9(void) __attribute__((alias("sceWlanDevIsGameMode")));
-s32 sceWlanDrv_driver_ED79DCD4(s32, s32) __attribute__((alias("sceWlanGPPrevEstablishActive")));
+s32 sceWlanDrv_driver_ED79DCD4(void *) __attribute__((alias("sceWlanGPPrevEstablishActive")));
 s32 sceWlanDrv_driver_60A078E9(s32, s32) __attribute__((alias("sceWlanDrv_lib_6D5C839E")));
 s32 sceWlanDrv_driver_EEC2F8AB(s32, s32, s32) __attribute__((alias("sceWlanGPSend")));
 s32 sceWlanDrv_driver_04DBA413(s32, s32, s32, s32) __attribute__((alias("sceWlanGPRecv")));
