@@ -820,12 +820,15 @@ static int lfatfsDrvDclose(SceIoIob *iob) { (void)iob; return 0; }
 static int lfatfsDrvDread(SceIoIob *iob, SceIoDirent *dir) { (void)iob; (void)dir; return 0; }
 static int lfatfsDrvGetstat(SceIoIob *iob, char *path, SceIoStat *stat) { (void)iob; (void)path; (void)stat; return 0; }
 static int lfatfsDrvChstat(SceIoIob *iob, char *path, SceIoStat *stat, u32 bits) { (void)iob; (void)path; (void)stat; (void)bits; return 0; }
-static int lfatfsDrvRename(SceIoIob *iob, const char *oldName, const char *newName) { (void)iob; (void)oldName; (void)newName; return 0; }
-static int lfatfsDrvChdir(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
+/* 0x2518 : rename is not supported by the flashfat filesystem. */
+static int lfatfsDrvRename(SceIoIob *iob, const char *oldName, const char *newName) { (void)iob; (void)oldName; (void)newName; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
+/* 0x2524 : chdir is not supported by the flashfat filesystem. */
+static int lfatfsDrvChdir(SceIoIob *iob, char *path) { (void)iob; (void)path; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
 static int lfatfsDrvMount(SceIoIob *iob, const char *blockDev, const char *fs, int mode, void *unk1, int unk2) { (void)iob; (void)blockDev; (void)fs; (void)mode; (void)unk1; (void)unk2; return 0; }
 static int lfatfsDrvUmount(SceIoIob *iob, char *blockDev) { (void)iob; (void)blockDev; return 0; }
 static int lfatfsDrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)dev; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
-static int lfatfsDrvCancel(SceIoIob *iob) { (void)iob; return 0; }
+/* 0x293c : cancel is not supported by the flashfat filesystem. */
+static int lfatfsDrvCancel(SceIoIob *iob) { (void)iob; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
 
 /*
  * Permission gate (retail 0x8f08): user-mode callers below VSH level are denied.
