@@ -71,7 +71,7 @@ static s32 suspendFrameClock(void);
 static s32 programFrameBufToHw(s32 topAddr, s32 width, s32 height, s32 sync, s32 pixelFormat);
 static s32 vblankSetup(void);
 static s32 vblankSubIntrHandler(void);
-static s32 vblankIntrHandler(void);
+static s32 vblankIntrHandler(s32 intrNum);
 static s32 intr50Handler(void);
 static s32 vblankIntrEnable(s32 intrNum, s32 subIntrNum);
 static s32 vblankIntrDisable(s32 intrNum, s32 subIntrNum);
@@ -124,6 +124,19 @@ static SceIntrHandler g_vblankIntrHandlerInfo = {
     sizeof(SceIntrHandler), /* size */
     0x20,                   /* attr */
     &g_vblankIntrCb         /* cb */
+};
+
+/*
+ * 0x00003ACC - the order in which the VBLANK interrupt handler walks the 32
+ * sub-interrupt slots. The GE-sync (0x10..0x13) and callback (0x14..0x17) slots
+ * run ahead of the general-purpose ones so the frame is composited before user
+ * callbacks observe it.
+ */
+static const u8 g_vblankPriority[32] = {
+    0x10, 0x11, 0x12, 0x13, 0x00, 0x01, 0x02, 0x03,
+    0x14, 0x15, 0x16, 0x17, 0x04, 0x05, 0x06, 0x07,
+    0x08, 0x09, 0x0A, 0x0B, 0x18, 0x19, 0x1A, 0x1B,
+    0x0C, 0x0D, 0x0E, 0x0F, 0x1C, 0x1D, 0x1E, 0x1F
 };
 
 /* .bss */
@@ -852,16 +865,45 @@ static s32 vblankIntrResume(s32 intrNum, s32 subIntrNum, s32 state)
     return SCE_ERROR_OK;
 }
 
-/* 0x00001EF4 - VBLANK interrupt handler (dispatches the sub-interrupts). */
-static s32 vblankIntrHandler(void)
+/*
+ * 0x00001EF4 - VBLANK interrupt handler. Bumps the frame counter, advances the
+ * pseudo-vsync field state, dispatches every enabled sub-interrupt in priority
+ * order, then pulses the event flag that the WaitVblank* services block on.
+ */
+static s32 vblankIntrHandler(s32 intrNum)
 {
-    return SCE_ERROR_OK;
+    s32 i;
+
+    g_vblank.vblankCount++;
+
+    if (g_vblank.isSetup != 0 && g_vblank.pseudoVsyncMode >= 0) {
+        if (readFrameClock() < g_vblank.frameClock)
+            g_vblank.pseudoField = 0;
+        else if (g_vblank.pseudoField != 0)
+            g_vblank.pseudoField--;
+    } else {
+        g_vblank.pseudoField = 0;
+    }
+
+    for (i = 0; i < 32; i++) {
+        s32 sub = g_vblankPriority[i];
+        if ((g_vblank.enabledSubIntrs & (1 << sub)) != 0)
+            sceKernelCallSubIntrHandler(intrNum, sub, sub, 0);
+    }
+
+    sceKernelSetEventFlag(g_vblank.eventFlagId,
+                          (u32)g_vblank.vblankCount | 0x80000000);
+    sceKernelClearEventFlag(g_vblank.eventFlagId, 0);
+    return -1;
 }
 
 /* 0x00002A40 - pseudo-vsync (interrupt 50) handler. */
 static s32 intr50Handler(void)
 {
-    return SCE_ERROR_OK;
+    HW(DISPLAY_PSEUDO_TIMER + 0x1C) = HW(DISPLAY_PSEUDO_TIMER + 0x18);
+    g_vblank.pseudoField = 2;
+    sceSysreg_driver_4E5C86AA(DISPLAY_PSEUDO_TIMER);
+    return -1;
 }
 
 /* 0x00000E94 - VBLANK display sub-interrupt handler. */
