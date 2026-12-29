@@ -19,6 +19,7 @@
 
 #include <common_imp.h>
 #include <threadman_kernel.h>
+#include <idstorage.h>
 #include <net/psp_net_error.h>
 
 SCE_MODULE_INFO("sceWlan_Driver", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP
@@ -33,13 +34,23 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define SCE_WLAN_ERROR_GP_CALLBACK_ALREADY_SET  0x80410D81
 
 /*
+ * uOFW note: values taken from the 6.60 disassembly; no published SCE names.
+ * Descriptive names chosen from the observed semantics of each return path.
+ */
+#define SCE_WLAN_ERROR_DEVICE_NOT_READY         0x80410D0C  /* chip powered off / no HW handle */
+#define SCE_WLAN_ERROR_NOT_ATTACHED             0x80410D0D  /* no device context */
+#define SCE_WLAN_ERROR_NO_ETHER_ADDR            0x80410D0E  /* cached MAC not valid yet */
+
+/*
  * Wi-Fi device context. Field offsets are verified against the 6.60 retail
  * wlan.prx; the gaps (unkNNN) hold fields not yet reversed and will be split
  * out as they are identified.
  */
 typedef struct {
-    u32 flags;              /* 0x000: bit0x800 = GameMode, 0x80/0x200 = ... */
-    u8  unk004[0x180];      /* 0x004 */
+    u32 flags;              /* 0x000: bit0x200 = MAC cached, bit0x800 = GameMode */
+    u8  unk004[0xB4];       /* 0x004 */
+    u8  etherAddr[6];       /* 0x0B8: cached Ethernet/MAC address */
+    u8  unk0BE[0xC6];       /* 0x0BE */
     void *hwDev;            /* 0x184: low-level device handle (status word at +0, bit0 = power on) */
     u8  unk188[0x44];       /* 0x188 */
     s32 gpCallback;         /* 0x1CC: GameMode (GP) receive callback UID, 0 if none */
@@ -73,15 +84,71 @@ s32 sceWlanDevDetach(void)
     return 0;
 }
 
-s32 sceWlanDevGetMacAddr(void *arg0, void *arg1)
+/*
+ * Return the chip's MAC address from the cached copy in the device context.
+ * Requires the device to be powered on and the address to have been fetched
+ * (flags bit 0x200). Does not touch the hardware.
+ */
+s32 sceWlanDevGetMacAddr(u8 *addr)
 {
-    (void)arg0; (void)arg1;
-    return 0;
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+    s32 ret = 0;
+
+    if (addr == NULL || !pspK1PtrOk(addr)) {
+        pspSetK1(oldK1);
+        return SCE_NET_WLAN_ERROR_INVALID_ARG;
+    }
+
+    if (ctx == NULL)
+        ret = SCE_WLAN_ERROR_NOT_ATTACHED;
+    else if (ctx->hwDev == NULL || (*(u32 *)ctx->hwDev & 1) == 0)
+        ret = SCE_WLAN_ERROR_DEVICE_NOT_READY;
+    else if ((ctx->flags & 0x200) == 0)
+        ret = SCE_WLAN_ERROR_NO_ETHER_ADDR;
+    else {
+        addr[0] = ctx->etherAddr[0];
+        addr[1] = ctx->etherAddr[1];
+        addr[2] = ctx->etherAddr[2];
+        addr[3] = ctx->etherAddr[3];
+        addr[4] = ctx->etherAddr[4];
+        addr[5] = ctx->etherAddr[5];
+    }
+
+    pspSetK1(oldK1);
+    return ret;
 }
 
-s32 sceWlanGetEtherAddr(void *arg0)
+/*
+ * Return the chip's MAC address read fresh from ID Storage (leaf 0x44).
+ * On failure the caller's buffer is cleared.
+ */
+s32 sceWlanGetEtherAddr(u8 *addr)
 {
-    (void)arg0;
+    u8 buf[6];
+    s32 oldK1 = pspShiftK1();
+    s32 ret;
+
+    if (!pspK1StaBufOk(addr, 8)) {
+        pspSetK1(oldK1);
+        return SCE_NET_WLAN_ERROR_INVALID_ARG;
+    }
+
+    ret = sceIdStorageLookup(0x44, 0, buf, sizeof buf);
+    if (ret != 0) {
+        addr[0] = addr[1] = addr[2] = addr[3] = addr[4] = addr[5] = 0;
+        pspSetK1(oldK1);
+        return ret;
+    }
+
+    addr[0] = buf[0];
+    addr[1] = buf[1];
+    addr[2] = buf[2];
+    addr[3] = buf[3];
+    addr[4] = buf[4];
+    addr[5] = buf[5];
+
+    pspSetK1(oldK1);
     return 0;
 }
 
