@@ -902,6 +902,183 @@ int sceUsbbdReqRecv(struct UsbdDeviceReq *req)
     return ret;
 }
 
+/* Reclaim the descriptor the controller is working on so a pending request can
+   be cancelled. For each of the endpoint's descriptor blocks the ownership bits
+   (top two bits of the first word) say whether the controller still has it: if
+   it is still owned (status 0) the block is handed back (|= 0xC0000000), the
+   active buffer is swapped and the hardware is re-pointed at the other block; a
+   finished block (status 3) is simply released. A block still mid-transfer
+   (status 1/2) cannot be reclaimed, so the ring is flagged (0x100/0x200) and the
+   function reports failure. Returns 0 when nothing is left in flight. */
+// Subroutine sub_472c - Address 0x0000472C
+static int sub_472c(s32 ep, s32 res) __attribute__((noinline));
+static int sub_472c(s32 ep, s32 res)
+{
+    UsbEpRing *r = &USB_EPRING(ep);
+    s32 flags = r->flags;
+    s32 s1 = 0;
+    s32 s5 = 0;
+    UsbEpRing *r2;
+
+    if (flags & 0x300) {
+        r->flags = (res == -1) ? (flags | 0x100) : (flags | 0x200);
+        return -1;
+    }
+
+    if (r->ctx->state != 128) {
+        u32 *desc = ((u32 **)&r->r16)[r->r24];
+        s32 intr = sceKernelCpuSuspendIntr();
+        s32 other = (r->r24 == 0) ? 1 : 0;
+        u32 d0 = desc[0];
+        s32 status = (s32)(d0 >> 30);
+
+        if (status == 0) {
+            /* controller still owns it: reclaim and swap to the other block */
+            desc[0] = d0 | 0xC0000000;
+            r->flags &= ~0x400;
+            HW(USB_HW_EP_B(ep) + 0x14) =
+                (u32)(((u32 **)&r->r16)[other]) & 0x1FFFFFFF;
+            r->r24 = other;
+            s1 = 0;
+        } else if (status == 3) {
+            s1 = 0;
+        } else {
+            s1 = -1;
+        }
+        sceKernelCpuResumeIntrWithSync(intr);
+        if (s1 == 0)
+            r->flags &= ~0x300;
+        else
+            r->flags = (res == -1) ? (r->flags | 0x100) : (r->flags | 0x200);
+    }
+
+    /* ep0 cancels against the dedicated control ring; every other endpoint
+       re-examines its own ring. */
+    r2 = (ep != 0) ? r : USB_EP0RING;
+    if (r2->ctx->state != 0) {
+        u32 *desc2 = ((u32 **)&r2->r16)[0];
+        u32 d0;
+        s32 status;
+
+        HW(USB_HW_EP_A(ep)) &= ~0x8;
+        d0 = desc2[0];
+        status = (s32)(d0 >> 30);
+        if (status == 0) {
+            desc2[0] = d0 | 0xC0000000;
+            r2->flags &= ~0x400;
+            s5 = 0;
+            r2->flags &= ~0x300;
+        } else if (status == 3) {
+            s5 = 0;
+            r2->flags &= ~0x300;
+        } else {
+            s5 = -1;
+            r2->flags = (res == -1) ? (r2->flags | 0x100) : (r2->flags | 0x200);
+        }
+    }
+    return s5 | s1;
+}
+
+/* Cancel every request queued on an endpoint. If the hardware DMA engine is
+   live the in-flight descriptor is reclaimed first (sub_472c); if that fails the
+   engine is busy and the request cannot be withdrawn. Otherwise each queued
+   request is completed with -2 (cancelled). */
+// Subroutine sub_26d4 - Address 0x000026D4
+static int sub_26d4(s32 ep) __attribute__((noinline));
+static int sub_26d4(s32 ep)
+{
+    UsbEpQueue *q = &USB_REQQ(ep);
+    s32 intr = sceKernelCpuSuspendIntr();
+
+    if (g_ctrl.unkE8 == 512 && g_ctrl.unkEC == 32 &&
+        g_ctrl.unkF0 != 4 && g_ctrl.unkE4 != 32) {
+        if (q->head != NULL) {
+            if (sub_472c(ep, -2) != 0) {
+                sceKernelCpuResumeIntr(intr);
+                return SCE_ERROR_USB_DRIVER_IS_SYSTEM;
+            }
+            while (q->head != NULL)
+                sub_27f4(q, -2);
+        }
+    } else {
+        while (q->head != NULL)
+            sub_27f4(q, -2);
+    }
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/* Cancel a single queued request. If it is the head request the hardware may
+   still own it, so it is reclaimed through sub_472c (when the DMA engine is
+   live) before being completed; a request further down the chain is simply
+   unlinked, billed and handed to its completion callback. */
+// Subroutine sceUsbbdReqCancel - Address 0x00002564 - Export 0xCC57EC9D
+int sceUsbbdReqCancel(struct UsbdDeviceReq *req)
+{
+    struct UsbEndpoint *endp;
+    s32 ep;
+    UsbEpQueue *q;
+    struct UsbdDeviceReq *cur, *prev;
+    s32 intr;
+
+    if (req == NULL)
+        return 0;
+    endp = req->endp;
+    if (endp == NULL)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+    ep = endp->busEndpNumber;
+    q = &USB_REQQ(ep);
+    intr = sceKernelCpuSuspendIntr();
+
+    cur = q->head;
+    prev = cur;
+    if (cur == NULL) {
+        sceKernelCpuResumeIntr(intr);
+        return 0;
+    }
+    while (cur != req) {
+        prev = cur;
+        cur = (struct UsbdDeviceReq *)cur->unk1c;
+        if (cur == NULL)
+            break;
+    }
+    if (cur == NULL) {
+        sceKernelCpuResumeIntr(intr);
+        return 0;
+    }
+
+    if (q->head == cur) {
+        if (g_ctrl.unkE8 == 512 && g_ctrl.unkEC == 32 &&
+            g_ctrl.unkF0 != 4 && g_ctrl.unkE4 != 32) {
+            if (sub_472c(ep, -1) != 0) {
+                sceKernelCpuResumeIntr(intr);
+                return SCE_ERROR_USB_DRIVER_IS_SYSTEM;
+            }
+        }
+        sub_27f4(q, -1);
+    } else {
+        endp = req->endp;
+        req->retcode = -1;
+        prev->unk1c = req->unk1c;
+        endp->transferred += req->recvsize;
+        req->unk1c = 0;
+        if (req->func != NULL)
+            ((void (*)(struct UsbdDeviceReq *))req->func)(req);
+    }
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+// Subroutine sceUsbbdReqCancelAll - Address 0x00003094 - Export 0xC5E53685
+int sceUsbbdReqCancelAll(struct UsbEndpoint *endp)
+{
+    if (endp == NULL)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+    if (endp->busEndpNumber == 0)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+    return sub_26d4(endp->busEndpNumber);
+}
+
 // Subroutine sceUsbbdAccessoryGetHostPowerStat - Address 0x00008A90 - Export 0x48CCE3C1
 s32 sceUsbbdAccessoryGetHostPowerStat(void)
 {
