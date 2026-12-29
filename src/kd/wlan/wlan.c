@@ -321,10 +321,51 @@ s32 sceWlanDrv_lib_6D5C839E(void *arg1, void *arg2)
     return ret;
 }
 
-s32 sceWlanGPSend(s32 arg0, s32 arg1, s32 arg2)
+/*
+ * Worker behind sceWlanGPSend: under the lock, in the GameMode-active state and
+ * only when the payload fits the chip's max frame length (hwDev+0x54C), hand the
+ * frame to the device send method at hwDev+0xD4 as method(hwDev, chan, data,
+ * size). The method's result is intentionally discarded - a successful enqueue
+ * returns 0.
+ */
+static s32 wlanGPSendLocked(WlanContext *ctx, s32 chan, void *data, u32 size)
 {
-    (void)arg0; (void)arg1; (void)arg2;
-    return 0;
+    void *hw;
+    s32 ret;
+
+    wlanLock(ctx);
+    hw = ctx->hwDev;
+
+    if ((ctx->flags & 0x3800) != 0x800) {
+        ret = SCE_WLAN_ERROR_NOT_IN_GAMEMODE;
+    } else if ((u32)(s32)*(const s16 *)((const u8 *)hw + 0x54C) < size) {
+        ret = SCE_NET_WLAN_ERROR_INVALID_ARG;
+    } else {
+        s32 (*method)(void *, s32, void *, u32) =
+            *(s32 (**)(void *, s32, void *, u32))((u8 *)hw + 0xD4);
+
+        ret = 0;
+        if (method != NULL)
+            method(hw, chan, data, size);
+    }
+
+    wlanUnlock(ctx);
+    return ret;
+}
+
+s32 sceWlanGPSend(s32 chan, void *data, u32 size)
+{
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+    s32 ret;
+
+    if (!pspK1DynBufOk(data, size))
+        ret = SCE_NET_WLAN_ERROR_INVALID_ARG;
+    else
+        ret = wlanGPSendLocked(ctx, chan, data, size);
+
+    pspSetK1(oldK1);
+    return ret;
 }
 
 s32 sceWlanGPRecv(s32 arg0, s32 arg1, s32 arg2, s32 arg3)
@@ -476,7 +517,7 @@ s32 sceWlanDrv_driver_0387523A(void) __attribute__((alias("sceWlanDevIsPowerOn")
 s32 sceWlanDrv_driver_7C0EC2A9(void) __attribute__((alias("sceWlanDevIsGameMode")));
 s32 sceWlanDrv_driver_ED79DCD4(void *) __attribute__((alias("sceWlanGPPrevEstablishActive")));
 s32 sceWlanDrv_driver_60A078E9(void *, void *) __attribute__((alias("sceWlanDrv_lib_6D5C839E")));
-s32 sceWlanDrv_driver_EEC2F8AB(s32, s32, s32) __attribute__((alias("sceWlanGPSend")));
+s32 sceWlanDrv_driver_EEC2F8AB(s32, void *, u32) __attribute__((alias("sceWlanGPSend")));
 s32 sceWlanDrv_driver_04DBA413(s32, s32, s32, s32) __attribute__((alias("sceWlanGPRecv")));
 s32 sceWlanDrv_driver_02E66C38(SceUID) __attribute__((alias("sceWlanGPRegisterCallback")));
 s32 sceWlanDrv_driver_54764A18(void) __attribute__((alias("sceWlanGPUnRegisterCallback")));
