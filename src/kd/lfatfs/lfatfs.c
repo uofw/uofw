@@ -2376,7 +2376,68 @@ static SceSSize lfatfsDrvRead(SceIoIob *iob, void *data, SceSize size)
     return ret;
 }
 static SceSSize lfatfsDrvWrite(SceIoIob *iob, const void *data, SceSize size) { (void)iob; (void)data; (void)size; return 0; }
-static SceOff lfatfsDrvLseek(SceIoIob *iob, SceOff offset, int whence) { (void)iob; (void)offset; (void)whence; return 0; }
+
+/*
+ * 0x30c0 : reposition an open file. The new absolute position is computed from
+ * whence (SET/CUR/END) and must land inside [0, fileSize]. When the file holds
+ * data (startCluster != 0) and the seek crosses out of the cluster the node is
+ * currently positioned in - or lands exactly on a cluster boundary - the cached
+ * (currentCluster, clusterOff) pair is invalidated so the next read re-walks the
+ * chain from the start. Returns the new position, or a negative error.
+ */
+static int lfatfsRealLseek(SceIoIob *iob, int offset, int whence)
+{
+    LfatfsNode *node = (LfatfsNode *)iob->i_private;
+    LfatfsUnit *unit = node->unit;
+    u32 oldPos = node->position;
+    int newPos;
+
+    switch (whence) {
+    case SCE_SEEK_SET: newPos = offset; break;
+    case SCE_SEEK_CUR: newPos = (int)node->position + offset; break;
+    case SCE_SEEK_END: newPos = (int)node->fileSize + offset; break;
+    default:           return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    }
+    if (newPos < 0 || newPos > (int)node->fileSize)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    node->position = (u32)newPos;
+    if (node->startCluster != 0) {
+        u32 mask = unit->clusterBytes - 1;
+        u32 end = oldPos - (((oldPos & mask) == 0) ? 1u : 0u);
+
+        if ((((end ^ (u32)newPos)) & ~mask) != 0) {
+            node->currentCluster = -1;
+        } else if (((u32)newPos & mask) == 0) {
+            node->clusterOff = 0;
+            node->currentCluster = -1;
+        }
+    }
+    return (int)node->position;
+}
+
+/*
+ * 0x1db4 : the lseek device op. The 64-bit offset must represent a value that
+ * fits the signed 32-bit worker (a non-negative offset may not set bit 31), and
+ * the power lock plus the driver mutex are held across the reposition. The
+ * worker's 32-bit result is sign-extended back to the 64-bit SceOff.
+ */
+static SceOff lfatfsDrvLseek(SceIoIob *iob, SceOff offset, int whence)
+{
+    u32 lo = (u32)offset;
+    s32 hi = (s32)((u64)offset >> 32);
+    int ret;
+
+    if (hi >= 0 && ((((u32)hi << 1) | (lo >> 31)) != 0))
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    ret = lfatfsRealLseek(iob, (int)lo, whence);
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return (SceOff)ret;
+}
 static int lfatfsDrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
 static int lfatfsDrvRemove(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
 static int lfatfsDrvMkdir(SceIoIob *iob, char *path, SceMode mode) { (void)iob; (void)path; (void)mode; return 0; }
