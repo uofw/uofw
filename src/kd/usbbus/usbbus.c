@@ -20,6 +20,7 @@
 
 #include <common_imp.h>
 #include <interruptman.h>
+#include <sysmem_kernel.h>
 #include <sysmem_sysclib.h>
 #include <threadman_kernel.h>
 #include <usbbus.h>
@@ -32,6 +33,7 @@ SCE_SDK_VERSION(SDK_VERSION);
 /* uOFW note: exact SCE names unknown, values verified from the usb.prx disassembly. */
 #define SCE_ERROR_USB_ALREADY_DONE            0x80243001
 #define SCE_ERROR_USB_INVALID_ARGUMENT        0x80243002
+#define SCE_ERROR_USB_CALLBACK_IN_USE         0x80243003
 #define SCE_ERROR_USB_DRIVER_NOT_FOUND        0x80243005
 #define SCE_ERROR_USB_DRIVER_IS_SYSTEM        0x80243006
 #define SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED  0x80243007
@@ -131,7 +133,7 @@ typedef struct {
     /* 0x18C */ int (*busStopFunc)(int size, void *args);  /* routines, installed by the HW engine */
     /* 0x190 */ s32 unk190;                  /* set to 1 at module start */
     u8  reserved_194[0x198 - 0x194];
-    /* 0x198 */ s32 unk198;                  /* set to -1 at module start */
+    /* 0x198 */ SceUID notifyCbId;           /* state-change callback UID, -1 when none */
     u8  reserved_19c[0x244 - 0x19c];
     /* 0x244 */ const char *gpsDebugName;    /* "USBGpsDebug_Driver" (init data) */
     u8  reserved_248[0x640 - 0x248];
@@ -166,7 +168,7 @@ s32 module_start(SceSize args __attribute__((unused)), void *argp __attribute__(
     if (sema < 0)
         return 1;
     g_ctrl.sema = sema;
-    g_ctrl.unk198 = -1;
+    g_ctrl.notifyCbId = -1;
     g_ctrl.unk190 = 1;
     sub_5eb0();
     sub_873c();
@@ -325,6 +327,75 @@ s32 sceUsbWaitCancel(void)
     sceKernelCancelEventFlag(g_ctrl.evFlag, g_ctrl.unkE8 | g_ctrl.unkEC | g_ctrl.unkF0, NULL);
     pspSetK1(oldK1);
     return 0;
+}
+
+/*
+ * Register a callback that is notified whenever the USB connection state
+ * changes. Only one callback may be registered at a time; the callback is
+ * notified immediately with the current state. Exported from sceUsb as
+ * 0x8BFC3DE8 and from sceUsb_driver as 0x9A1DE1D5. (Inferred name.)
+ */
+// Subroutine sceUsb_8BFC3DE8 - Address 0x00000448
+s32 sceUsb_8BFC3DE8(SceUID cbid)
+{
+    SceSysmemUidCB *cb;
+    s32 oldK1;
+    s32 intr;
+    s32 ret;
+
+    oldK1 = pspShiftK1();
+
+    if (sceKernelGetThreadmanIdType(cbid) != SCE_KERNEL_TMID_Callback) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+    }
+    if (sceKernelGetUIDcontrolBlock(cbid, &cb) != 0
+        || (pspK1IsUserMode() && (cb->attr & 0x2) == 0)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+    }
+
+    intr = sceKernelCpuSuspendIntr();
+    if (g_ctrl.notifyCbId < 0) {
+        g_ctrl.notifyCbId = cbid;
+        sceKernelNotifyCallback(cbid, g_ctrl.unkE8 | g_ctrl.unkEC | g_ctrl.unkF0);
+        ret = 0;
+    } else {
+        ret = SCE_ERROR_USB_CALLBACK_IN_USE;
+    }
+    sceKernelCpuResumeIntr(intr);
+    pspSetK1(oldK1);
+    return ret;
+}
+
+/*
+ * Unregister the state-change callback previously registered with
+ * sceUsb_8BFC3DE8. Exported from sceUsb as 0x89DE0DC5 and from sceUsb_driver
+ * as 0xC6418665. (Inferred name.)
+ */
+// Subroutine sceUsb_89DE0DC5 - Address 0x00000538
+s32 sceUsb_89DE0DC5(SceUID cbid)
+{
+    s32 oldK1;
+    s32 intr;
+    s32 ret;
+
+    oldK1 = pspShiftK1();
+    if (cbid < 0) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+    }
+
+    intr = sceKernelCpuSuspendIntr();
+    if (g_ctrl.notifyCbId == cbid) {
+        g_ctrl.notifyCbId = -1;
+        ret = 0;
+    } else {
+        ret = SCE_ERROR_USB_INVALID_ARGUMENT;
+    }
+    sceKernelCpuResumeIntr(intr);
+    pspSetK1(oldK1);
+    return ret;
 }
 
 // Subroutine sceUsbbdAccessoryGetHostPowerStat - Address 0x00008A90 - Export 0x48CCE3C1
