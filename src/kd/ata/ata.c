@@ -1544,11 +1544,17 @@ s32 sceAtaGetByteLimitCount(u32 count)
  * Interrupt-enabled companion to sceAtaCheckPacketCmdComplete: the same
  * completion poll but with a 50 ms timeout and without the UMD drive service
  * or inter-poll delay. Only null-checks ctx. Returns 0 on completion.
+ *
+ * Like sceAtaCheckPacketCmdComplete, the Sony interface is two-argument
+ * (the sole retail caller loads a value into a1); the body ignores it, so
+ * the second parameter is kept reserved/unused for ABI fidelity.
  */
-s32 sceAtaCheckPacketCmdCompleteIE(SceAtaCtx *ctx)
+s32 sceAtaCheckPacketCmdCompleteIE(SceAtaCtx *ctx, s32 unused)
 {
     SceUID to;
     s32 r;
+
+    (void)unused;
 
     if (ctx == NULL)
         return 0x80010016;
