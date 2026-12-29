@@ -169,6 +169,15 @@ extern s32 sceAtaAhbEnableIntr(s32 arg);                              /* 0xBE626
 /* 0xD225B43E - fetch the sceAta device context handle (not in ata.h). */
 extern SceAtaCtx *sceAtaGetAtaDrive(void);                            /* 0xD225B43E */
 
+/* 0x93380AE8 - start the drive and return its command context handle. */
+extern SceAtaCtx *sceAtaStart(s32 device);                            /* 0x93380AE8 */
+/* 0x59FCB60A - stop the drive. */
+extern s32 sceAtaStop(s32 mode);                                      /* 0x59FCB60A */
+/* 0xD530C7D2 - program the ATA transfer-block control word for the drive. */
+extern s32 sceAtaSetupAtaBlock(SceAtaCtx *ctx, s32 control);          /* 0xD530C7D2 */
+/* 0x80FFF6B3 - flush/finalise an in-progress transfer (sceAta internal). */
+extern s32 sceAta_driver_80FFF6B3(void *arg);                        /* 0x80FFF6B3 */
+
 /* Forward declaration: exported below (0x2CE918B1), used by the DMA engine. */
 s32 sceUmdManGetCommandTimerFlag(void);
 s32 sceUmdManGetReadyFlag(void);
@@ -559,10 +568,57 @@ s32 sceUmdManActivate(void)
     return g_errorStatus;
 }
 
-// 0x35e0  0x8cfed611  TODO: reverse
-s32 sceUmdManStart(void)
+/*
+ * 0x24fc - read the UMD DMA engine status register (0xBDF00018) and decode the
+ * attached drive's ATAPI signature: the low 9 status bits equal to 0x111 mark a
+ * CD/DVD drive (0xC0); anything else is a UMD drive (0xB0).
+ */
+static s32 umdManReadDriveSignature(void) __attribute__((noinline));
+static s32 umdManReadDriveSignature(void)
 {
-    return 0;
+    u32 status;
+
+    pspSync();
+    status = *(volatile u32 *)0xBDF00018;
+    pspSync();
+    return ((status & 0x1FF) == 0x111) ? 0xC0 : 0xB0;
+}
+
+/* 0x37f4 - thin forwarder to umdManReadDriveSignature (kept out-of-line to
+ * match the retail call chain). */
+static s32 umdManGetDriveSignature(void) __attribute__((noinline));
+static s32 umdManGetDriveSignature(void)
+{
+    return umdManReadDriveSignature();
+}
+
+/*
+ * 0x35e0  0x8CFED611 - start the UMD drive (drive id 0): bring the sceAta drive
+ * up, record its command context, stamp the drive id and the detected drive
+ * signature into the context, and program the ATA transfer block. Returns the
+ * drive handle, or NULL if the drive could not be started.
+ */
+void *sceUmdManStart(s32 device)
+{
+    UmdManDrive *drive;
+    SceAtaCtx *ata;
+    u32 control;
+
+    drive = sceUmdManGetUmdDrive(device);
+    if (drive == NULL)
+        return NULL;
+
+    ata = sceAtaStart(device);
+    drive->ata = ata;
+    if (ata == NULL)
+        return NULL;
+
+    ata->device = (u8)device;
+    control = UMDMAN_ATA_SIGNATURE(ata) | umdManGetDriveSignature();
+    *(u32 *)((u8 *)ata + 0x08) = control;
+    if (sceAtaSetupAtaBlock(ata, control) != 0)
+        return NULL;
+    return drive;
 }
 
 // 0x365c  0xcad31025  TODO: reverse
