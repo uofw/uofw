@@ -115,6 +115,7 @@ struct UsbConfiguration {
 #define USB_HW_GLOBAL        (USB_HW_BASE + 0x000)       /* bit6 busy, bit8 kick */
 #define USB_HW_EP_A(ep)      (USB_HW_BASE + 0x000 + (ep) * 0x20)
 #define USB_HW_EP_B(ep)      (USB_HW_BASE + 0x200 + (ep) * 0x20)
+#define USB_HW_x404          (USB_HW_BASE + 0x404)       /* bit 0x400 forces the bus disconnect */
 #define USB_HW_STATUS        (USB_HW_BASE + 0x408)       /* bit15 (0x8000) controller active */
 #define USB_HW_DMA_ARM       (USB_HW_BASE + 0x40C)
 #define USB_HW_DMA_FLAG      (USB_HW_BASE + 0x410)
@@ -172,6 +173,17 @@ typedef struct {
 
 #define USB_DMACUR(ep)  (((UsbEpDma *)((char *)&g_ctrl + 0x3B8))[ep])
 
+/* Ring memory pool, controller restart alarm and a hardware tag word, laid out
+   after the per-endpoint harvest cursors; reached by absolute offset like the
+   arrays above. */
+#define USB_RING_FPL  (*(SceUID *)((char *)&g_ctrl + 0x474))
+#define USB_ALARM_ID  (*(SceUID *)((char *)&g_ctrl + 0x478))
+#define USB_HW_TAG    (*(u32 *)((char *)&g_ctrl + 0x47C))
+
+/* Tachyon system-register block (distinct from the USB controller at 0xBD80xxxx). */
+#define USB_TACHYON_CTRL  0xBC1000B8
+#define USB_TACHYON_x240  0xBC100240
+
 /* Pack a data buffer address into the hardware DMA descriptor word: bit30 is
    set for a cached (< 0x80000000) address, bits 0..28 hold the low address. */
 #define USB_DESCWORD(d) \
@@ -197,14 +209,23 @@ typedef struct {
     /* 0x0F0 */ s32 unkF0;                    /* USB state word, OR'd by sceUsbGetState */
     /* 0x0F4 */ s32 totalInterfaces;         /* sum of the started drivers' interface counts */
     /* 0x0F8 */ s32 totalEndpoints;          /* sum of the started drivers' (endpoints - 1) */
-    u8  reserved_fc[0x170 - 0xFC];
+    u8  reserved_fc[0x100 - 0xFC];
+    /* 0x100 */ s32 unk100;                  /* non-zero once the 4th descriptor pool exists */
+    u8  reserved_104[0x120 - 0x104];
+    /* 0x120 */ s32 unk120;                  /* cleared on deactivate */
+    u8  reserved_124[0x130 - 0x124];
+    /* 0x130 */ s32 unk130;                  /* cleared on deactivate */
+    u8  reserved_134[0x170 - 0x134];
     /* 0x170 */ SceUID sema;                 /* "SceUsb" semaphore */
     /* 0x174 */ SceUID evFlag;               /* USB state event flag */
-    u8  reserved_178[0x188 - 0x178];
+    /* 0x178 */ SceUID fpl178;               /* descriptor memory pools, created on activate */
+    /* 0x17C */ SceUID fpl17C;               /* and deleted on deactivate */
+    /* 0x180 */ SceUID fpl180;
+    /* 0x184 */ SceUID fpl184;
     /* 0x188 */ int (*busStartFunc)(int size, void *args); /* the bus driver's own start/stop */
     /* 0x18C */ int (*busStopFunc)(int size, void *args);  /* routines, installed by the HW engine */
     /* 0x190 */ s32 unk190;                  /* set to 1 at module start */
-    u8  reserved_194[0x198 - 0x194];
+    /* 0x194 */ s32 chargingEnabled;         /* charging flag from sceUsbActivateWithCharging */
     /* 0x198 */ SceUID notifyCbId;           /* state-change callback UID, -1 when none */
     u8  reserved_19c[0x244 - 0x19c];
     /* 0x244 */ const char *gpsDebugName;    /* "USBGpsDebug_Driver" (init data) */
@@ -1877,4 +1898,195 @@ int sceUsbbdStall(struct UsbEndpoint *endp)
     if (endp->busEndpNumber == 0)
         return SCE_ERROR_USB_INVALID_ARGUMENT;
     return sub_3e34(endp->busEndpNumber);
+}
+
+/*
+ * Imports from the lowio (sysreg/gpio), syscon and power kernel drivers used by
+ * the activate/deactivate machinery. The reversed ones live in lowio_sysreg.h /
+ * lowio_gpio.h / syscon.h / power_kernel.h; they and the raw-NID sysreg export
+ * (psplibdoc calls it sceSysregUsbDplusOpen) are declared here until those
+ * headers are wired in. Linked through the driver stub libraries added to the
+ * module Makefile's LIBS.
+ */
+extern s32 sceSysregUsbResetEnable(void);
+extern s32 sceSysregGetTachyonVersion(void);
+extern s32 sceSysregUsbBusClockEnable(void);
+extern s32 sceSysregUsbBusClockDisable(void);
+extern s32 sceSysregUsbClkEnable(s32 clk);
+extern s32 sceSysregUsbClkDisable(s32 clk);
+extern s32 sceSysreg_driver_9275DD37(void);   /* inferred: sceSysregUsbDplusOpen */
+extern s32 sceGpioPortSet(s32 bits);
+extern s32 sceGpioPortClear(s32 bits);
+extern s32 sceGpioSetPortMode(s32 port, s32 mode);
+extern s32 _sceSysconGetBaryonVersion(void);
+extern s32 scePowerBatteryDisableUsbCharging(void);
+
+/* Broadcast the current USB state (the OR of the three state words) to waiters
+   on the event flag and to the registered state-change callback. */
+// Subroutine sub_079C - Address 0x0000079C
+static void sub_79c(void) __attribute__((noinline));
+static void sub_79c(void)
+{
+    u32 state = (u32)g_ctrl.unkE8 | (u32)g_ctrl.unkEC | (u32)g_ctrl.unkF0;
+
+    sceKernelClearEventFlag(g_ctrl.evFlag, 0);
+    sceKernelSetEventFlag(g_ctrl.evFlag, state);
+    sceKernelNotifyCallback(g_ctrl.notifyCbId, state);
+}
+
+/* Release host power through the attached accessory handler's own method. */
+// Subroutine sub_8AFC - Address 0x00008AFC
+static void sub_8afc(void) __attribute__((noinline));
+static void sub_8afc(void)
+{
+    if (g_ctrl.accUseHostPower != 0 && g_ctrl.accHostPowerStat != 0) {
+        (*(void (**)(void))((char *)g_ctrl.acc648 + 12))();
+        g_ctrl.accHostPowerStat = 0;
+    }
+}
+
+/* Enable or disable the USB controller's bus and function clocks. A specific
+   Tachyon revision needs a control bit toggled in its system registers first
+   and runs on clock domain 1 rather than 9. */
+// Subroutine sub_58D8 - Address 0x000058D8
+static void sub_58d8(s32 enable) __attribute__((noinline));
+static void sub_58d8(s32 enable)
+{
+    s32 clk = 9;
+
+    if ((sceSysregGetTachyonVersion() & 0xFFE00000) == 0x00800000) {
+        s32 intr = sceKernelCpuSuspendIntr();
+        if (enable != 0)
+            HW(USB_TACHYON_x240) |= 0x40;
+        else
+            HW(USB_TACHYON_x240) &= ~0x40;
+        sceKernelCpuResumeIntr(intr);
+        clk = 1;
+    }
+    if (enable != 0) {
+        sceSysregUsbBusClockEnable();
+        sceSysregUsbClkEnable(clk);
+    } else {
+        sceSysregUsbBusClockDisable();
+        sceSysregUsbClkDisable(clk);
+    }
+}
+
+/* Stop the USB controller: drop host power, gate the clocks, and on the early
+   Baryon revisions pull the external D+ pull-up down over GPIO. */
+// Subroutine sub_35C4 - Address 0x000035C4
+static void sub_35c4(void) __attribute__((noinline));
+static void sub_35c4(void)
+{
+    s32 baryon;
+
+    if (g_ctrl.unk190 == 0)
+        return;
+    sub_8afc();
+    sub_58d8(0);
+    baryon = (_sceSysconGetBaryonVersion() >> 16) & 0xFF;
+    if ((u32)(baryon - 48) >= 2)
+        return;
+    HW(USB_TACHYON_CTRL) |= 1;
+    sceGpioPortClear(4);
+    sceGpioSetPortMode(2, 2);
+}
+
+/* Notify every started driver that the bus is going down: stop USB charging if
+   it was enabled, then call each driver's detach entry. */
+// Subroutine sub_22B0 - Address 0x000022B0
+static void sub_22b0(void) __attribute__((noinline));
+static void sub_22b0(void)
+{
+    struct UsbDriver *d;
+
+    if (g_ctrl.chargingEnabled == 1)
+        scePowerBatteryDisableUsbCharging();
+    for (d = g_ctrl.sysDriverList; d != NULL; d = d->link) {
+        if (d->detach != NULL)
+            ((void (*)(void))d->detach)();
+    }
+}
+
+/* Tear down the controller's interrupt sources; if the bus was still attached,
+   force the disconnect bit first, then re-open the D+ line and assert reset. */
+// Subroutine sub_38BC - Address 0x000038BC
+static void sub_38bc(void) __attribute__((noinline));
+static void sub_38bc(void)
+{
+    if (USB_ALARM_ID > 0) {
+        sceKernelCancelAlarm(USB_ALARM_ID);
+        USB_ALARM_ID = -1;
+    }
+    sceKernelDisableIntr(26);
+    sceKernelDisableIntr(57);
+    sceKernelDisableIntr(56);
+    if (g_ctrl.unkEC == 32)
+        HW(USB_HW_x404) |= 0x400;
+    sceSysreg_driver_9275DD37();   /* inferred: sceSysregUsbDplusOpen */
+    sceSysregUsbResetEnable();
+}
+
+/* Stop the controller and release its DMA ring pool. */
+// Subroutine sub_5D4C - Address 0x00005D4C
+static void sub_5d4c(void) __attribute__((noinline));
+static void sub_5d4c(void)
+{
+    USB_HW_TAG = 0x3D090;
+    sub_35c4();
+    sceKernelDeleteFpl(USB_RING_FPL);
+}
+
+// Subroutine sceUsbDeactivate - Address 0x000002A8 - Export 0xC572A9C8
+int sceUsbDeactivate(void)
+{
+    s32 oldK1;
+    s32 intr;
+    int ret;
+
+    oldK1 = pspShiftK1();
+    if (sceKernelIsIntrContext()) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_KERNEL_CANNOT_BE_CALLED_FROM_INTERRUPT;
+    }
+    ret = sceKernelWaitSema(g_ctrl.sema, 1, NULL);
+    if (ret < 0) {
+        pspSetK1(oldK1);
+        return ret;
+    }
+
+    if (g_ctrl.started == 0) {
+        ret = SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED;
+    } else if (g_ctrl.unkE8 == 256) {
+        ret = SCE_ERROR_USB_ALREADY_DONE;
+    } else {
+        intr = sceKernelCpuSuspendIntr();
+        g_ctrl.unkE8 = 256;
+        if (g_ctrl.unkE4 == 16) {
+            if (g_ctrl.unkEC == 32)
+                sub_38bc();
+            if (g_ctrl.unkF0 == 2) {
+                s32 i;
+                sub_22b0();
+                for (i = 0; i < g_ctrl.totalEndpoints; i++)
+                    sub_26d4(i);
+            }
+        }
+        sub_5d4c();
+        sceKernelDeleteFpl(g_ctrl.fpl184);
+        sceKernelDeleteFpl(g_ctrl.fpl178);
+        sceKernelDeleteFpl(g_ctrl.fpl17C);
+        if (g_ctrl.unk100 != 0)
+            sceKernelDeleteFpl(g_ctrl.fpl180);
+        g_ctrl.unkF0 = 1;
+        g_ctrl.unk120 = 0;
+        g_ctrl.unk130 = 0;
+        sub_79c();
+        sceKernelCpuResumeIntr(intr);
+        ret = 0;
+    }
+
+    sceKernelSignalSema(g_ctrl.sema, 1);
+    pspSetK1(oldK1);
+    return ret;
 }

@@ -6,6 +6,6 @@ OBJS = usbbus.o
 
 #DEBUG = 1
 
-LIBS = -lThreadManForKernel -lInterruptManagerForKernel -lSysclibForKernel -lSysMemForKernel -lUtilsForKernel
+LIBS = -lThreadManForKernel -lInterruptManagerForKernel -lSysclibForKernel -lSysMemForKernel -lUtilsForKernel -lsceSysreg_driver -lsceGpio_driver -lsceSyscon_driver -lscePower_driver
 
 include $(ROOT_DIR)/lib/build.mak
