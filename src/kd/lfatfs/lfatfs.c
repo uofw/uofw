@@ -231,6 +231,11 @@ static int   lflashWriteBlock(LflashDev *dev, u32 physBlock, u32 logicalBlock);/
 static int   lflashEraseBlock(LflashDev *dev, LflashZone *zone, u32 block);   /* 0x7cb4 */
 static int   lflashFlush(LflashDev *dev);                            /* 0x9554 */
 static int   lflashReadPages(LflashDev *dev, u32 logical, void *buf);/* 0x9010 */
+/* lflash cached write path (write closure). */
+static u16   lflashGetBE16(const u8 *p);                             /* 0x7c2c */
+static int   lflashCacheFill(LflashDev *dev, u32 physBlock, u32 scramble);        /* 0xa450 */
+static void  lflashCacheStore(LflashDev *dev, u32 pageInBlock, const void *data); /* 0x7f68 */
+static int   lflashCacheWritePage(LflashDev *dev, u32 sector, const void *data);  /* 0x971c */
 int          lfatfsAuthorize(void);                       /* 0xacec / export BED8D616 */
 
 /*
@@ -1102,7 +1107,139 @@ static SceSSize lflashDrvRead(SceIoIob *iob, void *data, SceSize size)
     iob->i_fpos += size;
     return size;
 }
-static SceSSize lflashDrvWrite(SceIoIob *iob, const void *data, SceSize size) { (void)iob; (void)data; (void)size; return 0; }
+/* 0x7c2c : read the big-endian logical-page number stored in a spare area. */
+static u16 lflashGetBE16(const u8 *p)
+{
+    return (u16)((p[2] << 8) | p[3]);
+}
+
+/*
+ * 0xa450 : fill the write-back cache from one physical block. Correctable and
+ * uncorrectable ECC statuses are reported to the caller (which treats them as a
+ * successful fill); the spare area is sampled on either ECC path.
+ */
+static int lflashCacheFill(LflashDev *dev, u32 physBlock, u32 scramble)
+{
+    u32 ppb = dev->pagesPerBlock;
+    u32 base = (physBlock & 0xffff) * ppb;
+    int ret;
+
+    if (sceNandLock(0) >= 0)
+        sceNandSetScramble(scramble);
+    ret = sceNandReadBlockWithRetry(base + (ppb << 6), dev->dataBuf, dev->spareBuf);
+    sceNandUnlock();
+
+    if (ret < 0) {
+        if (ret == (int)0x80230003) {
+            lflashGetBE16((const u8 *)dev->spareBuf);
+            return (int)0x80230003;
+        }
+        if (ret == (int)0x80230009) {
+            lflashGetBE16((const u8 *)dev->spareBuf);
+            return (int)0x80230009;
+        }
+        return ret;
+    }
+    return 0;
+}
+
+/* 0x7f68 : copy one page of user data into the cached block buffer. */
+static void lflashCacheStore(LflashDev *dev, u32 pageInBlock, const void *data)
+{
+    u32 pageSize = dev->pageSize;
+    memcpy((char *)dev->dataBuf + pageInBlock * pageSize, data, pageSize);
+}
+
+/*
+ * 0x971c : write one logical page through the write-back cache. A miss flushes
+ * the current cache, translates the logical block through the LPT and refills
+ * the cache from the NAND (ECC statuses counting as a good fill); the page is
+ * then overwritten in the cache, to be flushed back on the next miss.
+ */
+static int lflashCacheWritePage(LflashDev *dev, u32 sector, const void *data)
+{
+    u32 ppb = dev->pagesPerBlock;
+    u32 scramble = lflashFindScramble(dev, sector);
+    u16 block;
+    u16 phys;
+    int ret = 0;
+
+    block = (sector < dev->unk2c) ? (u16)(sector / ppb) : 0xffff;
+    if (block == 0xffff)
+        return (int)0x80270001;
+
+    if (dev->cacheLogical != block) {
+        ret = lflashFlush(dev);
+        if (ret < 0)
+            return ret;
+
+        phys = lflashLptLookup(dev, block);
+        if (phys == 0xffff)
+            return (int)0x80270001;
+
+        ret = lflashCacheFill(dev, phys, scramble);
+        if (ret < 0) {
+            if (ret != (int)0x80230003 && ret != (int)0x80230009)
+                return ret;
+            ret = 0;
+        }
+
+        dev->cacheLogical = block;
+        dev->cachePhysical = phys;
+    }
+
+    lflashCacheStore(dev, sector % ppb, data);
+    return ret;
+}
+
+/*
+ * 0x8944 : write to an open lflash handle. Like the read path the request must
+ * stay inside the handle's sector range, but writes pass through the write-back
+ * cache and no flush is forced up front. The IOB position advances by the byte
+ * count; the number of whole pages written is returned.
+ */
+static SceSSize lflashDrvWrite(SceIoIob *iob, const void *data, SceSize size)
+{
+    LflashDev *dev = &g_lflashDev;
+    LflashHandle *h = (LflashHandle *)iob->i_private;
+    SceOff end;
+    u32 sector;
+    u32 pages;
+    SceSize written = 0;
+    int ret;
+
+    if (lflashIobPermCheck(iob) != 0)
+        return SCE_ERROR_ERRNO_NO_PERM;
+
+    end = iob->i_fpos + size;
+    if (((end >> 9) + ((end & 0x1FF) != 0)) >= h->sectorCount)
+        return SCE_ERROR_ERRNO_NO_PERM;
+
+    ret = lflashMapSector(iob, &sector);
+    if (ret < 0)
+        return ret;
+
+    pages = size / dev->pageSize;
+
+    ret = sceKernelWaitSema(dev->sema, 1, NULL);
+    if (ret < 0)
+        return ret;
+
+    while ((int)pages > 0) {
+        lflashCacheWritePage(dev, sector, data);
+        sector++;
+        data = (const char *)data + dev->pageSize;
+        written += dev->pageSize;
+        pages--;
+    }
+
+    ret = sceKernelSignalSema(dev->sema, 1);
+    if (ret < 0)
+        return ret;
+
+    iob->i_fpos += size;
+    return written;
+}
 /*
  * 0x8af4 : seek within an open lflash handle. Only SEEK_SET and SEEK_CUR are
  * supported; the resulting position must stay inside the handle's sector range
