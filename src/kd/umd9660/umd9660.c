@@ -3350,12 +3350,26 @@ static s32 umd9660ReadWithCache(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660
     if (cmd->unk1c != 0)
         mode |= 4;
 
-    if (g_umd9660.cacheEnabled == 0)
-        goto wait_ready;
-    if (sceUmdMan_driver_65E2B3E0() != 0)
-        goto not_present;
+    /*
+     * Pick the entry path once: with the cache enabled and the medium present
+     * the transfer runs straight away; a medium reported not present (or the
+     * cache being disabled) first spins the drive up via sceUmdMan_driver_0DC8D26D.
+     * Each path performs the single read below exactly once.
+     */
+    if (g_umd9660.cacheEnabled != 0 && sceUmdMan_driver_65E2B3E0() != 0) {
+        if ((sceUmdMan_driver_4FB913A3() & 0x40) != 0) {
+            ret = sceUmdMan_driver_0DC8D26D();
+            if (ret < 0)
+                return ret;
+            retried = 1;
+        }
+    } else if (g_umd9660.cacheEnabled == 0) {
+        ret = sceUmdMan_driver_0DC8D26D();
+        if (ret < 0)
+            return ret;
+        retried = 1;
+    }
 
-loop_body:
     if (g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED)
         sceUmdCache_driver_BBB3F604();
 
@@ -3380,17 +3394,6 @@ loop_body:
     if (retried)
         sceUmdMan_driver_B0A43DA7();
     return ret;
-
-not_present:
-    if ((sceUmdMan_driver_4FB913A3() & 0x40) == 0)
-        goto loop_body;
-
-wait_ready:
-    ret = sceUmdMan_driver_0DC8D26D();
-    if (ret < 0)
-        return ret;
-    retried = 1;
-    goto loop_body;
 }
 
 /*
@@ -3469,41 +3472,40 @@ static SceSSize umd9660ReadFile(SceIoIob *iob, Umd9660File *handle, void *buf, S
     }
 
     posLo = (u32)handle->pos;
-    ret = SCE_UMD_ERROR_LBA_OUT_OF_RANGE;
-    if (handle->maxLba < posLo)
-        goto signal;
-    if (handle->maxLba < posLo + (u32)sectors - 1)
-        sectors = (s32)(handle->maxLba - posLo + 1);
+    if (handle->maxLba < posLo) {
+        ret = SCE_UMD_ERROR_LBA_OUT_OF_RANGE;
+    } else {
+        if (handle->maxLba < posLo + (u32)sectors - 1)
+            sectors = (s32)(handle->maxLba - posLo + 1);
 
-    bytes = sectors << 11;      /* 2048 bytes per sector */
+        bytes = sectors << 11;      /* 2048 bytes per sector */
 
-    cmd.unk00 = 0;
-    cmd.flags = handle->flags & 0xf0;
-    cmd.lbn = posLo;
-    cmd.sectors = sectors;
-    cmd.bytes = bytes;
-    cmd.bytesDup = bytes;
-    cmd.unk18 = 0;
-    cmd.unk1c = 0;
-    cmd.unk20 = 0;
+        cmd.unk00 = 0;
+        cmd.flags = handle->flags & 0xf0;
+        cmd.lbn = posLo;
+        cmd.sectors = sectors;
+        cmd.bytes = bytes;
+        cmd.bytesDup = bytes;
+        cmd.unk18 = 0;
+        cmd.unk1c = 0;
+        cmd.unk20 = 0;
 
-    req.iob = iob;
-    req.unk04 = 0;
-    req.constant36 = 36;
-    req.bytes = bytes;
-    req.unk10 = 0;
-    req.cmd = &cmd;
-    req.buf = buf;
+        req.iob = iob;
+        req.unk04 = 0;
+        req.constant36 = 36;
+        req.bytes = bytes;
+        req.unk10 = 0;
+        req.cmd = &cmd;
+        req.buf = buf;
 
-    ret = sceKernelExtendKernelStack(4096, umd9660ReadStackHandler, &req);
-    if (ret != 0)
-        goto signal;
+        ret = sceKernelExtendKernelStack(4096, umd9660ReadStackHandler, &req);
+        if (ret == 0) {
+            ret = sectors;
+            handle->pos += (u32)sectors;
+            iob->i_fpos += (u32)sectors;
+        }
+    }
 
-    ret = sectors;
-    handle->pos += (u32)sectors;
-    iob->i_fpos += (u32)sectors;
-
-signal:
     sceKernelSignalSema(handle->sema, 1);
     return sceUmd_040A7090(ret);
 }
@@ -4289,11 +4291,17 @@ static s32 umd9660_sub_3f88(Umd9660Pool *pool, s32 *out)
     case 4:
         out[0] = (cls == 1) ? 1 : 128;
         out[1] = 1;
-        goto dvdfields;
+        if (sceUmdMan_driver_65E2B3E0() != 0) {
+            out[2] = 0;
+            out[3] = 0;
+        } else {
+            out[2] = (*(s32 *)((u8 *)drive + 16) != 16) ? 1 : 0;
+            out[3] = (*(s32 *)((u8 *)drive + 12) == 16) ? 1 : 0;
+        }
+        break;
     default:
         out[0] = 0;
         out[1] = 0;
-    dvdfields:
         if (sceUmdMan_driver_65E2B3E0() != 0) {
             out[2] = 0;
             out[3] = 0;
