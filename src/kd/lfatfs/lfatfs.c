@@ -236,6 +236,7 @@ static u16   lflashGetBE16(const u8 *p);                             /* 0x7c2c *
 static int   lflashCacheFill(LflashDev *dev, u32 physBlock, u32 scramble);        /* 0xa450 */
 static void  lflashCacheStore(LflashDev *dev, u32 pageInBlock, const void *data); /* 0x7f68 */
 static int   lflashCacheWritePage(LflashDev *dev, u32 sector, const void *data);  /* 0x971c */
+static int   lflashSync(LflashDev *dev);                            /* 0x9dfc */
 int          lfatfsAuthorize(void);                       /* 0xacec / export BED8D616 */
 
 /*
@@ -727,7 +728,68 @@ static int lflashDrvExit(SceIoDeviceEntry *dev)
     return (lfatfsPermCheck() != 0) ? SCE_ERROR_ERRNO_NO_PERM : 0;
 }
 static int lflashDrvOpen(SceIoIob *iob, char *path, int flags, SceMode mode) { (void)iob; (void)path; (void)flags; (void)mode; return 0; }
-static int lflashDrvClose(SceIoIob *iob) { (void)iob; return 0; }
+/*
+ * 0x9dfc : flush the write-back cache and drop one reference on the pending-sync
+ * count. The flush result is intentionally discarded, so the call always
+ * succeeds.
+ */
+static int lflashSync(LflashDev *dev)
+{
+    lflashFlush(dev);
+    if (dev->dirty != 0)
+        dev->dirty--;
+    return 0;
+}
+
+/*
+ * 0x8644 : close an open lflash handle. The last close of a ready device clears
+ * the device flags and syncs; an earlier close just drops the open count. Either
+ * way the cache is flushed and one pending-sync reference is dropped before
+ * returning.
+ */
+static int lflashDrvClose(SceIoIob *iob)
+{
+    LflashDev *dev = &g_lflashDev;
+    LflashHandle *h;
+    int ret;
+
+    if (lflashIobPermCheck(iob) != 0)
+        return SCE_ERROR_ERRNO_NO_PERM;
+
+    if (iob == NULL) {
+        ret = lflashSync(dev);
+        return (ret < 0) ? ret : 0;
+    }
+
+    ret = sceKernelWaitSema(dev->sema, 1, NULL);
+    h = (LflashHandle *)iob->i_private;
+    if (ret < 0)
+        return ret;
+
+    if (h == NULL || h->unk00 == 0 || !(dev->unk00 & 1)) {
+        sceKernelSignalSema(dev->sema, 1);
+        return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
+    }
+
+    if ((int)(dev->openCount - 1) <= 0) {
+        dev->unk00 &= ~0x1bU;
+        ret = lflashSync(dev);
+        if (ret < 0) {
+            sceKernelSignalSema(dev->sema, 1);
+            return ret;
+        }
+    } else {
+        dev->openCount--;
+    }
+
+    ret = sceKernelSignalSema(dev->sema, 1);
+    if (ret < 0)
+        return ret;
+    if (dev->dirty != 0)
+        dev->dirty--;
+    ret = lflashFlush(dev);
+    return (ret < 0) ? ret : 0;
+}
 /*
  * ---------------------------------------------------------------------------
  * lflash NAND block-translation core
