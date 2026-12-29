@@ -261,6 +261,9 @@ extern s32 sceAtaWaitBusBusyIE(void);                                 /* 0x2F7BE
 extern s32 sceAtaDoSoftResetBit(void);                                /* 0xEE230A74 */
 extern s32 sceAtaGetIntrFlag(void);                                   /* 0x24AD2A7A */
 extern s32 sceAtaAhbEnableIntr(s32 arg);                              /* 0xBE6261DA */
+/* 0x682ADF9A - program the ATA AHB transfer-block parameters (not in ata.h). */
+extern s32 sceAtaAhbSetAtaBlock(s32 arg1, s32 arg2, s32 arg3, s32 arg4,
+                                s32 arg5, s32 arg6);                  /* 0x682ADF9A */
 
 /* 0xD225B43E - fetch the sceAta device context handle (not in ata.h). */
 extern SceAtaCtx *sceAtaGetAtaDrive(void);                            /* 0xD225B43E */
@@ -1018,10 +1021,202 @@ s32 sceUmdMan_driver_F31D8208(void)
     return g_spkFwRev - 0x30000;
 }
 
-// 0x2f68  0xda67b566  TODO: reverse
-s32 sceUmdManInit(void)
+/*
+ * Forward declarations for drive-lifecycle helpers that sceUmdManInit and
+ * umdManSpkDmaInit call but which are defined further down this file.
+ */
+static s32 umdManDmaEngineEnable(void);
+static s32 umdManDrivePowerCtrl(s32 mode, s32 arg2);
+static void umdManSetActivated(s32 flag);
+static s32 umdManQueryMediaPresent(void);
+static s32 umdManReadDoorGpioBit(void);
+static s32 umdManDeleteDmaSema(void);
+static s32 umdManReleaseDriveIntrHandlers(void);
+static s32 umdManDisableDriveSubIntrs(void);
+void sceUmdMan_driver_806CE160(s32 value);
+
+/*
+ * 0x9940 - enable the drive door/media sub-interrupt (interrupt 4, sub 24)
+ * under an interrupt lock; the symmetric counterpart of
+ * umdManDisableDriveSubIntrs.
+ */
+static __attribute__((noinline)) s32 umdManEnableDriveSubIntr(void)
 {
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = sceKernelEnableSubIntr(4, 24);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/*
+ * 0x0 - initialise the SPK/DMA bridge for drive `apitype`. Creates the DMA
+ * completion semaphore and handshake event flag ("SceUmdManBridge"). When the
+ * hardware transfer-count register (0xBDF0001C) reads 0 it brings the DMA
+ * engine up, primes it with the selector-11 transfer, arms the transfer and
+ * assembles the selector-1 scatter/gather descriptor from the two SPK scratch
+ * tables (gated by a status sync). It then clears the disc-info word, arms all
+ * ten DMA source bits and, on the engine-idle path, runs the descriptor move.
+ * Returns 0 on success or the first failing call's error code.
+ */
+static __attribute__((noinline)) s32 umdManSpkDmaInit(s32 apitype)
+{
+    SceUID sema;
+    SceUID evf;
+    u32 dmaCount;
+    void *tableA;
+    void *tableB;
+    u32 desc[20];
+    s32 ret;
+
+    dmaCount = *(volatile u32 *)0xBDF0001C;
+
+    sema = sceKernelCreateSema("SceUmdManBridge", 0, 1, 1, NULL);
+    g_dmaSema = sema;
+    if (sema < 0)
+        return sema;
+
+    evf = sceKernelCreateEventFlag("SceUmdManBridge", 0, 0, NULL);
+    g_dmaEvf = evf;
+    if (evf < 0) {
+        sceKernelDeleteSema(g_dmaSema);
+        return evf;
+    }
+
+    if (dmaCount == 0) {
+        umdManDmaEngineEnable();
+        ret = umdManSpkDmaKick11();
+        if (ret != 0)
+            return ret;
+
+        umdManDmaEngineEnable();
+        umdManDmaArmTransfer();
+        tableA = umdManSpkDmaTableA();
+        tableB = umdManSpkDmaTableB();
+
+        desc[0]  = (u32)tableA;
+        desc[1]  = (u32)((u8 *)tableA + 4);
+        desc[2]  = (u32)((u8 *)tableA + 8);
+        desc[3]  = (u32)((u8 *)tableA + 12);
+        desc[4]  = (u32)((u8 *)tableA + 16);
+        desc[5]  = (u32)((u8 *)tableA + 20);
+        desc[6]  = 28;
+        desc[7]  = 0;
+        desc[8]  = 0;
+        desc[9]  = 0;
+        desc[10] = 0;
+        desc[11] = 0;
+        desc[12] = (u32)tableB;
+        desc[13] = (u32)((u8 *)tableB + 4);
+        desc[14] = (u32)((u8 *)tableB + 8);
+        desc[15] = (u32)((u8 *)tableB + 12);
+        desc[16] = 28;
+        desc[17] = 0;
+        desc[18] = 0;
+        desc[19] = 0;
+
+        ret = umdManSpkDmaStatusSync(apitype);
+        if (ret != 0)
+            return ret;
+    }
+
+    g_discInfoWord = 0;
+    umdManDmaArmSources(1, 1, 1, 1, 1, 1, 1, 1, 1, 1);
+
+    if (dmaCount == 0)
+        return umdManSpkDmaMove(desc);
     return 0;
+}
+
+/*
+ * 0x2f68  0xDA67B566 - bring a drive up for `apitype`. Zeroes both drive
+ * contexts, then for apitype 192 (CD) activates the driver, enables the ATA
+ * clock/IO and AHB block and initialises the SPK/DMA bridge; for apitype 176
+ * (UMD) it runs the Lepton power-on, matches the wake-up line to media
+ * presence, enables the ATA clock/IO and AHB block, initialises the bridge and
+ * waits up to ten seconds for the drive door sense line before enabling the
+ * door sub-interrupt and kicking the selector-2 DMA. On success it records
+ * status 0x80210001; any failure tears the partially-initialised drive back
+ * down. Other apitypes return 0x80211005.
+ */
+s32 sceUmdManInit(s32 apitype)
+{
+    s32 i;
+    s32 status;
+    s32 intr;
+
+    for (i = 0; i < 2; i++) {
+        u8 *d = (u8 *)&g_umdDrive[i];
+
+        *(void **)(d + 0x40) = d + 0x3B7;
+        g_umdDrive[i].ata = NULL;
+        *(s32 *)(d + 0x04) = -1;
+        *(s32 *)(d + 0x0C) = -1;
+        *(s32 *)(d + 0x14) = -1;
+        *(s32 *)(d + 0x10) = -1;
+        *(s32 *)(d + 0x20) = 0;
+        *(s32 *)(d + 0x24) = 0;
+        memset(d + 0x28, 0, 24);
+    }
+
+    sceUmdMan_driver_806CE160(0);
+
+    if (apitype == 176) {
+        status = umdManDrivePowerCtrl(-1, 0);
+        if (status != 0)
+            goto teardown_subintr;
+
+        if (umdManQueryMediaPresent() != 0)
+            sceUmdManLPNAssertWakeup();
+        else
+            sceUmdManLPNNegateWakeup();
+
+        sceAtaEnableClkIo(SCE_ATA_CLKIO_ALL);
+        sceAtaAhbSetAtaBlock(1, 32, 0, 1, 1, 2);
+    } else if (apitype == 192) {
+        umdManSetActivated(1);
+        sceAtaEnableClkIo(SCE_ATA_CLKIO_ALL);
+        sceAtaAhbSetAtaBlock(1, 32, 0, 1, 1, 1);
+    } else {
+        return 0x80211005;
+    }
+
+    status = umdManSpkDmaInit(apitype);
+    if (status != 0)
+        goto teardown_release;
+
+    if (apitype == 176) {
+        u32 startTime = sceKernelGetSystemTimeLow();
+
+        while (umdManReadDoorGpioBit() == 0) {
+            if ((sceKernelGetSystemTimeLow() - startTime) > 0x989680) {
+                status = 0x80211022;
+                goto teardown_full;
+            }
+            sceKernelDelayThread(10000);
+        }
+
+        umdManEnableDriveSubIntr();
+        status = umdManSpkDmaKick2();
+        if (status < 0)
+            goto teardown_full;
+    }
+
+    intr = sceKernelCpuSuspendIntr();
+    g_errorStatus = 0x80210001;
+    sceKernelCpuResumeIntr(intr);
+    return status;
+
+teardown_full:
+    umdManDeleteDmaSema();
+teardown_release:
+    umdManReleaseDriveIntrHandlers();
+    umdManDrivePowerCtrl(0, 0);
+teardown_subintr:
+    umdManDisableDriveSubIntrs();
+    return status;
 }
 
 /* 0x8af0 - read the "driver started" flag (kept out-of-line to match the
