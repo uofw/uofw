@@ -23,6 +23,7 @@
 #include <interruptman.h>
 #include <iofilemgr_kernel.h>
 #include <mediaman_kernel.h>
+#include <modulemgr_kernel.h>
 #include <sysmem_kernel.h>
 #include <sysmem_sysclib.h>
 #include <sysmem_utils_kernel.h>
@@ -2950,8 +2951,15 @@ s32 sceUmd9660_driver_393951B3(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660R
     return umd9660ReadSectors(unit, buf, bytes, cmd);
 }
 
-/* TODO: reverse (clusters C2..C6). */
-s32 sceUmd9660_driver_3CC9CE54(void) { return 0; }
+/*
+ * Export 3CC9CE54 (@0x4aec): mark the UMD cache driver as present by writing the
+ * 0x5678 sentinel into the cache-driver state word, and return that sentinel.
+ */
+s32 sceUmd9660_driver_3CC9CE54(void)
+{
+    g_umd9660.discChangeFlag = UMD9660_DISC_CHANGED;
+    return UMD9660_DISC_CHANGED;
+}
 static s32 umd9660_sub_61ac(void) { return g_umd9660.unk1420; }
 static u8  umd9660_sub_61c4(void) { return g_umd9660.unk1418; }
 static u8  umd9660_sub_61d0(void) { return g_umd9660.unk141A; }
@@ -3028,9 +3036,37 @@ s32 sceUmd9660_driver_9565BF47(const char *name)
         return 1;
     return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
 }
-s32 sceUmd9660_driver_FE3A8B67(void) { return 0; }
+/*
+ * Export FE3A8B67 (@0x4ae0): clear the cache-driver state word. The retail
+ * function leaves no defined return value, so this is void.
+ */
+void sceUmd9660_driver_FE3A8B67(void)
+{
+    g_umd9660.discChangeFlag = 0;
+}
 
-s32 sceUmd9660_driver_44FD6377(const char *dev) { (void)dev; return 0; }        /* @0x419c */
+/*
+ * Export 44FD6377 (@0x419c): probe for the UMD cache driver. The cache-driver
+ * state word starts at the sentinel 15 (uninitialised); on the first call it is
+ * resolved by searching for the "sceUmdCache_driver" module and latched to
+ * 0x5678 (present) or 0 (absent). Later calls just report the latched state.
+ * Returns 1 when the cache driver is present, 0 otherwise. The device-name
+ * argument is accepted for call-site compatibility but unused.
+ */
+s32 sceUmd9660_driver_44FD6377(const char *dev)
+{
+    s32 state = g_umd9660.discChangeFlag;
+
+    (void)dev;
+    if (state != 15)
+        return (state == UMD9660_DISC_CHANGED) ? 1 : 0;
+    if (sceKernelSearchModuleByName("sceUmdCache_driver") > 0) {
+        g_umd9660.discChangeFlag = UMD9660_DISC_CHANGED;
+        return 1;
+    }
+    g_umd9660.discChangeFlag = 0;
+    return 0;
+}
 /*
  * Export 65B9585C (@0x17b4): one-time module initialiser, invoked from df_init.
  * Creates the private file heap, sets up the two drive-pool entries (each bound
