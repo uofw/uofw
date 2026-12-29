@@ -104,6 +104,9 @@ extern s32 sceUmdCache_driver_4C649052(void *req);      /* dequeue a read-ahead 
 extern s32 sceUmdCache_driver_0EB8FFF4(u32 lbn, s32 sectors, void *slot); /* release a reserved slot */
 extern s32 sceUmdCache_driver_40632C0B(s32 handle, s32 arg);  /* tear down a cache context */
 extern s32 sceUmdCache_driver_0E629562(s32 handle);     /* free a cache context */
+extern s32 sceUmdCache_driver_2A200660(s32 lba);        /* prime the cache for a start sector */
+extern s32 sceUmdCache_driver_0A9E1368(void);           /* kick the cache after a disc change */
+extern s32 sceUmdCache_driver_46871FE5(void *volume);   /* register the mounted volume descriptor */
 
 /**
  * Per-open-file descriptor (manager.files[]), pointed to by iob->i_private.
@@ -331,7 +334,8 @@ static u8  umd9660_sub_61c4(void);                    /* getter: manager field 0
 static u8  umd9660_sub_61d0(void);                    /* getter: manager field 0x141a */
 static u8  umd9660_sub_61dc(void);                    /* getter: manager field 0x1419 */
 static u8  umd9660_sub_61e8(void);                    /* getter: manager field 0x141b */
-static s32 umd9660InsertEjectCb(void);                /* retail callback @0x14c8 */
+static s32 umd9660InsertEjectCb(s32 event, Umd9660Pool *pool, s32 arg2); /* retail callback @0x14c8 */
+static s32 umd9660_sub_4b38(s32 handle);              /* sub_4b38: free a cache ctx when the cache driver is present */
 static s32 umd9660GetUmdInfoCb(SceUmdDiscInfo *info);  /* GetUMDInfo callback @0x3e04 */
 
 /* Fully-reversed leaves used by the driver callbacks. */
@@ -368,6 +372,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
 static s32 umd9660_sub_2c4c(void *buf, Umd9660ReadCmd *cmd, s32 result);   /* sub_2c4c: read-reassembly dispatcher */
 static s32 umd9660CacheIoThread(SceSize args, void *argp);                 /* sub_2fcc: SceUmd9660CacheIO worker */
 static s32 umd9660_sub_39b8(void);                                         /* sub_39b8: sample the read-head LBA */
+static u32 umd9660DualLayerRemap(u32 lba);                                 /* sub_5a74: dual-layer sector remap */
 static s32 umd9660_sub_4178(void);                                         /* sub_4178: interrupt-busy probe */
 s32 sceUmd9660_driver_40FF9B68(void);                                      /* export @0x61b8 (used by sub_39b8) */
 s32 sceUmd9660_driver_7EB57F56(void);                                      /* export @0x61f4 (used by 7C89B826) */
@@ -380,6 +385,7 @@ static int umd9660DevctlInternal(SceIoIob *iob, char *dev, int cmd, void *indata
                                  void *outdata, SceSize outlen);
 
 /* Exported API used by the lifecycle (defined further below). */
+s32 sceUmd9660_driver_12A69916(Umd9660Pool *unit, void *buf, Umd9660ReadCmd *cmd); /* export @0x44f4 */
 s32 sceUmd9660_driver_44FD6377(const char *dev);
 s32 sceUmd9660_driver_65B9585C(SceIoDeviceEntry *entry);
 s32 sceUmd9660_driver_3821FA94(void);
@@ -479,7 +485,90 @@ static s32 umd9660CloseFile(SceIoIob *iob)
 /* driver-callback call order intact while the ISO9660/sector-IO code is      */
 /* reconstructed.                                                             */
 /* ------------------------------------------------------------------------- */
-static s32 umd9660InsertEjectCb(void) { return 0; }
+/*
+ * sub_4b38: when the UMD cache driver is present (discChangeFlag latched to the
+ * sentinel) free the cache context for the given handle, otherwise do nothing.
+ * The handle argument is forwarded straight to the cache driver.
+ */
+static s32 umd9660_sub_4b38(s32 handle)
+{
+    if (g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED)
+        return sceUmdCache_driver_0E629562(handle);
+    return 0;
+}
+
+/*
+ * Insert/eject UMD callback (@0x14c8), registered with event id 16 through
+ * sceUmdManRegisterInsertEjectUMDCallBack. On a disc-insert event it reads the
+ * ISO9660 primary volume descriptor (LBN 16, one sector) into the drive context
+ * at +0x44, validates the "CD001" standard identifier at +0x45, and primes the
+ * UMD cache for the (dual-layer-remapped on a DVD) read-head sector. The read is
+ * retried on transient medium errors; fatal and no-medium codes are reported.
+ * When a cached disc-info snapshot is already available and no destination is
+ * supplied (arg2 == 0) a lighter path only refreshes the cache.
+ */
+static s32 umd9660InsertEjectCb(s32 event, Umd9660Pool *pool, s32 arg2)
+{
+    Umd9660ReadCmd cmd;
+    u8 *drive;
+    s32 ret;
+    s32 lba;
+
+    if (event != 16)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    if (sceUmdMan_driver_3A05AC3C() != 0 && arg2 == 0) {
+        if (sceUmd9660_driver_44FD6377("umd") != 0) {
+            sceUmdCache_driver_0A9E1368();
+            umd9660_sub_4b38(0);
+        }
+        return 0;
+    }
+
+    drive = (u8 *)pool->drive;
+
+    cmd.unk00 = 0;
+    cmd.flags = 243;
+    cmd.lbn = 16;
+    cmd.sectors = 1;
+    cmd.bytes = 2048;
+    cmd.bytesDup = 2048;
+    cmd.unk18 = 0;
+    cmd.unk1c = 0;
+
+    for (;;) {
+        ret = sceUmd9660_driver_12A69916(pool, drive + 68, &cmd);
+        if (ret == 0)
+            break;
+        if ((u32)(ret - SCE_UMD_ERROR_NOT_DEVICE_READY) < 3 || ret == (s32)0xC0210004)
+            return ret;
+        if (ret == (s32)SCE_ERROR_ERRNO_INVALID_ARGUMENT)
+            return ret;
+        if ((u32)(ret - (s32)0x802110A0) < 2)
+            return SCE_UMD_ERROR_NO_MEDIUM;
+        /* transient error: retry the descriptor read */
+    }
+
+    if (memcmp(drive + 69, "CD001", 5) != 0) {
+        Kprintf("%sERROR: %s: Invalid Standard Identifier %c%c%c%c%c",
+                "umd9660: ", "umd9660_insert_eject",
+                drive[69], drive[70], drive[71], drive[72], drive[73]);
+        return (s32)0xC0210004;
+    }
+
+    if (sceUmd9660_driver_44FD6377("umd") == 0)
+        return 0;
+
+    lba = umd9660_sub_39b8();
+    if (sceUmdMan_driver_65E2B3E0() != 0)
+        lba = (s32)umd9660DualLayerRemap((u32)lba);
+
+    sceUmdCache_driver_2A200660(lba);
+    sceUmdCache_driver_0A9E1368();
+    umd9660_sub_4b38(0);
+    sceUmdCache_driver_46871FE5(drive + 951);
+    return 0;
+}
 /*
  * sub_4204: configure the read-cache integrity watchdog from the hardware
  * DIP switches. Switch 19 arms the signature (0x1234), switch 18 enables the
