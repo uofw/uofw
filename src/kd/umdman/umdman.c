@@ -77,6 +77,10 @@ static SceUID g_cbThreadId;              /* v0xA59C */
 static s32    g_cbThreadPrio;            /* v0xA5A0 - cached callback-thread priority */
 static SceUID g_dvdThreadId;             /* v0xA47C */
 static s32    g_dvdThreadPrio;           /* v0xA480 - cached DVD-thread priority */
+static s32    g_powerState;              /* v0xA5A8 - drive power-management state; the
+                                          * media-swap handler rejects a disc change while
+                                          * it is 1, the power subsystem (0x291AE376 etc.)
+                                          * advances it */
 /*
  * SPK/MKI context block (v0x01C0) and the sel-9 candidate context (v0x824C),
  * modelled as word-indexed buffers because retail walks them by byte offset
@@ -133,6 +137,10 @@ static void  *g_detectCb;                  /* v0xA46C - callback entry point */
 static s32    g_detectCbGp;                /* v0xA484 - registrant's gp */
 static void  *g_detectCbArg;               /* v0xA488 - user argument */
 static s32    g_notifyState;               /* v0xA3C8 - gates detect-callback notify masking */
+static u8     g_cachedDiscId[10];          /* v0xA3CC - last disc's 10-byte UMD id, cached by
+                                            * the media-swap handler for change detection */
+static s32    g_discChanged;               /* v0xA5B0 - set when the handler adopts a new/
+                                            * changed disc id (writer here; reader TODO) */
 static SceUID g_driveStatEvf;              /* v0x91C0 - drive-status change event flag */
 static s32    g_cachedPresence;            /* v0xA45C - cached media-presence flag */
 static s32    g_a460;                       /* v0xA460 - get/set via exports 0F648A61 /
@@ -194,6 +202,11 @@ extern s32 sceKernelApplicationType(void);
 
 /* sceUmd export used by the notify path, not declared in mediaman_kernel.h */
 extern SceUID sceUmdGetDetectUMDCallBackId(void);
+
+/* SysMemForKernel export (0xF3BDB718): records the running disc's UMD data
+ * string in the kernel's system game-info block (not declared in the headers
+ * umdman includes). */
+extern s32 SysMemForKernel_F3BDB718(char *discData);
 
 /*
  * sceAta_driver imports (real 6.60 names; NIDs unchanged). These thin query
@@ -430,6 +443,13 @@ static __attribute__((noinline)) s32 umdManGetNotifyState(void)
     return g_notifyState;
 }
 
+/* 0x94c4 - set the detect-callback notify-mode flag (kept out-of-line to match
+ * the retail call site) */
+static __attribute__((noinline)) void umdManSetNotifyState(s32 state)
+{
+    g_notifyState = state;
+}
+
 /* 0xa6e4 - cache the media-presence flag under an interrupt guard */
 static void umdManSetCachedPresence(s32 present)
 {
@@ -441,15 +461,87 @@ static void umdManSetCachedPresence(s32 present)
 }
 
 /*
- * 0x94d0 - react to a disc swap by comparing the freshly read disc id against
- * the cached one.
- * TODO: reverse (ATA-dependent; needs the libsceAta_driver stub). Currently a
- * documented stub, reached only from the insert path tail below.
+ * Fixed 32-byte disc identifier (retail rodata at v0xF328). When the disc that
+ * is inserted matches this string the handler enables the masked notify mode
+ * (g_notifyState = 1); every other disc clears it.
+ */
+static const char g_specialDiscId[32] __attribute__((nonstring)) =
+    "ULJS-00001|CCCD9317C815B9F5|0001";
+
+/*
+ * Copy the drive's 10-byte UMD id into the cache. Retail inlines this as an
+ * unaligned 4+4+1+1 byte move (lwl/lwr/swl/swr) at each of its three call
+ * sites, so force it inline and read/write through unaligned words to match.
+ */
+static inline __attribute__((always_inline))
+void umdManCacheDiscId(const void *discId)
+{
+    typedef u32 u32_unaligned __attribute__((aligned(1)));
+    const u8 *s = (const u8 *)discId;
+
+    *(u32_unaligned *)(g_cachedDiscId + 0) = *(const u32_unaligned *)(s + 0);
+    *(u32_unaligned *)(g_cachedDiscId + 4) = *(const u32_unaligned *)(s + 4);
+    g_cachedDiscId[8] = s[8];
+    g_cachedDiscId[9] = s[9];
+}
+
+/*
+ * 0x94d0 - reconcile the drive's freshly read disc id against the cached one
+ * after an insert event. On a DVD drive the id is cached and compared so a disc
+ * change can be detected (and rejected with 0x80210001-class status while the
+ * drive is mid power transition); on a UMD drive the id is cached when the
+ * caller asks (arg2 != 0). In every case that reaches the tail, the id is also
+ * matched against the special-disc signature to set the notify-masking mode,
+ * and the current id is registered with the kernel game-info block.
+ *
+ * Retail reuses SysMemForKernel_F3BDB718()'s return value as the argument to
+ * sceKernelCpuResumeIntr() on the no-cache path (the suspend return is
+ * discarded there); reproduced faithfully below.
  */
 static s32 umdManHandleMediaSwap(void *discId, s32 arg2)
 {
-    (void)discId;
-    (void)arg2;
+    s32 intr;
+
+    if (sceAtaIsDvdDrive()) {
+        if (g_cachedDiscId[0] == 0) {
+            /* nothing cached yet: adopt this disc's id */
+            sceKernelCpuSuspendIntr();
+            intr = SysMemForKernel_F3BDB718(discId);
+            umdManCacheDiscId(discId);
+            g_discChanged = 1;
+            sceKernelCpuResumeIntr(intr);
+        } else if (memcmp(discId, g_cachedDiscId, 10) == 0) {
+            /* same disc still present: just re-register it */
+            intr = sceKernelCpuSuspendIntr();
+            SysMemForKernel_F3BDB718(discId);
+            sceKernelCpuResumeIntr(intr);
+            return 0;
+        } else {
+            /* a different disc */
+            intr = sceKernelCpuSuspendIntr();
+            if (g_powerState == 1) {
+                /* mid power transition: refuse the swap */
+                sceUmdSetErrorStatus(0x80210007);
+                sceKernelCpuResumeIntr(intr);
+                return 0x80210007;
+            }
+            SysMemForKernel_F3BDB718(discId);
+            umdManCacheDiscId(discId);
+            g_discChanged = 1;
+            sceKernelCpuResumeIntr(intr);
+        }
+    } else {
+        /* UMD drive */
+        intr = sceKernelCpuSuspendIntr();
+        if (arg2 != 0)
+            umdManCacheDiscId(discId);
+        SysMemForKernel_F3BDB718(discId);
+        sceKernelCpuResumeIntr(intr);
+        if (arg2 == 0)
+            return 0;
+    }
+
+    umdManSetNotifyState(memcmp(discId, g_specialDiscId, 32) == 0 ? 1 : 0);
     return 0;
 }
 
