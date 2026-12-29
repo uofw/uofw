@@ -607,15 +607,21 @@ static int lfatfsUnregisterLflash(void)
  * ---------------------------------------------------------------------------
  */
 
-/* 0x2948 */
-static int lfatfsStartAssignThread(int bootArg)
+/*
+ * 0x2948 : start the "SceLfatfsAssign" mount thread. module_start passes its
+ * own argc here; the thread is created only on an argument-less start (argc 0,
+ * the normal cold boot). A start that carries a boot argument (argc 4) leaves
+ * mounting to the caller and returns without creating the thread.
+ */
+static int lfatfsStartAssignThread(int argc)
 {
-    if (bootArg == 0)
+    if (argc != 0)
         return 0;
     g_assignThreadId = sceKernelCreateThread("SceLfatfsAssign", lfatfsAssignThread,
                                              100, 1024, 0x100000, NULL);
-    if (g_assignThreadId >= 0)
-        sceKernelStartThread(g_assignThreadId, 0, NULL);
+    if (g_assignThreadId < 0)
+        return g_assignThreadId;
+    sceKernelStartThread(g_assignThreadId, 0, NULL);
     return 0;
 }
 
