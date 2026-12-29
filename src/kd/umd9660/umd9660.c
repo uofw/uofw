@@ -55,7 +55,7 @@ SCE_SDK_VERSION(SDK_VERSION);
  */
 extern s32 sceUmdMan_driver_4FB913A3(void);     /* sceUmdManGetIntrStateFlag */
 extern s32 sceUmdMan_driver_8FF7C13A(void);     /* sceUmdManGetProcessingTaskId */
-extern s32 sceUmdMan_driver_B0A43DA7(void);     /* sceUmdManSignalSema */
+extern void *sceUmdMan_driver_B0A43DA7(void);   /* sceUmdManSignalSema (returns the drive context) */
 extern s32 sceUmdMan_driver_0DC8D26D(void);     /* sceUmdManWaitSema */
 
 /*
@@ -78,6 +78,7 @@ extern s32 sceUmdMan_driver_17F40D76(void);                 /* raw */
 extern s32 sceUmdMan_driver_C8D137FA(const void *senseBuf); /* map SCSI sense data to an error code */
 extern s32 sceUmdMan_driver_77E81350(void *drive, const void *scsiCmd); /* execute a short SCSI command */
 extern u32 sceUmdMan_driver_F31D8208(void);                 /* base LBA offset for the current medium */
+extern s32 sceUmdMan_driver_D1478023(void);                 /* sample the current read-head sector */
 
 /*
  * sceUmdCache_driver entry points used by the read path (no public header). The
@@ -93,6 +94,11 @@ extern s32 sceUmdCache_driver_867AD031(s32 bytes, s32 offset, s32 bytesDup, void
                                        void *buf, void *buf1, void *slot, s32 mode); /* store into cache */
 extern s32 sceUmdCache_driver_95E528B6(s32 cacheBase);  /* commit a stored cache slot */
 extern s32 sceUmdCache_driver_FD44548C(u32 lbnLo, u32 lbnHi);  /* is the LBA already cached? */
+extern s32 sceUmdCache_driver_1FF73218(void);           /* block until the next read-ahead request */
+extern s32 sceUmdCache_driver_4C649052(void *req);      /* dequeue a read-ahead request descriptor */
+extern s32 sceUmdCache_driver_0EB8FFF4(u32 lbn, s32 sectors, void *slot); /* release a reserved slot */
+extern s32 sceUmdCache_driver_40632C0B(s32 handle, s32 arg);  /* tear down a cache context */
+extern s32 sceUmdCache_driver_0E629562(s32 handle);     /* free a cache context */
 
 /**
  * Per-open-file descriptor (manager.files[]), pointed to by iob->i_private.
@@ -144,6 +150,7 @@ typedef struct {
     u16 sectors;            /* 0x08: sector count */
     u8 flags;               /* 0x0a: (cmd->unk00 & 0xff) << 3 */
     u8 modeByte;            /* 0x0b: transfer mode selector (0 / 32 / 64 / 96) */
+    u8 unk0c;               /* 0x0c: trailing byte, zeroed only by the cache worker thread */
 } Umd9660ScsiCmd;
 
 /**
@@ -156,6 +163,23 @@ typedef struct {
     s32 unk10;              /* 0x10 */
     s32 unk14;              /* 0x14 */
 } Umd9660RecoverCmd;        /* 0x18 */
+
+/**
+ * Read-ahead request descriptor the cache worker thread keeps on its stack and
+ * fills via sceUmdCache_driver_4C649052. Only the fields the thread reads are
+ * named; the leading 0x0c bytes are opaque to this module.
+ */
+typedef struct {
+    u8  unk00[0x0c];        /* 0x00 */
+    s32 handle;             /* 0x0c: context handle (torn down on a flush request) */
+    s32 pace;               /* 0x10: pacing interval base (us, x5 then clamped to 25000) */
+    s32 baseLba;            /* 0x14: read-ahead window base LBA */
+    s32 span;               /* 0x18: window span (shifted left by 6 to get sectors) */
+    s32 mult;               /* 0x1c: window multiplier */
+    u16 flush;              /* 0x20: non-zero => flush / disc-change request */
+    u16 unk22;              /* 0x22 */
+    s32 unk24;              /* 0x24 */
+} Umd9660CacheReq;          /* 0x28 */
 
 /**
  * Read descriptor passed to umd9660ReadStackHandler through
@@ -304,6 +328,10 @@ static s32 umd9660ReadWithCache(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660
 static s32 umd9660ReadExec(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode, s32 variant); /* sub_2124 */
 static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode);        /* ISO read engine, monster (C5b/C3) */
 static s32 umd9660_sub_2c4c(void *buf, Umd9660ReadCmd *cmd, s32 result);   /* sub_2c4c: read-reassembly dispatcher */
+static s32 umd9660CacheIoThread(SceSize args, void *argp);                 /* sub_2fcc: SceUmd9660CacheIO worker */
+static s32 umd9660_sub_39b8(void);                                         /* sub_39b8: sample the read-head LBA */
+static s32 umd9660_sub_4178(void);                                         /* sub_4178: interrupt-busy probe */
+s32 sceUmd9660_driver_40FF9B68(void);                                      /* export @0x61b8 (used by sub_39b8) */
 static s32 umd9660_sub_2cfc(Umd9660ReadCmd *cmd, void *buf, s32 sel);      /* sub_2cfc: 8-case buffer slicer */
 static s32 umd9660_sub_2e88(Umd9660ReadCmd *cmd, void *buf, s32 sel);      /* sub_2e88: mode 3/7 buffer slicer */
 static int umd9660IoctlInternal(SceIoIob *iob, int cmd, void *indata, SceSize inlen,
@@ -415,7 +443,6 @@ static s32 umd9660InsertEjectCb(void) { return 0; }
 static s32 umd9660_sub_4204(void) { return 0; }
 static s32 umd9660_sub_4750(void) { return 0; }
 static s32 umd9660_sub_4778(void) { return 0; }
-static s32 umd9660_sub_4bb0(void) { return 0; }
 static s32 umd9660_sub_4c10(SceIoIob *iob) { (void)iob; return 0; }
 static s32 umd9660_sub_4d98(void) { return 0; }
 static s32 umd9660_sub_59ec(void) { return 0; }
@@ -2128,6 +2155,253 @@ static s32 umd9660_sub_2c4c(void *buf, Umd9660ReadCmd *cmd, s32 result)
         return umd9660_sub_2e88(cmd, buf, sel);
     }
     return umd9660_sub_2cfc(cmd, buf, sel);
+}
+
+/*
+ * sub_39b8: sample the drive's current read-head sector. On non-UMD media the
+ * module-local position export is returned; otherwise the head is read out of
+ * the drive context (field 0x74) under the drive semaphore.
+ */
+static s32 umd9660_sub_39b8(void)
+{
+    if (sceUmdMan_driver_65E2B3E0() != 0)
+        return sceUmd9660_driver_40FF9B68();
+
+    sceUmdMan_driver_0DC8D26D();
+    sceUmdMan_driver_D1478023();
+    return *(s32 *)((u8 *)sceUmdMan_driver_B0A43DA7() + 116);
+}
+
+/* sub_4178: true when any of the low four interrupt-state bits are set. */
+static s32 umd9660_sub_4178(void)
+{
+    return (sceUmdMan_driver_4FB913A3() & 0xf) != 0;
+}
+
+/*
+ * sub_2fcc: the "SceUmd9660CacheIO" worker thread. It never returns; it blocks
+ * for the next read-ahead request, paces itself against the predicted head
+ * position, reserves a cache slot, and either serves the window straight from
+ * cache or issues a READ(10) through sceUmdExecRead10Cmd. The retail routine is
+ * an irreducible loop with many back-edges and a flat SCSI-error dispatch, so
+ * it is transcribed with address-named goto labels to mirror that control flow.
+ */
+static s32 umd9660CacheIoThread(SceSize args, void *argp)
+{
+    Umd9660Pool *pool;
+    void *drive;
+    void *senseBuf;
+    Umd9660CacheReq req;
+    Umd9660ScsiCmd sc;
+    Umd9660RecoverCmd rc;
+    s32 cacheBase = -1;         /* sp100: reserved cache-slot base (committed by 95E528B6) */
+    s32 result = 0;             /* sp104: running request status */
+    s32 probe0 = 0, probe1 = 0; /* sp108/sp112: read-ahead probe outputs */
+    s32 head = 0;               /* s0 (first lifetime): predicted read-head LBA */
+    void *slot = NULL;          /* s0 (second lifetime): reserved cache slot */
+    s32 tgtLba = 0;             /* s1: read-ahead window target LBA */
+    s32 prefetch = 0;           /* sp96: sectors to prefetch (served count after 3AD8E403) */
+    s32 byteSize = 0;           /* s3: window size in bytes */
+    u32 startTime = 0;          /* s2: read start timestamp */
+    s32 t5, wait0;
+
+    (void)args;
+    (void)argp;
+
+    pool = umd9660GetPool(0);
+    drive = pool->drive;
+    req = (Umd9660CacheReq){ 0 };
+    senseBuf = (u8 *)drive + 0x28;
+
+L_3070:
+    if (req.flush)
+        goto L_34a0;
+L_307c:
+    g_umd9660.cacheEnabled = 0;
+    result = sceUmdCache_driver_1FF73218();
+    if (result < 0)
+        goto L_3070;
+    g_umd9660.cacheEnabled = 1;
+    head = umd9660_sub_39b8();
+    sceUmdCache_driver_BBB3F604();
+    result = sceUmdCache_driver_4C649052(&req);
+    if (result <= 0)
+        goto L_319c;
+
+    t5 = req.span << 6;
+    tgtLba = req.baseLba + t5 * req.mult;
+    prefetch = (t5 < 3201) ? t5 : 3200;
+    wait0 = ((u32)head < (u32)tgtLba);
+    {
+        u32 d = (u32)(req.pace * 5);
+        sceKernelDelayThread(d < 25001u ? d : 25000u);
+    }
+    if (wait0)
+        goto L_319c;
+
+    if ((u32)(head + 1) < (u32)(tgtLba + prefetch))
+        prefetch = head - tgtLba + 1;
+    slot = sceUmdCache_driver_3AD8E403((u32)tgtLba, prefetch, (u32 *)&prefetch,
+                                       &cacheBase, &result);
+    if (slot == NULL)
+        goto L_319c;
+
+    sc.lbnLo = (u32)tgtLba;
+    sc.lbnHi = 0;
+    sc.sectors = (u16)prefetch;
+    sc.flags = 0;
+    sc.modeByte = 0;
+    sc.unk0c = 0;
+    byteSize = (s32)((u32)(u16)prefetch << 11);
+    result = sceUmdCache_driver_BAF33C55((u32)tgtLba, prefetch, byteSize, slot, 0, 8);
+    if (result < 0)
+        goto L_31ac;
+L_318c:
+    sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+L_319c:
+    sceUmdCache_driver_CF91F80F();
+    goto L_3070;
+
+L_31ac:
+    result = sceUmdMan_driver_0DC8D26D();
+    if (result < 0)
+        goto L_318c;
+    if (umd9660_sub_4178())
+        goto L_3474;
+    startTime = sceKernelGetSystemTimeLow();
+L_31d8:
+    result = sceUmdMan_driver_E3716915(drive, &sc, g_umd9660.sectorBuf1,
+                                       (u32)byteSize, slot, g_umd9660.sectorBuf0, 2);
+    if (result == 0)
+        goto L_345c;
+    if (result == (s32)0x80211008 || result == (s32)0x80211009 ||
+        result == (s32)0x8021100d || result == (s32)0x80211017 ||
+        result == (s32)0x80010074 || result == (s32)0xc0212004)
+        goto L_344c;
+    if (result == (s32)0x80211020)
+        goto L_3434;
+    if (result == (s32)0x8021100f)
+        goto L_3390;
+    if (result == (s32)0x802110d0)
+        goto L_336c;
+    result = sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+    if (result < 0)
+        goto L_32d0;
+L_328c:
+    if (umd9660_sub_4178())
+        goto L_3350;
+    if (!(30000000u < (u32)(sceKernelGetSystemTimeLow() - startTime)))
+        goto L_31d8;
+L_32bc:
+    result = sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+    goto L_32d0;
+
+L_32d0:
+    if (sceUmdMan_driver_65E2B3E0() == 0)
+        goto L_32fc;
+    if (g_umd9660.unk1398 != 0)
+        goto L_32fc;
+    probe0 = 0;
+    probe1 = 0;
+    if (g_umd9660.unk139C == 0)
+        goto L_3314;
+L_32fc:
+    sceUmdCache_driver_CF91F80F();
+    sceUmdMan_driver_B0A43DA7();
+    g_umd9660.cacheEnabled = 0;
+    goto L_3070;
+
+L_3314:
+    if (umd9660_sub_5d4c((u32)tgtLba, prefetch, 0, 0, &probe0, &probe1) != 0)
+        goto L_32fc;
+    umd9660_sub_6d48((u32)tgtLba, prefetch, 0, 0);
+    goto L_32fc;
+
+L_345c:
+    result = sceUmdCache_driver_95E528B6(cacheBase);
+    sceKernelGetSystemTimeLow();
+    goto L_32d0;
+
+L_3474:
+    result = (s32)0x80210001;
+    sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+    sceUmdCache_driver_CF91F80F();
+    sceUmdMan_driver_B0A43DA7();
+    goto L_3070;
+
+L_336c:
+    rc.op = 2;
+    rc.unk10 = 0;
+    rc.unk14 = 0;
+    result = umd9660_sub_3cac(pool, &rc);
+    goto L_31d8;
+
+L_3390:
+    sceUmdMan_driver_2CBE959B(drive, senseBuf, 18);
+    {
+        s32 err = sceUmdMan_driver_C8D137FA(senseBuf);
+        result = err;
+        if (err == (s32)0x80210002 || err == (s32)0xc0210004)
+            goto L_32bc;
+        if (err == (s32)0x802110a0)
+            goto L_3418;
+        if (err != (s32)0x802110a1)
+            goto L_328c;
+        *(s32 *)((u8 *)drive + 0x10) = 32;
+        *(s32 *)((u8 *)drive + 0x0c) = 32;
+    }
+    goto L_3404;
+L_3418:
+    *(s32 *)((u8 *)drive + 0x0c) = 16;
+    *(s32 *)((u8 *)drive + 0x10) = 32;
+L_3404:
+    sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+    result = (s32)0x80210003;
+    goto L_32d0;
+
+L_3434:
+    sceKernelDelayThread(5000);
+    sceUmdMan_driver_1FE34641();
+    goto L_328c;
+L_344c:
+    sceKernelDelayThread(1000);
+    goto L_328c;
+
+L_3350:
+    result = sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
+    if (result < 0)
+        goto L_32d0;
+    result = (s32)0x80210001;
+    goto L_32d0;
+
+L_34a0:
+    sceUmdCache_driver_BBB3F604();
+    sceUmdCache_driver_40632C0B(req.handle, 0);
+    sceUmdCache_driver_0E629562(req.handle);
+    req = (Umd9660CacheReq){ 0 };
+    sceUmdCache_driver_CF91F80F();
+    goto L_307c;
+
+    return 0;   /* unreachable: the worker loops until the thread is deleted */
+}
+
+/*
+ * sub_4bb0: create and start the cache worker thread (priority 16, 2 KiB
+ * stack). The thread id is stashed for module shutdown and the cache-active
+ * latch is cleared before the thread is scheduled.
+ */
+static s32 umd9660_sub_4bb0(void)
+{
+    SceUID thid;
+
+    thid = sceKernelCreateThread("SceUmd9660CacheIO", umd9660CacheIoThread, 16, 2048, 1, NULL);
+    if (thid < 0)
+        return thid;
+
+    g_umd9660.unk13A0 = thid;
+    g_umd9660.cacheEnabled = 0;
+    sceKernelStartThread(thid, 0, NULL);
+    return 0;
 }
 
 /* sub_2124: validate the read parameters before entering the read engine. */
