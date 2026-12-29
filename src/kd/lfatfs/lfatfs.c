@@ -3239,8 +3239,88 @@ static int lfatfsDrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, v
 static int lfatfsDrvRemove(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
 static int lfatfsDrvMkdir(SceIoIob *iob, char *path, SceMode mode) { (void)iob; (void)path; (void)mode; return 0; }
 static int lfatfsDrvRmdir(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
-static int lfatfsDrvDopen(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
-static int lfatfsDrvDclose(SceIoIob *iob) { (void)iob; return 0; }
+/* argument block for the Dopen request run on the extended kernel stack */
+typedef struct {
+    SceIoIob   *iob;        /* +0x00 */
+    const char *path;       /* +0x04 */
+} LfatfsDopenArg;
+
+/*
+ * 0x4d6c : resolve a path on the unit named by iob->i_unit and attach the
+ * resulting node to iob->i_private for directory iteration. The leaf must be a
+ * directory; anything else is rejected and the node released.
+ */
+static int lfatfsRealDopen(SceIoIob *iob, const char *path)
+{
+    LfatfsFs   *fs = &g_lfatfsFs;
+    LfatfsUnit *unit;
+    LfatfsNode *node = NULL;
+    int idx, ret;
+
+    idx = iob->i_unit;
+    if (idx < 0 || idx >= fs->unitCount)
+        return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+    unit = &fs->units[idx];
+    if (!(unit->flags & 1))
+        return SCE_ERROR_KERNEL_NO_SUCH_DEVICE;
+
+    ret = lfatfsResolvePath(iob, &node, unit, path, NULL);
+    if (ret < 0)
+        return ret;
+    if (!(node->dirEntry[0x0b] & 0x10)) {       /* not a directory */
+        lfatfsFreeNode(node);
+        return SCE_ERROR_ERRNO_NOT_A_DIRECTORY;
+    }
+    iob->i_private = node;
+    return 0;
+}
+
+/* 0x3474 : unpack the Dopen request and run it on the extended kernel stack */
+static s32 lfatfsDopenWorker(void *argp)
+{
+    LfatfsDopenArg *arg = (LfatfsDopenArg *)argp;
+
+    return lfatfsRealDopen(arg->iob, arg->path);
+}
+
+/*
+ * 0x2214 : open a directory for iteration. Takes the power lock and driver
+ * mutex, flushes, then resolves and attaches the directory node on an extended
+ * kernel stack.
+ */
+static int lfatfsDrvDopen(SceIoIob *iob, char *path)
+{
+    LfatfsDopenArg arg;
+    int ret;
+
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    arg.iob  = iob;
+    arg.path = path;
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsDopenWorker, &arg);
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
+
+/*
+ * 0x22a0 : close a directory handle. A directory node is never dirty, so this
+ * simply frees it under the power lock and driver mutex.
+ */
+static int lfatfsDrvDclose(SceIoIob *iob)
+{
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    lfatfsFlush();
+    lfatfsFreeNode((LfatfsNode *)iob->i_private);
+    lfatfsFlush();
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return 0;
+}
 static int lfatfsDrvDread(SceIoIob *iob, SceIoDirent *dir) { (void)iob; (void)dir; return 0; }
 static int lfatfsDrvGetstat(SceIoIob *iob, char *path, SceIoStat *stat) { (void)iob; (void)path; (void)stat; return 0; }
 static int lfatfsDrvChstat(SceIoIob *iob, char *path, SceIoStat *stat, u32 bits) { (void)iob; (void)path; (void)stat; (void)bits; return 0; }
