@@ -153,6 +153,11 @@ static UsbBusCtrl g_ctrl = { .gpsDebugName = "USBGpsDebug_Driver" };
 static s32 sub_5eb0(void) __attribute__((noipa));
 /* Clears the accessory control word (retail sub_873c). */
 static s32 sub_873c(void) __attribute__((noinline));
+/* Another empty reserved hook, invoked (result ignored) from module_stop. */
+static s32 sub_5eb8(void) __attribute__((noipa));
+/* Reports whether the registered-driver list is empty; its result is ignored
+   by the only caller (module_stop), so noipa keeps retail's jal. */
+static s32 sub_874c(void) __attribute__((noipa));
 
 // Subroutine module_start - Address 0x00002D48
 s32 module_start(SceSize args __attribute__((unused)), void *argp __attribute__((unused)))
@@ -178,6 +183,44 @@ static s32 sub_5eb0(void)
 static s32 sub_873c(void)
 {
     g_ctrl.driverList = NULL;
+    return 0;
+}
+
+// Subroutine sub_5EB8 - Address 0x00005EB8
+static s32 sub_5eb8(void)
+{
+    return 0;
+}
+
+// Subroutine sub_874C - Address 0x0000874C
+static s32 sub_874c(void)
+{
+    return (g_ctrl.driverList == NULL) ? 0 : -1;
+}
+
+// Subroutine module_stop - Address 0x00002DB0
+s32 module_stop(SceSize args __attribute__((unused)), void *argp __attribute__((unused)))
+{
+    if (sceKernelWaitSema(g_ctrl.sema, 1, NULL) < 0)
+        return SCE_KERNEL_STOP_FAIL;
+    if (g_ctrl.started == 1) {
+        sceKernelSignalSema(g_ctrl.sema, 1);
+        return SCE_KERNEL_STOP_FAIL;
+    }
+    sub_874c();
+    sub_5eb8();
+    sceKernelDeleteSema(g_ctrl.sema);
+    g_ctrl.sema = 0;
+    return SCE_KERNEL_STOP_SUCCESS;
+}
+
+// Subroutine module_reboot_phase - Address 0x00002E30
+s32 module_reboot_phase(s32 argc, void *argp __attribute__((unused)))
+{
+    if (argc == 1)
+        sceKernelSignalSema(g_ctrl.sema, 1);
+    else if (argc == 2)
+        sceKernelWaitSema(g_ctrl.sema, 1, NULL);
     return 0;
 }
 
