@@ -20,6 +20,7 @@
 #include <common_imp.h>
 #include <threadman_kernel.h>
 #include <idstorage.h>
+#include <sysmem_sysclib.h>
 #include <net/psp_net_error.h>
 
 SCE_MODULE_INFO("sceWlan_Driver", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP
@@ -41,6 +42,7 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define SCE_WLAN_ERROR_NOT_ATTACHED             0x80410D0D  /* no device context */
 #define SCE_WLAN_ERROR_NO_ETHER_ADDR            0x80410D0E  /* cached MAC not valid yet */
 #define SCE_WLAN_ERROR_NOT_IN_GAMEMODE          0x80410D14  /* not in the GameMode-active state */
+#define SCE_WLAN_ERROR_IN_GAMEMODE              0x80410D82  /* op needs the non-GameMode state */
 
 /*
  * Wi-Fi device context. Field offsets are verified against the 6.60 retail
@@ -405,16 +407,100 @@ s32 sceWlanGPUnRegisterCallback(void)
     return 0;
 }
 
-s32 sceWlanDrv_lib_81579D36(s32 arg0)
+/*
+ * Worker behind sceWlanDrv_lib_81579D36: load a block of GameMode connection
+ * parameters from the caller's struct into the device's GP register area. Only
+ * valid while NOT in the GameMode-active state (else SCE_WLAN_ERROR_IN_GAMEMODE);
+ * the five words at arg[0..4] and the two 4-byte fields at arg+0x14 / arg+0x18
+ * are copied into hwDev at 0x574.. / 0x5D4 / 0x5E0.. / 0x5E4...
+ */
+static s32 wlan81579D36Locked(WlanContext *ctx, const u32 *arg)
 {
-    (void)arg0;
-    return 0;
+    u8 *hw;
+    s32 ret;
+
+    wlanLock(ctx);
+    hw = (u8 *)ctx->hwDev;
+
+    if (ctx->flags & 0x800) {
+        ret = SCE_WLAN_ERROR_IN_GAMEMODE;
+    } else {
+        const u8 *src = (const u8 *)arg;
+        s32 i;
+
+        *(u32 *)(hw + 0x574) = arg[0];
+        *(u32 *)(hw + 0x578) = arg[1];
+        *(u32 *)(hw + 0x57C) = arg[2];
+        *(u32 *)(hw + 0x580) = arg[3];
+        *(u32 *)(hw + 0x5D4) = arg[4];
+        for (i = 0; i < 4; i++) {
+            hw[0x5E0 + i] = src[0x14 + i];
+            hw[0x5E4 + i] = src[0x18 + i];
+        }
+        ret = 0;
+    }
+
+    wlanUnlock(ctx);
+    return ret;
 }
 
-s32 sceWlanDrv_lib_5BAA1FE5(s32 arg0)
+s32 sceWlanDrv_lib_81579D36(const void *arg)
 {
-    (void)arg0;
-    return 0;
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+    s32 ret;
+
+    if (!pspK1PtrOk(arg))
+        ret = SCE_NET_WLAN_ERROR_INVALID_ARG;
+    else
+        ret = wlan81579D36Locked(ctx, (const u32 *)arg);
+
+    pspSetK1(oldK1);
+    return ret;
+}
+
+/*
+ * Worker behind sceWlanDrv_lib_5BAA1FE5: reset the device's GameMode receive
+ * bookkeeping. Only valid while NOT in the GameMode-active state (else
+ * SCE_WLAN_ERROR_IN_GAMEMODE). Stores the caller's value at hwDev+0x570, clears
+ * the 64-byte slot table at hwDev+0x588 and the surrounding counters, and seeds
+ * hwDev+0x5D0 from the context byte at +0xB2.
+ */
+static s32 wlan5BAA1FE5Locked(WlanContext *ctx, s32 arg)
+{
+    u8 *hw;
+    s32 ret;
+
+    wlanLock(ctx);
+    hw = (u8 *)ctx->hwDev;
+
+    if (ctx->flags & 0x800) {
+        ret = SCE_WLAN_ERROR_IN_GAMEMODE;
+    } else {
+        *(s32 *)(hw + 0x570) = arg;
+        memset(hw + 0x588, 0, 64);
+        *(s32 *)(hw + 0x584) = 0;
+        *(s16 *)(hw + 0x5C8) = 0;
+        *(s16 *)(hw + 0x5CA) = 0;
+        *(s32 *)(hw + 0x5CC) = 0;
+        *(s32 *)(hw + 0x5DC) = 0;
+        *(s32 *)(hw + 0x5D0) = *((const u8 *)ctx + 0xB2);
+        *(s32 *)(hw + 0x5D8) = 0;
+        ret = 0;
+    }
+
+    wlanUnlock(ctx);
+    return ret;
+}
+
+s32 sceWlanDrv_lib_5BAA1FE5(s32 arg)
+{
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+    s32 ret = wlan5BAA1FE5Locked(ctx, arg);
+
+    pspSetK1(oldK1);
+    return ret;
 }
 
 s32 sceWlanDrv_lib_4C14BACA(s32 arg0)
@@ -521,7 +607,7 @@ s32 sceWlanDrv_driver_EEC2F8AB(s32, void *, u32) __attribute__((alias("sceWlanGP
 s32 sceWlanDrv_driver_04DBA413(s32, s32, s32, s32) __attribute__((alias("sceWlanGPRecv")));
 s32 sceWlanDrv_driver_02E66C38(SceUID) __attribute__((alias("sceWlanGPRegisterCallback")));
 s32 sceWlanDrv_driver_54764A18(void) __attribute__((alias("sceWlanGPUnRegisterCallback")));
-s32 sceWlanDrv_driver_5E3A5AD3(s32) __attribute__((alias("sceWlanDrv_lib_81579D36")));
+s32 sceWlanDrv_driver_5E3A5AD3(const void *) __attribute__((alias("sceWlanDrv_lib_81579D36")));
 s32 sceWlanDrv_driver_B17481BB(s32) __attribute__((alias("sceWlanDrv_lib_5BAA1FE5")));
 s32 sceWlanDrv_driver_F713143F(s32) __attribute__((alias("sceWlanDrv_lib_4C14BACA")));
 s32 sceWlanDrv_driver_041810C3(s32) __attribute__((alias("sceWlanDrv_lib_2D0FAE4E")));
