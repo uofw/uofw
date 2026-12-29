@@ -84,6 +84,16 @@ static UmdManInsEjectCb g_insEjectCb[2];   /* v0xA3A8 */
 static s32    g_imposeCbGp;                /* v0xA470 - registrant's gp */
 static void  *g_imposeCbArg;               /* v0xA474 - user argument */
 static void  *g_imposeCb;                  /* v0xA478 - callback entry point */
+/*
+ * Second single-registrant callback (retail globals v0xA46C/A484/A488),
+ * registered by 0x3A6DE7D6 and cleared by 0x57FDAC38. The worker-thread
+ * dispatcher at retail 0xabd0 invokes it with the registrant's gp active;
+ * the exact event it reports is reversed with that dispatcher (reviewer may
+ * refine the name).
+ */
+static void  *g_detectCb;                  /* v0xA46C - callback entry point */
+static s32    g_detectCbGp;                /* v0xA484 - registrant's gp */
+static void  *g_detectCbArg;               /* v0xA488 - user argument */
 static s32    g_notifyState;               /* v0xA3C8 - gates detect-callback notify masking */
 static SceUID g_driveStatEvf;              /* v0x91C0 - drive-status change event flag */
 static s32    g_cachedPresence;            /* v0xA45C - cached media-presence flag */
@@ -3260,16 +3270,49 @@ void sceUmdMan_driver_806CE160(s32 value)
     g_a460 = value;
 }
 
-// 0xab3c  0x3a6de7d6  TODO: reverse
-s32 sceUmdMan_driver_3A6DE7D6(void)
+/* 0x4b14 - return the drive-status change event-flag id. */
+static SceUID umdManGetDriveStatEvf(void) __attribute__((noinline));
+static SceUID umdManGetDriveStatEvf(void)
 {
+    return g_driveStatEvf;
+}
+
+/*
+ * 0xab3c  0x3A6DE7D6 - register the detect callback (saving the caller's gp,
+ * like the impose registry). A NULL callback is rejected with 0x80010016. On a
+ * DVD drive the drive-status event flag is pulsed (bit 16) once registered so a
+ * waiter re-evaluates immediately.
+ */
+s32 sceUmdMan_driver_3A6DE7D6(void *cb, void *cbArg)
+{
+    s32 intr;
+    s32 gp;
+
+    if (cb == NULL)
+        return 0x80010016;
+
+    intr = sceKernelCpuSuspendIntr();
+    __asm__ __volatile__ ("move %0, $gp" : "=r" (gp));
+    g_detectCbGp  = gp;
+    g_detectCbArg = cbArg;
+    g_detectCb    = cb;
+    sceKernelCpuResumeIntr(intr);
+
+    if (sceAtaIsDvdDrive() != 0)
+        sceKernelSetEventFlag(umdManGetDriveStatEvf(), 16);
     return 0;
 }
 
-// 0xb460  0x57fdac38  TODO: reverse
-s32 sceUmdMan_driver_57FDAC38(void)
+/* 0xb460  0x57FDAC38 - clear the detect callback registration. */
+void sceUmdMan_driver_57FDAC38(void)
 {
-    return 0;
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    g_detectCbGp  = 0;
+    g_detectCbArg = NULL;
+    g_detectCb    = NULL;
+    sceKernelCpuResumeIntr(intr);
 }
 
 /* 0xb49c  0x80D31D5D - register the single impose callback (saving caller's gp) */
