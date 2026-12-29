@@ -211,8 +211,8 @@ static SceSysEventHandler g_umdSysEvent;   /* v0x0040 - power SysEvent handler, 
 static s32  g_drivePoweredUp;              /* v0x008C - latched when the mode-1 power-up path of
                                             * the drive-power sequencer completes (inferred) */
 static s32  g_leptonPowerPending;          /* v0x91C4 - gate read on the mode-0 power-down path
-                                            * of the drive-power sequencer (inferred; the setter
-                                            * is not yet reversed) */
+                                            * of the drive-power sequencer (inferred); set by
+                                            * umdManSetLeptonPowerPending (v0x4b98) */
 static s32  g_driveFixupNeeded;            /* v0xA494 - when 1, the mode-1 power-up path runs the
                                             * firmware-version data fix-up command (inferred) */
 static u8   g_driveFwVer[0xA29C - 0xA264]; /* v0xA264 - drive firmware-version string, matched
@@ -309,6 +309,53 @@ static s32  umdManDmaIssue(s32 sel);
 static s32  umdManDmaWait(s32 sel, u32 *out, s32 arg);
 static s32  umdManDmaCheckStatus(u32 *out);
 static s32  umdManDmaDispatch(s32 sel, s32 len, const u32 *desc);
+
+/*
+ * Imports used only by the lifecycle back-half (module_reboot_before and its
+ * SPK re-authentication helpers). sceKernelDcacheWritebackRange comes from
+ * <sysmem_utils_kernel.h>; the ATAPI IE command engine's Exec/AccessDataPort
+ * variants come from <ata.h>. The rest are not declared by the headers umdman
+ * includes, so they stay declared locally here.
+ */
+extern s32  LoadExecForKernel_BC26BEEF(void *opt, s32 notUpdater);    /* 0xBC26BEEF */
+extern s32  sceKernelTerminateThread(SceUID thid);                    /* 0x616403BA */
+extern s32  sceIdStorageLookup(u16 key, u32 offset, void *buf, u32 len); /* 0x6FE062D1 */
+extern s32  sceSysregAtaResetEnable(void);                            /* 0x64C8E8DD */
+extern s32  sceSysregAtaIoDisable(void);                              /* 0xEB5C723A */
+extern s32  sceSysregAtaClkDisable(void);                             /* 0xFC5CDD48 */
+extern s32  sceAtaCheckPacketCmdCompleteIE(SceAtaCtx *ctx, s32 len);  /* 0x2F774AE3 */
+extern s32  sceAtaScanDevice(void);                                   /* 0x6E639701 */
+extern s32  sceAta_driver_C144826E(void *buf);                        /* 0xC144826E */
+
+/*
+ * Private leaves of the reboot-before path, defined after it near the end of
+ * the file (names of the opaque SPK helpers are inferred).
+ */
+static s32  umdManDisableDriveSubIntr(void);           /* v0x90c8, inferred */
+static void umdManTerminateCbThread(void);             /* v0xe15c, inferred */
+static s32  umdManQueryMediaPresent(void);             /* v0xa29c, inferred */
+static s32  umdManSpkStart(s32 arg);                   /* v0xa5f0, inferred */
+static s32  umdManSpkExec(s32 device);                 /* v0xbf2c, inferred */
+static s32  umdManSpkKeyBufSize(void);                 /* v0x01cc, inferred */
+static s32  umdManSpkReadIdStorage(s32 size);          /* v0x0234, inferred */
+static s32  umdManSpkLoadIdStorage(void);              /* v0x2628, inferred */
+static s32  umdManAtaExecPacketClass1IE(void *drive);  /* v0x4a54, inferred */
+static s32  umdManExecReqSenseIE(void *drive, void *buf, s32 len); /* v0x6ff8, inferred */
+static s32  umdManCacheFwVer(void *drive);             /* v0x7b10, inferred */
+static void umdManSetLeptonPowerPending(s32 value);    /* v0x4b98 */
+
+/*
+ * Lifecycle helpers defined later in the file but called by
+ * module_reboot_before above them, so forward-declared here.
+ */
+static SceUID umdManGetDriveStatEvf(void) __attribute__((noinline));
+static __attribute__((noinline)) s32  umdManGetLeptonPowerPending(void);
+static __attribute__((noinline)) s32  umdManGetActivated(void);
+static __attribute__((noinline)) void umdManSetAtaIntrState(s32 flags);
+static s32  umdManDispatchPower(s32 cmd, s32 param);
+static __attribute__((noinline)) s32  umdManDrivePowerCtrl(s32 mode, s32 arg2);
+static __attribute__((noinline)) s32  umdManReleaseDriveIntrHandlers(void);
+s32 sceUmdManLPNAssertWakeup(void);
 
 /*
  * The ATAPI device signature byte (0xB0 = UMD drive) that sceAta stores while
@@ -863,14 +910,69 @@ s32 module_start(SceSize argc, const void *argp)
 }
 
 /*
- * 0x9ddc - called before a reboot: stops the worker thread and waits for the
- * ATA layer to go idle.
- * TODO: reverse fully.
+ * 0x9ddc - reboot-phase handler. Under an interrupt lock it tears the drive
+ * subsystem down (disables the door sub-interrupt, drops the wake-up request,
+ * stops the callback thread and parks the power state), then waits for the ATA
+ * layer to report idle. If a Lepton power transition is pending it brings the
+ * drive back the way the activation state requires, and when LoadExec is doing
+ * a full reboot (not an in-place update) it re-authenticates the UMD drive and
+ * finally gates the drive hardware off. arg0 is the LoadExec reboot parameter.
  */
-s32 module_reboot_before(SceSize argc, const void *argp)
+s32 module_reboot_before(void *arg0, s32 arg1, s32 arg2, s32 arg3)
 {
-    (void)argc;
-    (void)argp;
+    s32 evf;
+    s32 intr;
+    u32 bits;
+
+    (void)arg1;
+    (void)arg2;
+    (void)arg3;
+
+    evf  = umdManGetDriveStatEvf();
+    intr = sceKernelCpuSuspendIntr();
+    if (sceAtaIsUmdDrive() != 0) {
+        umdManDisableDriveSubIntr();
+        sceUmdManLPNNegateWakeup();
+    }
+    umdManSetAtaIntrState(8);
+    umdManSetCachedPresence(0);
+    umdManTerminateCbThread();
+    umdManDispatchPower(8, -1);
+    sceKernelCpuResumeIntr(intr);
+    sceKernelWaitEventFlag(evf, 4, SCE_KERNEL_EW_OR | SCE_KERNEL_EW_CLEAR_PAT,
+                           &bits, NULL);
+
+    if (umdManGetLeptonPowerPending() != 0) {
+        if (umdManGetActivated() == 1) {
+            umdManSpkStart(0);
+            umdManDmaReset();
+            sceAtaDoSoftResetBit();
+        } else if (sceAtaIsUmdDrive() != 0) {
+            umdManDrivePowerCtrl(1, 0);
+        } else if (sceAtaIsDvdDrive() != 0) {
+            sceAta_driver_4222D6F3();
+            sceKernelDelayThread(10000);
+        }
+    }
+
+    if (LoadExecForKernel_BC26BEEF(arg0, 0) > 0 && sceAtaIsUmdDrive() != 0) {
+        if (umdManQueryMediaPresent() != 0)
+            sceUmdManLPNAssertWakeup();
+    }
+
+    umdManReleaseDriveIntrHandlers();
+
+    if (LoadExecForKernel_BC26BEEF(arg0, 0) == 0 && sceAtaIsUmdDrive() != 0 &&
+        sceSysconGetLeptonPowerCtrl() != 0) {
+        sceSysregAtaIoDisable();
+        sceSysregAtaResetEnable();
+        sceSysregAtaBusClockDisable();
+        sceSysregAtaClkDisable();
+        sceSysconResetDevice(2, 1);
+        sceClockgenLeptonClkDisable();
+        sceSysconCtrlLeptonPower(0);
+    }
+
     return 0;
 }
 
@@ -4904,5 +5006,298 @@ s32 sceUmdMan_driver_291AE376(void)
     }
     sceKernelCpuResumeIntr(intr);
     return 0;
+}
+
+/* ===================================================================== *
+ *  Reboot-before leaves (private; opaque SPK helper names are inferred)
+ * ===================================================================== */
+
+/*
+ * v0x90c8 - disable the drive's door/media sub-interrupt (sub-interrupt 26 of
+ * interrupt 4) under an interrupt lock.
+ */
+static s32 umdManDisableDriveSubIntr(void)   /* inferred */
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret  = sceKernelDisableSubIntr(4, 26);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/* v0xe15c - terminate the UMD callback worker thread. */
+static void umdManTerminateCbThread(void)   /* inferred */
+{
+    sceKernelTerminateThread(g_cbThreadId);
+}
+
+/* v0xa29c - report whether media is present, using the drive-type-specific
+ * presence check. */
+static s32 umdManQueryMediaPresent(void)   /* inferred */
+{
+    if (sceAtaIsDvdDrive() != 0)
+        return umdManDvdMediaPresent();
+    return umdManUmdMediaPresent();
+}
+
+/* v0x4b98 - set the pending-Lepton-power-transition flag, clamping a negative
+ * request to 0. */
+static void umdManSetLeptonPowerPending(s32 value)   /* inferred */
+{
+    g_leptonPowerPending = value < 0 ? 0 : value;
+}
+
+/*
+ * v0x01cc - size (rounded up to a 512-byte multiple) of the id-storage key
+ * buffer: a 192-byte header plus 20 bytes per key, the key count coming from
+ * id-storage leaf 0x102 at offset 0x8C.
+ */
+static s32 umdManSpkKeyBufSize(void)   /* inferred */
+{
+    s32 count = 0;
+    s32 ret;
+    s32 size;
+
+    ret = sceIdStorageLookup(0x102, 0x8C, &count, 4);
+    if (ret < 0)
+        return ret;
+    size = count * 20 + 192;
+    if ((size & 0x1FF) != 0)
+        return ((size >> 9) + 1) << 9;
+    return (size >> 9) << 9;
+}
+
+/*
+ * v0x0234 - read the id-storage key leaves (0x102, 0x103, ...) into the SPK
+ * key buffer (retail v0x81C0), then flush the data cache over what was read.
+ */
+static s32 umdManSpkReadIdStorage(s32 size)   /* inferred */
+{
+    u8 *buf = (u8 *)g_spkCtx + 0x8000;   /* retail v0x81C0 */
+    s32 count;
+    s32 i;
+
+    count = (size & 0x1FF) != 0 ? (size >> 9) + 1 : size >> 9;
+    for (i = 0; i < count; i++) {
+        s32 ret = sceIdStorageLookup((u16)(258 + i), 0, buf + i * 512, 512);
+        if (ret < 0)
+            return ret;
+    }
+    sceKernelDcacheWritebackRange(buf, (u32)(count << 9));
+    sceKernelDelayThread(5000);
+    return 0;
+}
+
+/* v0x2628 - load the id-storage keys into the SPK key buffer. */
+static s32 umdManSpkLoadIdStorage(void)   /* inferred */
+{
+    s32 size;
+
+    size = umdManSpkKeyBufSize();
+    if (size < 0)
+        return size;
+    return umdManSpkReadIdStorage(size);
+}
+
+/*
+ * v0x4a54 - issue a bare interrupt-enabled ATAPI PACKET command (transfer
+ * class 1, no data phase). Used by the SPK re-auth poll loop to kick the drive
+ * and read back its command status.
+ */
+static s32 umdManAtaExecPacketClass1IE(void *drive)   /* inferred */
+{
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL || *(void **)drive == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ata = (SceAtaCtx *)(*(void **)drive);
+    ata->packetClass = 1;
+    ata->desc2 = &desc;
+    ret = sceAtaExecPacketCmdIE(ata, 1, 8192, 0, 0, 0, 0);
+
+    umdManAtaEnd(drive, ret);
+    return ret;
+}
+
+/*
+ * v0x6ff8 - interrupt-enabled REQUEST SENSE (the IE twin of
+ * sceUmdExecReqSenseCmd): sense data lands in the caller's buffer, len drives
+ * both the command block and the data-port transfer.
+ */
+static s32 umdManExecReqSenseIE(void *drive, void *buf, s32 len)   /* inferred */
+{
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 cmd;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || buf == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(3, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            desc.buf = buf;
+            ata->desc2 = &desc;
+            cmd = len;
+            ret = sceAtaExecPacketCmdIE(ata, 1, 8192, 0, 0, 3, (s32)&cmd);
+            if (ret == 0)
+                ret = sceAtaAccessDataPortIE(ata, (s32)ata->packetClass, 2, len);
+            if (ret == 0)
+                ret = sceAtaCheckPacketCmdCompleteIE(ata, len);
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
+}
+
+/*
+ * v0x7b10 - run an ATAPI INQUIRY and cache the 20-byte firmware-version field
+ * (inquiry bytes 36..55) in g_driveFwVer for the power-up fix-up path.
+ */
+static s32 umdManCacheFwVer(void *drive)   /* inferred */
+{
+    u8  inq[56];
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    ret = sceUmdManGetInquiry(drive, sizeof(inq), inq);
+    if (ret != 0)
+        return ret;
+    memcpy(g_driveFwVer, &inq[36], 20);
+    return 0;
+}
+
+/*
+ * v0xbf2c - re-authenticate the UMD drive after a Lepton power transition.
+ * Brings the drive up (or re-fetches it if power is already pending), stamps
+ * the drive id into the ATA context, loads the id-storage keys, then issues
+ * the PACKET command inside an alarm-bounded poll loop that requests sense and
+ * inspects the drive status until the command completes, times out or is
+ * cancelled. On success it reloads the keys once more and refreshes the cached
+ * firmware version.
+ */
+static s32 umdManSpkExec(s32 device)   /* inferred */
+{
+    void *drive;
+    SceUID alarmId;
+    s32 r;
+    s32 ret = 0;
+
+    if (umdManGetLeptonPowerPending() != 0) {
+        drive = sceUmdManGetUmdDrive(device);
+        if (drive == NULL || *(void **)drive == NULL)
+            return 0x80010016;
+    } else {
+        drive = sceUmdManStart(device);
+        if (drive == NULL || *(void **)drive == NULL)
+            return 0x8021100B;
+        sceAtaScanDevice();
+        sceAtaSelectDevice((s8)device);
+        sceAta_driver_C144826E((u8 *)g_spkCtx + 0x4A94);   /* retail v0x4C54 */
+        *(u8 *)(*(void **)drive) = (u8)device;
+        if (umdManSpkLoadIdStorage() != 0)
+            return 0xC0212007;
+    }
+
+    /* v0xbff4: reset the bus and start the alarm-bounded poll loop. */
+    sceAtaWaitBusBusyIE();
+    (void)*(volatile u8 *)0xBD70000E;
+    sceAtaDoSoftResetBit();
+    alarmId = sceUmdManSetAlarm(10000000);
+    *(u32 *)((u8 *)drive + 0x28) = 0;
+
+    for (;;) {
+        *(u32 *)((u8 *)drive + 0x2C) = 0;
+        *(u32 *)((u8 *)drive + 0x30) = 0;
+        *(u32 *)((u8 *)drive + 0x34) = 0;
+        *(u16 *)((u8 *)drive + 0x38) = 0;
+
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            /* v0xc170: timed out. */
+            sceAtaWaitBusBusyIE();
+            (void)*(volatile u8 *)0xBD70000E;
+            sceAtaDoSoftResetBit();
+            return 0x80010074;
+        }
+
+        r = umdManAtaExecPacketClass1IE(drive);
+        ret = r;
+        if ((u32)r == 0x80210003 || (u32)r == 0x802110A0 ||
+            (u32)r == 0x802110A1) {
+            /* v0xc0fc/c100: command dispatched - record the geometry. */
+            *(u32 *)((u8 *)drive + 0x10) = 32;
+            *(u32 *)((u8 *)drive + 0x0C) = 16;
+            ret = 0;
+            break;
+        }
+        if ((u32)r == 0x80010016)
+            break;   /* v0xc090: cancelled - keep the error. */
+
+        /* v0xc098: not finished - back off, request sense, inspect status. */
+        sceKernelDelayThread(50000);
+        umdManExecReqSenseIE(drive, (u8 *)drive + 0x28, 18);
+        {
+            u8  hw  = *(volatile u8 *)0xBD70000E;
+            s32 drq = (hw >> 7) ^ 1;
+            if ((*(u8 *)((u8 *)drive + 0x2A) & 0xf) == 2 &&
+                *(u16 *)((u8 *)drive + 0x34) == 0x23A && drq != 0) {
+                *(u32 *)((u8 *)drive + 0x10) = 32;
+                *(u32 *)((u8 *)drive + 0x0C) = 16;
+                ret = 0;
+                break;
+            }
+        }
+        sceKernelDelayThread(50000);
+        *(u32 *)((u8 *)drive + 0x28) = 0;
+    }
+
+    /* v0xc110: tear the command down; reload keys unless power is pending. */
+    sceUmdManCancelAlarm(alarmId);
+    sceAtaWaitBusBusyIE();
+    (void)*(volatile u8 *)0xBD70000E;
+    sceAtaDoSoftResetBit();
+    if (umdManGetLeptonPowerPending() == 0) {
+        ret = umdManSpkLoadIdStorage();
+        if (ret != 0)
+            return 0xC0212007;
+        umdManCacheFwVer(drive);
+        umdManSetLeptonPowerPending(1);
+    }
+    sceSysregAtaBusClockDisable();
+    return ret;
+}
+
+/*
+ * v0xa5f0 - run SPK re-authentication for the UMD drive only (arg must be 0;
+ * a DVD drive needs none).
+ */
+static s32 umdManSpkStart(s32 arg)   /* inferred */
+{
+    if (arg != 0)
+        return 0x80010016;
+    if (sceAtaIsDvdDrive() != 0)
+        return 0;
+    return umdManSpkExec(0);
 }
 
