@@ -19,6 +19,7 @@
  */
 
 #include <common_imp.h>
+#include <interruptman.h>
 #include <threadman_kernel.h>
 #include <usbbus.h>
 
@@ -27,9 +28,11 @@ SCE_MODULE_INFO("sceUSB_Driver", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP
                                  | SCE_MODULE_ATTR_EXCLUSIVE_START, 1, 10);
 SCE_SDK_VERSION(SDK_VERSION);
 
-/* uOFW note: community USB headers call this PSP_USB_ERROR_BUS_DRIVER_NOT_STARTED;
-   value verified from the usb.prx disassembly. */
+/* uOFW note: exact SCE names unknown, values verified from the usb.prx disassembly. */
+#define SCE_ERROR_USB_INVALID_ARGUMENT        0x80243002
 #define SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED  0x80243007
+#define SCE_ERROR_USB_WAIT_TIMEOUT            0x80243008
+#define SCE_ERROR_USB_WAIT_CANCELED           0x80243009
 
 /*
  * The USB bus driver's global control block. A single instance lives in the
@@ -100,6 +103,90 @@ static s32 sub_873c(void)
 s32 sceUsbGetState(void)
 {
     return g_ctrl.unkE8 | g_ctrl.unkEC | g_ctrl.unkF0;
+}
+
+/*
+ * Worker shared by sceUsbWaitState and sceUsbWaitStateCB. Waits on the USB
+ * state event flag until the requested state bits are reached (or the timeout
+ * elapses / the wait is cancelled) and returns the current USB state.
+ *
+ * In SCE_EVENT_WAITAND mode (waitMode == 0) the requested bit pattern is
+ * validated: at most one bit may be set in each of the low four nibbles, and
+ * bit 0x100 is mutually exclusive with bits 0x6.
+ */
+// Subroutine sub_3150 - Address 0x00003150
+static s32 usbWaitState(u32 waitState, u32 waitMode, SceUInt *timeout, s32 isCb)
+    __attribute__((noinline));
+static s32 usbWaitState(u32 waitState, u32 waitMode, SceUInt *timeout, s32 isCb)
+{
+    s32 oldK1;
+    s32 ret;
+
+    if (g_ctrl.started == 0)
+        return SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED;
+
+    oldK1 = pspShiftK1();
+
+    if (sceKernelIsIntrContext()) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_KERNEL_CANNOT_BE_CALLED_FROM_INTERRUPT;
+    }
+    if (!pspK1StaBufOk(timeout, sizeof(SceUInt))) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_KERNEL_ILLEGAL_ADDR;
+    }
+
+    if (waitMode == 0) {
+        u32 bits = waitState;
+        s32 grp;
+
+        for (grp = 0; grp < 4; grp++) {
+            s32 cnt = 0;
+            s32 i;
+
+            for (i = 0; i < 4; i++) {
+                cnt += (s32)(bits & 1);
+                bits >>= 1;
+            }
+            if (cnt >= 2) {
+                pspSetK1(oldK1);
+                return SCE_ERROR_USB_INVALID_ARGUMENT;
+            }
+        }
+        if ((waitState & 0x100) && (waitState & 0x6)) {
+            pspSetK1(oldK1);
+            return SCE_ERROR_USB_INVALID_ARGUMENT;
+        }
+    }
+
+    if (isCb)
+        ret = sceKernelWaitEventFlagCB(g_ctrl.evFlag, waitState, waitMode, NULL, timeout);
+    else
+        ret = sceKernelWaitEventFlag(g_ctrl.evFlag, waitState, waitMode, NULL, timeout);
+
+    if (ret < 0) {
+        pspSetK1(oldK1);
+        if ((u32)ret == SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return SCE_ERROR_USB_WAIT_TIMEOUT;
+        if ((u32)ret == SCE_ERROR_KERNEL_WAIT_CANCELLED)
+            return SCE_ERROR_USB_WAIT_CANCELED;
+        return ret;
+    }
+
+    pspSetK1(oldK1);
+    return g_ctrl.unkE8 | g_ctrl.unkEC | g_ctrl.unkF0;
+}
+
+// Subroutine sceUsbWaitState - Address 0x00002F90 - Export 0x5BE0E002
+s32 sceUsbWaitState(u32 waitState, u32 waitMode, SceUInt *timeout)
+{
+    return usbWaitState(waitState, waitMode, timeout, 0);
+}
+
+// Subroutine sceUsbWaitStateCB - Address 0x00002FAC - Export 0x616F2B61
+s32 sceUsbWaitStateCB(u32 waitState, u32 waitMode, SceUInt *timeout)
+{
+    return usbWaitState(waitState, waitMode, timeout, 1);
 }
 
 // Subroutine sceUsbWaitCancel - Address 0x00002FC8 - Export 0x1C360735
