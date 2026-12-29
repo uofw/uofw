@@ -76,6 +76,7 @@ extern s32 sceUmdMan_driver_1FE34641(void);                 /* sceUmdManSoftRese
 extern s32 sceUmdMan_driver_2CE918B1(void);                 /* sceUmdManGetCommandTimerFlag */
 extern s32 sceUmdMan_driver_17F40D76(void);                 /* raw */
 extern s32 sceUmdMan_driver_C8D137FA(const void *senseBuf); /* map SCSI sense data to an error code */
+extern s32 sceUmdMan_driver_77E81350(void *drive, const void *scsiCmd); /* execute a short SCSI command */
 extern u32 sceUmdMan_driver_F31D8208(void);                 /* base LBA offset for the current medium */
 
 /*
@@ -440,17 +441,104 @@ static void umd9660CacheSigWatchdog(s32 a, s32 b)
         sceKernelDelayThread(hash);
 }
 
-/* sub_4cf0: invalidate a data-cache range (stubbed until the C3 leaf pass). */
+/*
+ * sub_4cf0: flush a data-cache range [addr, addr+len) before/after a DMA.
+ *
+ * Both ends 64-byte aligned  -> a plain invalidate of the whole range.
+ * Short unaligned range (<64) -> one hit-writeback-invalidate on addr's line.
+ * Otherwise                   -> writeback-invalidate the unaligned head and
+ *                                tail (which may share a line with untouched
+ *                                data) and plain-invalidate the aligned middle.
+ */
 static void umd9660InvalidateCache(void *addr, s32 len)
 {
-    (void)addr; (void)len;
+    u8 *start = (u8 *)addr;
+    u8 *end;
+    u8 *alignedStart;
+    u8 *alignedEnd;
+
+    if ((((u32)start | (u32)len) & 0x3f) == 0) {
+        sceKernelDcacheInvalidateRange(start, (u32)len);
+        return;
+    }
+
+    end = start + len;
+    if ((u32)len < 64) {
+        __asm__ volatile ("cache 0x1b, 0(%0)" : : "r" (start) : "memory");
+        return;
+    }
+
+    alignedStart = (u8 *)((((u32)start - 1) | 0x3f) + 1);
+    alignedEnd = (u8 *)((u32)end & ~0x3fu);
+    if (start != alignedStart)
+        sceKernelDcacheWritebackInvalidateRange(start, (u32)(alignedStart - start));
+    sceKernelDcacheInvalidateRange(alignedStart, (u32)(alignedEnd - alignedStart));
+    if (end != alignedEnd)
+        sceKernelDcacheWritebackInvalidateRange(alignedEnd, (u32)(end - alignedEnd));
 }
 
-/* sub_3cac: error-recovery worker (stubbed until the C3 leaf pass). */
+/*
+ * sub_3cac: run one short recovery SCSI command (rc->op selects it) under a
+ * 10-second watchdog, retrying while the drive reports a transient sense.
+ *
+ * The three payload bytes are packed into an 8-byte command block on the
+ * stack (two halfwords and the low two bits of the opcode byte), then handed
+ * to sceUmdMan_driver_77E81350. On failure the SCSI sense is fetched into the
+ * drive's sense buffer (drive+0x28) and mapped to an error; sense 0x802110b1
+ * is terminal, anything else loops until it clears or the timer fires.
+ */
 static s32 umd9660_sub_3cac(Umd9660Pool *unit, Umd9660RecoverCmd *rc)
 {
-    (void)unit; (void)rc;
-    return 0;
+    struct {
+        u16 w0;
+        u16 w2;
+        u8 b4;
+        u8 b5;
+        u8 b6;
+        u8 b7;
+    } scsiCmd;
+    u8 *sense;
+    SceUID alarm;
+    s32 result = (s32)0x80010074;
+
+    if (unit == NULL || rc == NULL)
+        return (s32)0x80010016;
+    if (sceUmdMan_driver_65E2B3E0() != 0)   /* medium is not a UMD */
+        return (s32)0x80010016;
+    if ((u32)rc->op >= 4)
+        return 0;
+
+    scsiCmd.w0 = (u16)rc->unk10;
+    scsiCmd.w2 = (u16)rc->unk14;
+    scsiCmd.b6 = (u8)(rc->op & 3);
+
+    sense = (u8 *)unit->drive + 0x28;
+    sceUmdMan_driver_0DC8D26D();                       /* take the drive sema */
+    alarm = sceUmdMan_driver_6519F8D1(10000000);       /* 10 s watchdog */
+
+    for (;;) {
+        if (sceUmdMan_driver_2CE918B1() == 1) {        /* timer already fired */
+            result = (s32)0x80010074;
+            break;
+        }
+        result = sceUmdMan_driver_77E81350(unit->drive, &scsiCmd);
+        if (result == 0)
+            break;
+        if (result == (s32)0x80211020) {
+            result = (s32)0x80210001;
+            break;
+        }
+        sceUmdMan_driver_2CBE959B(unit->drive, sense, 18);
+        result = sceUmdMan_driver_C8D137FA(sense);
+        if (result == (s32)0x802110b1) {               /* terminal sense */
+            sceUmdMan_driver_17F40D76();
+            break;
+        }
+    }
+
+    sceUmdMan_driver_709E7035(alarm);
+    sceUmdMan_driver_B0A43DA7();                        /* release the sema */
+    return result;
 }
 
 /* sub_5d4c: read-ahead contiguity probe (stubbed until the C3 leaf pass). */
