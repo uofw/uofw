@@ -194,6 +194,64 @@ typedef struct {
     u32 align;              /* +0x04 : 0x40 */
 } LflashFplOptParam;
 
+/*
+ * ---------------------------------------------------------------------------
+ * flashfat FAT filesystem layer
+ * ---------------------------------------------------------------------------
+ */
+
+/*
+ * Per-volume filesystem unit (retail 628 bytes). lfatfsInitFs pre-allocates
+ * "-unit=" of these; a volume claims a free one (flags bit0) when it is mounted.
+ * The remaining fields (BPB geometry, FAT/root/data layout, mount block device)
+ * are filled by the mount path and decoded there.
+ */
+typedef struct LfatfsUnit {
+    u32 flags;              /* +0x000 : bit0 = unit in use */
+    u8  reserved04[0x270];  /* +0x004..0x273 : TBD (mount/open) */
+} LfatfsUnit;
+
+/*
+ * Directory / path node cache entry (retail 84 bytes). lfatfsInitFs threads
+ * "-node=" of these onto a singly-linked free list through the +0x00 field.
+ */
+typedef struct LfatfsNode {
+    struct LfatfsNode *next;    /* +0x00 : free-list link */
+    u8  reserved04[0x50];       /* +0x04..0x53 : TBD */
+} LfatfsNode;
+
+/*
+ * Sector/cluster buffer descriptor (retail 24 bytes). lfatfsInitFs allocates
+ * "-buf=" descriptors followed by "-buf=" 512-byte data areas, and threads the
+ * descriptors onto a doubly-linked LRU list. Each descriptor's +0x14 points at
+ * its 512-byte data area.
+ */
+typedef struct LfatfsBuf {
+    struct LfatfsBuf *next;     /* +0x00 : LRU forward link */
+    struct LfatfsBuf *prev;     /* +0x04 : LRU backward link */
+    u32  unk08;                 /* +0x08 : TBD */
+    u32  unk0c;                 /* +0x0c : 0 at init */
+    s32  unk10;                 /* +0x10 : -1 at init (cached sector = none) */
+    void *data;                 /* +0x14 : 512-byte data area */
+} LfatfsBuf;
+
+/*
+ * flashfat filesystem manager (retail .data+0x310). lfatfsInitFs carves the
+ * three pools out of a single VPL block and anchors their lists here.
+ */
+typedef struct {
+    LfatfsUnit *units;          /* +0x00 (0x310) : per-volume unit array */
+    int         unitCount;      /* +0x04 (0x314) : number of unit records */
+    LfatfsUnit *unitScan;       /* +0x08 (0x318) : same base; mount/close cursor */
+    u32         unk0c;          /* +0x0c (0x31c) : TBD */
+    u32         unk10;          /* +0x10 (0x320) : TBD */
+    LfatfsNode *freeNodes;      /* +0x14 (0x324) : head of the free node list */
+    LfatfsBuf  *bufList;        /* +0x18 (0x328) : buffer list head */
+    LfatfsBuf  *bufListTail;    /* +0x1c (0x32c) : buffer list tail */
+    LfatfsBuf  *bufLru;         /* +0x20 (0x330) : LRU head (== bufList at init) */
+    LfatfsBuf  *bufEnd;         /* +0x24 (0x334) : one past the last buffer */
+} LfatfsFs;
+
 /* lflash (logical block device) operations */
 static int   lflashDrvInit(SceIoDeviceEntry *dev);
 static int   lflashDrvExit(SceIoDeviceEntry *dev);
@@ -220,6 +278,7 @@ static int   lflashDrvCancel(SceIoIob *iob);
 
 /* Internal helpers (see NOTES-lfatfs.md for the retail address map). */
 static int   lfatfsInitFs(int argc, char **argv);        /* 0x05ec */
+static int   lfatfsParseCount(const char *s);            /* inlined in 0x05ec */
 static int   lfatfsRegisterLflash(int bootArg);          /* 0x8f98 */
 static int   lfatfsUnregisterLflash(void);               /* 0x8fd4 */
 static int   lfatfsFlush(void);                           /* 0x8f48 */
@@ -387,6 +446,9 @@ static int g_bootArg;
 
 /* State of the "lflash" raw block device (retail .data+0x448). */
 static LflashDev g_lflashDev;
+
+/* flashfat filesystem manager (retail .data+0x310). */
+static LfatfsFs g_lfatfsFs;
 
 /*
  * ---------------------------------------------------------------------------
@@ -575,7 +637,116 @@ int lfatfsAuthorize(void) { return 0; }                                /* 0xacec
 
 /* sceLFatFs_driver_BED8D616 (NID 0xBED8D616) is the entry @0xacec. */
 int sceLFatFs_driver_BED8D616(void) __attribute__((alias("lfatfsAuthorize")));
-static int lfatfsInitFs(int argc, char **argv) { (void)argc; (void)argv; return 0; } /* 0x05ec */
+/*
+ * Decimal parser for the "-x=NNN" option values (retail inlines this three
+ * times inside lfatfsInitFs). Returns the parsed value, or -1 if a non-digit
+ * is encountered; an empty string parses as 0.
+ */
+static int lfatfsParseCount(const char *s)
+{
+    int value = 0;
+
+    while (*s != '\0') {
+        unsigned int digit = (unsigned int)(u8)*s - '0';
+        if (digit >= 10)
+            return -1;
+        value = value * 10 + (int)digit;
+        s++;
+    }
+    return value;
+}
+
+/*
+ * 0x05ec : parse the "-unit=/-node=/-buf=" counts, create the driver mutex and
+ * the buffer VPL, then carve the per-unit (628 B), per-node (84 B) and
+ * per-buffer (24 B descriptor + 512 B data) pools out of one VPL allocation and
+ * thread them onto g_lfatfsFs. argv[0] is the fs name; options start at argv[1].
+ */
+static int lfatfsInitFs(int argc, char **argv)
+{
+    int unitCount = 4;
+    int nodeCount = 40;
+    int bufCount = 4;
+    int i;
+    int intr;
+    SceSize total;
+    void *block;
+    LfatfsNode *node;
+    LfatfsBuf *buf;
+    u8 *data;
+
+    for (i = 1; i < argc; i++) {
+        char *arg = argv[i];
+        if (strncmp(arg, "-unit=", 6) == 0) {
+            if ((unitCount = lfatfsParseCount(arg + 6)) < 0)
+                return 1;
+        } else if (strncmp(arg, "-node=", 6) == 0) {
+            if ((nodeCount = lfatfsParseCount(arg + 6)) < 0)
+                return 1;
+        } else if (strncmp(arg, "-buf=", 5) == 0) {
+            if ((bufCount = lfatfsParseCount(arg + 5)) < 0)
+                return 1;
+        } else if (arg[0] != '\0') {
+            return 1;   /* unrecognised, non-empty option */
+        }
+    }
+
+    if (unitCount < 4 || nodeCount < 40 || bufCount < 4)
+        return 1;
+
+    total = (SceSize)(unitCount * 628 + nodeCount * 84 + bufCount * 536);
+
+    g_mutex = sceKernelCreateMutex("SceLfatfsMutex", 0x901, 0, NULL);
+    if (g_mutex <= 0)
+        return 1;
+
+    /* The VPL is created at twice the needed size and one block is carved out
+       of it, so later growth has room; the alloc runs with interrupts off. */
+    intr = sceKernelCpuSuspendIntr();
+    g_vpl = sceKernelCreateVpl("SceLFatFs", 1, 0x101, total * 2, NULL);
+    block = NULL;
+    if (g_vpl > 0) {
+        void *ptr = NULL;
+        if (sceKernelTryAllocateVpl(g_vpl, total, &ptr) >= 0)
+            block = ptr;
+    }
+    sceKernelCpuResumeIntr(intr);
+
+    if (block == NULL) {
+        sceKernelDeleteMutex(g_mutex);
+        return 1;
+    }
+
+    /* Unit records: mark every one free. */
+    g_lfatfsFs.unitCount = unitCount;
+    g_lfatfsFs.units = (LfatfsUnit *)block;
+    g_lfatfsFs.unitScan = (LfatfsUnit *)block;
+    for (i = 0; i < unitCount; i++)
+        g_lfatfsFs.units[i].flags = 0;
+
+    /* Node records: singly-linked free list. */
+    node = (LfatfsNode *)((u8 *)block + unitCount * 628);
+    g_lfatfsFs.freeNodes = node;
+    for (i = 0; i < nodeCount; i++)
+        node[i].next = (i + 1 < nodeCount) ? &node[i + 1] : NULL;
+
+    /* Buffer descriptors followed by their 512-byte data areas. */
+    buf = (LfatfsBuf *)((u8 *)block + unitCount * 628 + nodeCount * 84);
+    data = (u8 *)buf + bufCount * 24;
+    g_lfatfsFs.bufList = buf;
+    g_lfatfsFs.bufLru = buf;
+    for (i = 0; i < bufCount; i++) {
+        buf[i].next = (i + 1 < bufCount) ? &buf[i + 1] : NULL;
+        buf[i].prev = (i == 0) ? NULL : &buf[i - 1];
+        buf[i].unk0c = 0;
+        buf[i].unk10 = -1;
+        buf[i].data = data + i * 512;
+    }
+    g_lfatfsFs.bufListTail = &buf[bufCount - 1];
+    g_lfatfsFs.bufEnd = &buf[bufCount];
+
+    return 0;
+}
 static int lfatfsFlush(void) { return 0; }                             /* 0x8f48 */
 static int lfatfsGetUnk(void) { return 0; }                            /* 0x8f8c */
 static int lfatfsCloseAll(void) { return 0; }                          /* 0x0558 */
