@@ -25,6 +25,8 @@
 #include <lowio_gpio.h>
 #include <lowio_ddr.h>
 #include <sysmem_utils_kernel.h>
+#include <sysmem_sysclib.h>
+#include <sysmem_sysevent.h>
 #include <ata.h>
 #include <umdman.h>
 
@@ -163,6 +165,23 @@ typedef struct {
  */
 static UmdManDrive g_umdDrive[2];          /* v0x91CC, v0x9A10 */
 
+/*
+ * Lifecycle / drive-power-sequencer globals (the init/start/term paths share
+ * these). Placeholder .bss ids as above; only their relative layout matters.
+ */
+static SceSysEventHandler g_umdSysEvent;   /* v0x0040 - power SysEvent handler, registered by
+                                            * the init path and unregistered by the term path */
+static s32  g_drivePoweredUp;              /* v0x008C - latched when the mode-1 power-up path of
+                                            * the drive-power sequencer completes (inferred) */
+static s32  g_leptonPowerPending;          /* v0x91C4 - gate read on the mode-0 power-down path
+                                            * of the drive-power sequencer (inferred; the setter
+                                            * is not yet reversed) */
+static s32  g_driveFixupNeeded;            /* v0xA494 - when 1, the mode-1 power-up path runs the
+                                            * firmware-version data fix-up command (inferred) */
+static u8   g_driveFwVer[0xA29C - 0xA264]; /* v0xA264 - drive firmware-version string, matched
+                                            * against "1.020" by the fix-up path */
+static u8   g_driveCmdBuf[0xA39C - 0xA29C];/* v0xA29C - AdjustData scratch/response buffer */
+
 /* GPIO line that drives the Lepton (UMD) wake-up request (bit 25) */
 #define UMDMAN_LPN_WAKEUP_GPIO 0x02000000
 
@@ -211,10 +230,26 @@ extern s32 sceAtaSetupAtaBlock(SceAtaCtx *ctx, s32 control);          /* 0xD530C
 /* 0x80FFF6B3 - flush/finalise an in-progress transfer (sceAta internal). */
 extern s32 sceAta_driver_80FFF6B3(void *arg);                        /* 0x80FFF6B3 */
 
+/*
+ * sceAta_driver imports used only by the drive-power sequencer (not in ata.h).
+ * 0x12805193 reprograms the ATA AHB bus; the other three are the bus-setup /
+ * power-down helpers invoked around a drive power transition.
+ */
+extern s32 sceAtaAhbSetupBus(void);                                  /* 0x12805193 */
+extern s32 sceAta_driver_4222D6F3(void);                             /* 0x4222D6F3 */
+extern s32 sceAta_driver_4D225674(void);                             /* 0x4D225674 */
+extern s32 sceAta_driver_A6EF2040(void);                             /* 0xA6EF2040 */
+
 /* Forward declaration: exported below (0x2CE918B1), used by the DMA engine. */
 s32 sceUmdManGetCommandTimerFlag(void);
 s32 sceUmdManGetReadyFlag(void);
 s32 sceUmdManGetIntrStateFlag(void);
+
+/* Exports/helpers defined further down, called by the Term drive-power sequencer. */
+s32 sceUmdManChangePowerMode(void *drive, s32 mode);
+s32 sceUmdManLPNNegateWakeup(void);
+s32 sceUmdExecAdjustDataCmd(s32 opcode, void *drive, void *cdb, void *buf);
+static s32 umdManSetDoorGpioMode(void);
 
 /* sceSysreg_driver: the ATA bus clock is gated around each command. */
 extern s32 sceSysregAtaBusClockEnable(void);                          /* 0x16909002 */
@@ -1425,9 +1460,377 @@ s32 sceUmdManGetErrorStatus(void)
     return g_errorStatus;
 }
 
-// 0x4bc8  0x0d3ea203  TODO: reverse
+/* 0x4b8c - read the Lepton power-pending gate (inferred). */
+static __attribute__((noinline)) s32 umdManGetLeptonPowerPending(void)
+{
+    return g_leptonPowerPending;
+}
+
+/* 0xc848 - read the firmware-fix-up gate (inferred). */
+static __attribute__((noinline)) s32 umdManGetDriveFixupFlag(void)
+{
+    return g_driveFixupNeeded;
+}
+
+/* 0x7ba8 - address of the drive firmware-version string buffer. */
+static __attribute__((noinline)) void *umdManGetDriveFwVerBuf(void)
+{
+    return g_driveFwVer;
+}
+
+/* 0x7bb4 - address of the AdjustData command/response buffer. */
+static __attribute__((noinline)) void *umdManGetDriveCmdBuf(void)
+{
+    return g_driveCmdBuf;
+}
+
+/* 0x8a18 - interrupt-locked setter of the "driver activated" flag. */
+static __attribute__((noinline)) void umdManSetActivated(s32 flag)
+{
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    g_umdActivated = flag;
+    sceKernelCpuResumeIntr(intr);
+}
+
+/* 0x93dc - clear both insert/eject callback slots. */
+static __attribute__((noinline)) void umdManClearInsEjectCallbacks(void)
+{
+    s32 i;
+
+    for (i = 0; i < 2; i++) {
+        g_insEjectCb[i].id = 0;
+        g_insEjectCb[i].gp = 0;
+        g_insEjectCb[i].cbArg = NULL;
+        g_insEjectCb[i].cb = NULL;
+    }
+}
+
+/* 0x917c - put GPIO port 26 into mode 2 under an interrupt lock (inferred). */
+static __attribute__((noinline)) s32 umdManReleasePort26Gpio(void)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = sceGpioSetPortMode(26, 2);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/* 0x91c4 - enable the door GPIO (port 24) input interrupt (inferred). */
+static __attribute__((noinline)) s32 umdManEnableDoorGpioIntr(void)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = sceGpioSetPortMode(24, 1);
+    if (ret >= 0)
+        ret = sceGpioSetIntrMode(24, 4);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/* 0x9230 - drive GPIO port 25 to mode 0 under an interrupt lock (inferred). */
+static __attribute__((noinline)) s32 umdManDriveDoorGpioLow(void)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = sceGpioSetPortMode(25, 0);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/* 0x99d0 - put GPIO port 25 into mode 2 under an interrupt lock (inferred). */
+static __attribute__((noinline)) s32 umdManSetPort25GpioMode(void)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = sceGpioSetPortMode(25, 2);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/* 0x9868 - release the door GPIO: port 26, then door port 24, to mode 2 (inferred). */
+static __attribute__((noinline)) s32 umdManReleaseDoorGpio(void)
+{
+    s32 intr;
+    s32 ret;
+
+    umdManReleasePort26Gpio();
+    intr = sceKernelCpuSuspendIntr();
+    ret = sceGpioSetPortMode(24, 2);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/* 0x1d54 - release the drive sub-interrupt handlers (intr 6, sub 1..7). */
+static __attribute__((noinline)) s32 umdManReleaseDriveSubIntrs(void)
+{
+    s32 ret;
+
+    sceKernelDisableSubIntr(6, 1);
+    sceKernelDisableSubIntr(6, 2);
+    sceKernelDisableSubIntr(6, 3);
+    sceKernelDisableSubIntr(6, 4);
+    sceKernelDisableSubIntr(6, 5);
+    sceKernelDisableSubIntr(6, 6);
+    sceKernelDisableSubIntr(6, 7);
+
+    ret = sceKernelReleaseSubIntrHandler(6, 1); if (ret < 0) return ret;
+    ret = sceKernelReleaseSubIntrHandler(6, 2); if (ret < 0) return ret;
+    ret = sceKernelReleaseSubIntrHandler(6, 3); if (ret < 0) return ret;
+    ret = sceKernelReleaseSubIntrHandler(6, 4); if (ret < 0) return ret;
+    ret = sceKernelReleaseSubIntrHandler(6, 5); if (ret < 0) return ret;
+    ret = sceKernelReleaseSubIntrHandler(6, 6); if (ret < 0) return ret;
+    ret = sceKernelReleaseSubIntrHandler(6, 7);
+    return ret < 0 ? ret : 0;
+}
+
+/* 0x9814 - disable the DMA sub-interrupts (intr 4, sub 24 and 26). */
+static __attribute__((noinline)) s32 umdManDisableDriveSubIntrs(void)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    sceKernelDisableSubIntr(4, 24);
+    ret = sceKernelDisableSubIntr(4, 26);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/* 0x2660 - final DMA kick, then delete the DMA completion semaphore. */
+static __attribute__((noinline)) s32 umdManDeleteDmaSema(void)
+{
+    s32 ret;
+
+    ret = umdManSpkDmaKick11();
+    sceKernelDeleteSema(g_dmaSema);
+    return ret;
+}
+
+/* 0x98b8 - release the drive interrupt handlers and the power SysEvent handler. */
+static __attribute__((noinline)) s32 umdManReleaseDriveIntrHandlers(void)
+{
+    s32 intr;
+
+    umdManClearInsEjectCallbacks();
+    if (sceAtaIsUmdDrive() != 0) {
+        intr = sceKernelCpuSuspendIntr();
+        sceKernelReleaseSubIntrHandler(4, 24);
+        sceKernelReleaseSubIntrHandler(4, 26);
+        sceKernelCpuResumeIntr(intr);
+        umdManReleaseDoorGpio();
+    }
+    umdManReleaseDriveSubIntrs();
+    sceKernelReleaseIntrHandler(6);
+    return sceKernelUnregisterSysEventHandler(&g_umdSysEvent);
+}
+
+/*
+ * 0x45ec - firmware-version-gated data fix-up. A drive whose firmware version is
+ * not "1.020" is issued an AdjustData command under a 20s alarm, retrying every
+ * 500us; a drive command that reports sense error 0x8021100F is cleared with a
+ * REQUEST SENSE before the next attempt. DVD drives and the matching firmware
+ * version need no fix-up (inferred name).
+ */
+static __attribute__((noinline)) s32 umdManDriveFwFixup(s32 opcode, void *drive)
+{
+    void *buf;
+    void *fw;
+    u16 cdb[2];
+    SceUID alarm;
+    s32 ret;
+
+    buf = umdManGetDriveCmdBuf();
+    fw = umdManGetDriveFwVerBuf();
+    if (drive == NULL)
+        return 0x80010016;
+    if (sceAtaIsDvdDrive() != 0)
+        return 0;
+    if (strncmp((const char *)fw, "1.020", 5) == 0)
+        return 0;
+
+    cdb[0] = 0;
+    cdb[1] = 256;
+    alarm = sceUmdManSetAlarm(20000000);
+    for (;;) {
+        ret = 0x80010074;
+        if (sceUmdManMediaPresent() == 0) {
+            sceAtaWaitBusBusyIE();
+            (void)*(volatile u8 *)0xBD70000E;
+            ret = 0x802110A0;
+            sceAtaDoSoftResetBit();
+            break;
+        }
+        if (sceUmdManGetCommandTimerFlag() == 1)
+            break;
+        ret = sceUmdExecAdjustDataCmd(opcode, drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if (ret == (s32)0x8021100F)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        sceKernelDelayThread(500);
+    }
+    sceUmdManCancelAlarm(alarm);
+    return ret;
+}
+
+/*
+ * 0x7bc0 - the drive power sequencer. `mode` selects the transition: 1 powers the
+ * drive up (Lepton power on, clocks, reset, SPK restart), -1 brings the Lepton
+ * power up without the full drive bring-up, and 0 powers the drive down. It runs
+ * at thread priority 8 and restores the caller's priority on exit (inferred name).
+ */
+static __attribute__((noinline)) s32 umdManDrivePowerCtrl(s32 mode, s32 arg2)
+{
+    void *drive;
+    s32 curPrio;
+    s32 tid;
+    s32 ret;
+
+    (void)arg2;
+    drive = sceUmdManGetUmdDrive(0);
+    if (drive == NULL)
+        return 0x80010016;
+    curPrio = sceKernelGetThreadCurrentPriority();
+    tid = sceKernelGetThreadId();
+    sceKernelChangeThreadPriority(tid, 8);
+
+    if (mode == 1)
+        goto mode1;
+    if (mode == -1)
+        goto modeNeg;
+
+    /* ---- mode 0: power the drive down ---- */
+    if (sceAtaIsUmdDrive() != 0) {
+        if (sceSysconGetLeptonPowerCtrl() != 0)
+            goto chk;
+        umdManSetActivated(0);
+        goto restore;
+    }
+chk:
+    if (*(volatile u32 *)0xBD600010 != 0 && umdManGetLeptonPowerPending() != 0)
+        goto pdPower;
+    if (sceAtaIsUmdDrive() != 0) {
+        umdManSetPort25GpioMode();
+        umdManSetDoorGpioMode();
+    }
+clkOff:
+    sceAtaDisableClkIo(SCE_ATA_CLKIO_ALL);
+    if (sceAtaIsUmdDrive() != 0) {
+        sceSysconResetDevice(2, 1);
+        sceClockgenLeptonClkDisable();
+        sceSysconCtrlLeptonPower(0);
+    }
+    umdManSetActivated(0);
+    umdManSetCachedPresence(0);
+restore:
+    sceKernelChangeThreadPriority(tid, curPrio);
+    return 0;
+
+pdPower:
+    if (sceAtaIsUmdDrive() != 0)
+        sceUmdManLPNNegateWakeup();
+    sceUmdManChangePowerMode(drive, 256);
+    if (sceAtaIsUmdDrive() != 0) {
+        sceUmdManLPNNegateWakeup();
+        umdManSetPort25GpioMode();
+    }
+    sceAta_driver_4222D6F3();
+    goto clkOff;
+
+modeNeg:
+    if (sceAtaIsUmdDrive() == 0) {
+        umdManSetActivated(1);
+        goto restore;
+    }
+    if (sceSysconGetLeptonPowerCtrl() == 1) {
+        umdManSetActivated(1);
+        goto restore;
+    }
+    ret = sceSysconCtrlLeptonPower(1);
+    if (ret < 0)
+        goto err;
+    ret = sceClockgenLeptonClkEnable();
+    if (ret < 0)
+        goto err;
+    ret = sceSysconResetDevice(2, 0);
+    if (ret < 0)
+        goto err;
+    umdManSetActivated(1);
+    goto restore;
+err:
+    sceKernelChangeThreadPriority(tid, curPrio);
+    return ret;
+
+mode1:
+    if (sceAtaIsUmdDrive() != 0) {
+        umdManDriveDoorGpioLow();
+        sceUmdManLPNNegateWakeup();
+        if (sceSysconGetLeptonPowerCtrl() == 1) {
+            umdManSetActivated(1);
+            goto restore;
+        }
+        ret = sceSysconCtrlLeptonPower(1);
+        if (ret < 0)
+            goto err;
+        ret = sceClockgenLeptonClkEnable();
+        if (ret < 0)
+            goto err;
+        ret = sceSysconResetDevice(2, 0);
+        if (ret < 0)
+            goto err;
+    }
+    sceUmdSetDriveStatus(8);
+    sceAtaEnableClkIo(SCE_ATA_CLKIO_ALL);
+    sceUmdManSPKRestart(sceAtaIsDvdDrive() != 0 ? 192 : 176);
+    sceAta_driver_4D225674();
+    sceAtaAhbSetupBus();
+    if (sceAtaIsUmdDrive() != 0) {
+        sceKernelDelayThread(300000);
+    } else {
+        u8 st;
+        s32 delay = 2000;
+
+        do {
+            sceKernelDelayThread(delay);
+            delay = 1;
+            st = *(volatile u8 *)0xBD70000E;
+        } while ((s8)st < 0);
+    }
+    sceAtaWaitBusBusy1();
+    umdManSetActivated(1);
+    if (sceAtaIsUmdDrive() == 0)
+        goto restore;
+    umdManEnableDoorGpioIntr();
+    if (umdManGetDriveFixupFlag() == 1)
+        umdManDriveFwFixup(253, drive);
+    g_drivePoweredUp = 1;
+    goto restore;
+}
+
+/* 0x4bc8  0x0D3EA203 - tear the driver down: drop the sceUmd callbacks and the
+ * sceAta hook, disable/release the drive interrupts, delete the DMA semaphore and
+ * power the drive down. */
 s32 sceUmdManTerm(void)
 {
+    sceAta_driver_A6EF2040();
+    sceUmdUnRegisterReplaceCallBack();
+    sceUmdUnRegisterMediaPresentCallBack();
+    sceUmdUnRegisterActivateCallBack();
+    sceUmdUnRegisterGetUMDInfoCallBack();
+    umdManDisableDriveSubIntrs();
+    umdManReleaseDriveIntrHandlers();
+    umdManDeleteDmaSema();
+    umdManDrivePowerCtrl(0, 0);
     return 0;
 }
 
