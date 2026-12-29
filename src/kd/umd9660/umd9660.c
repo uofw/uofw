@@ -72,6 +72,7 @@ extern s32 sceUmdMan_driver_9F106F73(void);                 /* sceUmdManPollSema
 extern SceUID sceUmdMan_driver_6519F8D1(SceUInt usec);      /* sceUmdManSetAlarm */
 extern s32 sceUmdMan_driver_709E7035(SceUID alarm);         /* sceUmdManCancelAlarm */
 extern s32 sceUmdMan_driver_1F9AFFF4(s32 arg);              /* sceUmdManMediaPresent */
+extern void *sceUmdMan_driver_47E2B6D8(s32 arg);            /* return a drive context to attach to a pool entry */
 extern s32 sceUmdMan_driver_1FE34641(void);                 /* sceUmdManSoftReset */
 extern s32 sceUmdMan_driver_2CE918B1(void);                 /* sceUmdManGetCommandTimerFlag */
 extern s32 sceUmdMan_driver_17F40D76(void);                 /* raw */
@@ -108,18 +109,28 @@ extern s32 sceUmdCache_driver_0E629562(s32 handle);     /* free a cache context 
  */
 typedef struct {
     SceOff pos;             /* 0x00: current sector position (LBA), 64-bit */
-    u8 unk08[0x40];         /* 0x08 */
+    char name[0x20];        /* 0x08: device-qualified name, e.g. "umd0:" (snprintf/memcpy) */
+    char name2[0x20];       /* 0x28: second copy of the name */
     SceUID sema;            /* 0x48: access semaphore, deleted in module_reboot_before */
-    s32 state;              /* 0x4c: UMD9660_FILE_OPEN when the handle is in use */
-    u8 unk50[0x04];         /* 0x50 */
+    s32 state;              /* 0x4c: UMD9660_FILE_OPEN when the handle is in use (1 = free) */
+    s32 unk50;              /* 0x50: (open flags >> 16) & 0xf */
     u32 maxLba;             /* 0x54: last valid sector, used to clamp the read length */
-    u8 unk58[0x0c];         /* 0x58 */
+    s32 unk58;              /* 0x58: byte size (sector count << 11), set when flags & 0x4000 */
+    void *iob;              /* 0x5c: owning SceIoIob (NULL when the handle is free) */
+    void *unit;             /* 0x60: owning drive-pool entry */
     u32 flags;              /* 0x64: read flags (bits 4..7 forwarded to the read dispatch) */
 } Umd9660File;              /* 0x68 */
 
 /** Element of the secondary 2-entry pool at manager+0x1c40 (0x68 each). */
 typedef struct {
-    u8 unk00[0x3c];         /* 0x00 */
+    u8   unk00[0x04];       /* 0x00 */
+    char name[0x20];        /* 0x04: device name, "umd%01x:" (snprintf in init) */
+    s32  unk24;             /* 0x24: init = -1 */
+    s32  unk28;             /* 0x28: init = 1 */
+    s32  unk2c;             /* 0x2c: init = 0 */
+    s32  unk30;             /* 0x30: init = 0 */
+    s32  unk34;             /* 0x34: init = 0 */
+    s32  unk38;             /* 0x38: init = 0 */
     u8 unk3c;               /* 0x3c: disc field (manager 0x1418, or drive-ctx+100 when no disc) */
     u8 unk3d;               /* 0x3d: disc field (manager 0x1419, or drive-ctx+101) */
     u8 unk3e;               /* 0x3e: disc field (manager 0x141a, or drive-ctx+102) */
@@ -129,7 +140,8 @@ typedef struct {
     s32 unk48;              /* 0x48: disc field (manager 0x1428, or drive-ctx+116) */
     u8 unk4c[0x58 - 0x4c];  /* 0x4c */
     s32 unk58;              /* 0x58: disc field (manager 0x1424, or drive-ctx+112) */
-    u8 unk5c[0x64 - 0x5c];  /* 0x5c */
+    s32 unk5c;              /* 0x5c */
+    s32 unk60;              /* 0x60: sector count of the mounted volume (read by open) */
     void *drive;            /* 0x64: UMD drive context pointer (NULL when no disc is mounted);
                                      the SCSI request-sense buffer lives at drive+0x28 */
 } Umd9660Pool;              /* 0x68 */
@@ -208,8 +220,8 @@ typedef struct {
 /** Sub-context returned by the +0x28 accessor (field +0x10 initialised to 8). */
 typedef struct {
     u8 unk00[0x10];
-    s32 unk10;              /* +0x10 (manager +0x38): set to 8 in module_start */
-    u8 unk14[0x04];
+    s32 unk10;              /* +0x10 (manager +0x38): open-handle count, set to 8 in module_start */
+    SceUID heapId;          /* +0x14 (manager +0x3c): "SceUmd9660Heap" file heap */
 } Umd9660Ctx;               /* 0x18 */
 
 /**
@@ -2847,7 +2859,68 @@ s32 sceUmd9660_driver_9565BF47(const char *name)
 s32 sceUmd9660_driver_FE3A8B67(void) { return 0; }
 
 s32 sceUmd9660_driver_44FD6377(const char *dev) { (void)dev; return 0; }        /* @0x419c */
-s32 sceUmd9660_driver_65B9585C(SceIoDeviceEntry *entry) { (void)entry; return 0; } /* @0x17b4 */
+/*
+ * Export 65B9585C (@0x17b4): one-time module initialiser, invoked from df_init.
+ * Creates the private file heap, sets up the two drive-pool entries (each bound
+ * to a UMD drive context), and prepares the eight open-file handles, giving each
+ * its own access semaphore. On a semaphore-creation failure the first two
+ * handle semaphores are torn down and the heap released before the error is
+ * returned (matching the retail cleanup, which deletes a fixed two entries).
+ */
+s32 sceUmd9660_driver_65B9585C(SceIoDeviceEntry *entry)
+{
+    s32 i;
+    SceUID heap;
+
+    (void)entry;
+
+    heap = sceKernelCreateHeap(1, 4096, 1, "SceUmd9660Heap");
+    if (heap < 0)
+        return heap;
+    g_umd9660.ctx.heapId = heap;
+
+    for (i = 0; i < 2; i++) {
+        Umd9660Pool *pool = &g_umd9660.pool[i];
+        pool->drive = sceUmdMan_driver_47E2B6D8(0);
+        pool->unk34 = 0;
+        pool->unk38 = 0;
+        pool->unk28 = 1;
+        pool->unk24 = -1;
+        pool->unk2c = 0;
+        pool->unk30 = 0;
+        snprintf(pool->name, 32, "umd%01x:", i);
+    }
+
+    for (i = 0; i < UMD9660_MAX_FILES; i++) {
+        Umd9660File *file = &g_umd9660.files[i];
+        SceUID sema;
+
+        file->pos = 0;
+        file->unit = &g_umd9660.pool[0];
+        file->state = 1;
+        file->iob = NULL;
+        file->unk50 = 0;
+        file->maxLba = 0;
+        file->unk58 = 0;
+        file->flags = 0;
+        memset(file->name, 0, 32);
+        memset(file->name2, 0, 32);
+
+        sema = sceKernelCreateSema("SceUmd9660DeviceFile", 1, 1, 1, NULL);
+        if (sema < 0) {
+            s32 j;
+            for (j = 0; j <= 1; j++) {
+                if (g_umd9660.files[j].sema >= 0)
+                    sceKernelDeleteSema(g_umd9660.files[j].sema);
+            }
+            sceKernelDeleteHeap(g_umd9660.ctx.heapId);
+            return sema;
+        }
+        file->sema = sema;
+    }
+
+    return 0;
+}
 s32 sceUmd9660_driver_3821FA94(void) { return 0; }                              /* @0x3728 */
 
 /* The following exports are simple accessors to the disc-layout fields of the
