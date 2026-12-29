@@ -30,6 +30,9 @@ SCE_MODULE_INFO("sceWlan_Driver", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP
                                           | SCE_MODULE_ATTR_EXCLUSIVE_START, 1, 9);
 SCE_SDK_VERSION(SDK_VERSION);
 
+/* Kernel imports not declared in the public uOFW headers. */
+extern int sceKernelSendMbx(SceUID mbxId, void *msg);
+
 /*
  * uOFW note: value taken from the 6.60 disassembly; no published SCE name.
  * Returned by sceWlanGPRegisterCallback when a GP callback is already set.
@@ -49,6 +52,7 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define SCE_WLAN_ERROR_ALREADY_CONFIGURED       0x80410D88  /* one-shot parameter already set */
 #define SCE_WLAN_ERROR_INVALID_PARAM            0x80410003  /* null out-ptr / out-of-range value */
 #define SCE_WLAN_ERROR_WRONG_STATE              0x80410D16  /* device busy in a conflicting mode (flags & 0x3000) */
+#define SCE_WLAN_ERROR_NO_MEMORY                0x80410D12  /* packet-buffer pool exhausted */
 
 /*
  * Wi-Fi device context. Field offsets are verified against the 6.60 retail
@@ -61,7 +65,8 @@ typedef struct {
     u8  etherAddr[6];       /* 0x0B8: cached Ethernet/MAC address */
     u8  unk0BE[0xB2];       /* 0x0BE */
     SceUID lock;            /* 0x170: device mutex (binary semaphore) */
-    u8  unk174[8];          /* 0x174 */
+    SceUID mbx;             /* 0x174: command mailbox for the worker thread */
+    u8  unk178[4];          /* 0x178 */
     SceUID vpl;             /* 0x17C: packet-buffer memory pool (VPL) */
     u8  unk180[4];          /* 0x180 */
     void *hwDev;            /* 0x184: low-level device handle (status word at +0, bit0 = power on;
@@ -81,6 +86,12 @@ static WlanContext *g_wlanCtx;
  */
 static u32 g_wakeUpParams[10];
 
+/*
+ * Host-discover configuration parameters (40-byte module global), mirror of
+ * g_wakeUpParams for the host-discover feature.
+ */
+static u32 g_hostDiscoverParams[10];
+
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
 /* ------------------------------------------------------------------------- */
@@ -95,6 +106,20 @@ static s32 wlanLock(WlanContext *ctx)
 static s32 wlanUnlock(WlanContext *ctx)
 {
     return sceKernelSignalSema(ctx->lock, 1);
+}
+
+/*
+ * Try to allocate a buffer from the packet-buffer pool without blocking.
+ * Returns the buffer, or NULL if the pool is exhausted.
+ */
+static void *wlanTryAllocateBuf(WlanContext *ctx, SceSize size)
+{
+    void *buf = NULL;
+
+    if (sceKernelTryAllocateVpl(ctx->vpl, size, &buf) < 0)
+        return NULL;
+
+    return buf;
 }
 
 /* ------------------------------------------------------------------------- */
@@ -232,9 +257,54 @@ s32 sceWlanSetWakeUp(s32 enable, const void *params)
     return ctx->flags;
 }
 
-s32 sceWlanSetHostDiscover(s32 arg0, s32 arg1, s32 arg2, s32 arg3)
+/*
+ * Configure the Wi-Fi host-discover parameters. Like sceWlanSetWakeUp, the
+ * 40-byte parameter block is cleared first and, when enabling, the caller's
+ * block is copied in and ctx flags bit 0x10000 is set (rejected while the
+ * device is in a conflicting mode, flags & 0x3000). In both the enable and
+ * disable cases a 36-byte command packet is then queued to the worker
+ * thread's mailbox. Returns 0 on success.
+ */
+s32 sceWlanSetHostDiscover(s32 enable, const void *params)
 {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3;
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+    u8 *msg;
+    s32 i;
+
+    if (!pspK1StaBufOk(params, sizeof g_hostDiscoverParams)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_POINTER;
+    }
+
+    for (i = 0; i < 10; i++)
+        g_hostDiscoverParams[i] = 0;
+
+    if (enable != 0) {
+        if ((ctx->flags & 0x3000) != 0) {
+            ctx->flags &= ~0x10000;
+            pspSetK1(oldK1);
+            return SCE_WLAN_ERROR_WRONG_STATE;
+        }
+
+        for (i = 0; i < 10; i++)
+            g_hostDiscoverParams[i] = ((const u32 *)params)[i];
+        ctx->flags |= 0x10000;
+    } else {
+        ctx->flags &= ~0x10000;
+    }
+
+    msg = wlanTryAllocateBuf(ctx, 36);
+    if (msg == NULL) {
+        pspSetK1(oldK1);
+        return SCE_WLAN_ERROR_NO_MEMORY;
+    }
+
+    *(u32 *)(msg + 8) = 1536;
+    *(u32 *)(msg + 24) = 0;
+    sceKernelSendMbx(ctx->mbx, msg);
+
+    pspSetK1(oldK1);
     return 0;
 }
 
@@ -990,7 +1060,7 @@ s32 sceWlanDrv_driver_A9E6A56D(SceSize args, void *argp) __attribute__((alias("m
 s32 sceWlanDrv_driver_1C18F5FE(void) __attribute__((alias("sceWlanDevAttach")));
 s32 sceWlanDrv_driver_8DF43D4C(void) __attribute__((alias("sceWlanDevDetach")));
 s32 sceWlanDrv_driver_0CAB500F(s32, const void *) __attribute__((alias("sceWlanSetWakeUp")));
-s32 sceWlanDrv_driver_58EDD140(s32, s32, s32, s32) __attribute__((alias("sceWlanSetHostDiscover")));
+s32 sceWlanDrv_driver_58EDD140(s32, const void *) __attribute__((alias("sceWlanSetHostDiscover")));
 s32 sceWlanDrv_driver_C4BCD411(s32, s32) __attribute__((alias("sceWlanDevSetGPIO")));
 s32 sceWlanDrv_driver_67645D5F(void *) __attribute__((alias("sceWlanDevGetStateGPIO")));
 s32 sceWlanDrv_driver_EE744B5C(SceSize, void *) __attribute__((alias("module_stop")));
