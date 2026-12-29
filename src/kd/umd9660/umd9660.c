@@ -366,6 +366,7 @@ static s32 umd9660_sub_39b8(void);                                         /* su
 static s32 umd9660_sub_4178(void);                                         /* sub_4178: interrupt-busy probe */
 s32 sceUmd9660_driver_40FF9B68(void);                                      /* export @0x61b8 (used by sub_39b8) */
 s32 sceUmd9660_driver_7EB57F56(void);                                      /* export @0x61f4 (used by 7C89B826) */
+s32 sceUmd9660_driver_7C89B826(void);                                      /* export @0x19a0 (used by df_open) */
 static s32 umd9660_sub_2cfc(Umd9660ReadCmd *cmd, void *buf, s32 sel);      /* sub_2cfc: 8-case buffer slicer */
 static s32 umd9660_sub_2e88(Umd9660ReadCmd *cmd, void *buf, s32 sel);      /* sub_2e88: mode 3/7 buffer slicer */
 static int umd9660IoctlInternal(SceIoIob *iob, int cmd, void *indata, SceSize inlen,
@@ -482,11 +483,122 @@ static s32 umd9660_sub_4d98(void) { return 0; }
 static s32 umd9660_sub_59ec(void) { return 0; }
 static s32 umd9660_sub_6c2c(void) { return 0; }
 
-/* open-main @0x4a0: allocate a handle and resolve the path (ISO9660 lookup). */
+/* sub_0d6c: extract the handle sub-mode from the open flags (bits 16..19). */
+static s32 umd9660OpenFlagsField(s32 flags)
+{
+    return (flags >> 16) & 0xf;
+}
+
+/* sub_44b8: reject a NULL name, or one whose length reaches 32 characters. */
+static s32 umd9660CheckName(const char *name)
+{
+    if (name == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    if (strlen(name) < 32)
+        return 0;
+    return SCE_ERROR_ERRNO_NAME_TOO_LONG;
+}
+
+/*
+ * sub_1da0: claim a free open-file handle for an iob. Runs with interrupts
+ * disabled; scans the live handle table for a slot with no owner (iob == NULL)
+ * that is marked free (state == 1), marks it busy (state = 128) and returns it,
+ * or NULL when none is available.
+ */
+static Umd9660File *umd9660AllocHandle(SceIoIob *iob)
+{
+    s32 intr;
+    s32 count;
+    s32 i;
+    Umd9660File *file;
+
+    if (iob == NULL)
+        return NULL;
+
+    intr = sceKernelCpuSuspendIntr();
+    count = g_umd9660.ctx.unk10;
+    if (count <= 0) {
+        sceKernelCpuResumeIntr(intr);
+        return NULL;
+    }
+
+    file = &g_umd9660.files[0];
+    for (i = 0; i < count; i++) {
+        if (file->iob == NULL && file->state == 1) {
+            file->state = UMD9660_FILE_OPEN;
+            sceKernelCpuResumeIntr(intr);
+            return file;
+        }
+        file++;
+    }
+
+    sceKernelCpuResumeIntr(intr);
+    return NULL;
+}
+
+/*
+ * open-main @0x4a0: the tail of df_open. Build the "umdN:" name, validate it,
+ * refuse the open while a user thread sees the cache path still coming up on a
+ * modern-SDK title, then claim a handle, lock it, snapshot the mounted volume's
+ * geometry into it and hand it to the iob.
+ */
 static int umd9660OpenFile(SceIoIob *iob, char *path, int flags, Umd9660Pool *unit)
 {
-    (void)iob; (void)path; (void)flags; (void)unit;
-    return 0;
+    char name[32];
+    s32 len;
+    s32 ret;
+    s32 waitRet;
+    u32 maxLba;
+    Umd9660File *handle;
+
+    (void)path;
+
+    len = snprintf(name, 32, "umd%01d:", iob->i_unit);
+    if (len >= 32)
+        return SCE_ERROR_ERRNO_NAME_TOO_LONG;
+
+    ret = umd9660CheckName(name);
+    if (ret != 0)
+        return ret;
+
+    if (umd9660IsCacheReady() && sceKernelIsUserModeThread()) {
+        if (sceKernelGetCompiledSdkVersion() > 0x03000000) {
+            sceKernelDelayThread(1000);
+            return SCE_UMD_ERROR_NOT_DEVICE_READY;
+        }
+    }
+
+    handle = umd9660AllocHandle(iob);
+    if (handle == NULL)
+        return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
+
+    waitRet = sceKernelWaitSema(handle->sema, 1, NULL);
+    if (waitRet < 0)
+        return waitRet;
+
+    sceUmd9660_driver_7C89B826();
+
+    handle->flags = 0;
+    handle->pos = 0;
+    maxLba = (u32)unit->unk60;
+    handle->maxLba = maxLba;
+    handle->unk50 = umd9660OpenFlagsField(flags);
+    handle->unit = unit;
+    handle->iob = iob;
+    handle->unk58 = (s32)(maxLba << 11);
+    if (flags & 0x4000)
+        handle->flags |= 0xf0;
+
+    memcpy(handle->name, name, len);
+    memcpy(handle->name2, name, len);
+    handle->name[len] = 0;
+    handle->name2[len] = 0;
+
+    iob->i_fpos = 0;
+    iob->i_private = handle;
+    sceKernelSignalSema(handle->sema, 1);
+
+    return waitRet;
 }
 
 /* sub_5a74: translate a logical sector for a dual-layer UMD (layer-1 offset). */
