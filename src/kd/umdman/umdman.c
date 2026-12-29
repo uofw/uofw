@@ -55,6 +55,8 @@ static s32    g_spkFwRev;                /* v0x0194 - SPK firmware revision word
                                           * with a +0x30000 bias (see F31D8208 / setter) */
 static s32    g_dvdDiscPresent;          /* v0x0080 - cached DVD media-present flag returned
                                           * by MediaPresent on a DVD drive (writer TODO) */
+static s32    g_discInfoWord;            /* v0x0190 - packed disc-info word: type nibble in
+                                          * bits 0-3, format info in bits 4-19 (writer TODO) */
 static s32    g_bootFrom;               /* v0xA25C - BootFrom media kind (from init) */
 static s32    g_errorStatus;            /* v0x91C8 - last error status word */
 
@@ -2833,16 +2835,54 @@ s32 sceUmdManMediaPresent(void)
     return umdManUmdMediaPresent();
 }
 
-// 0xa2d8  0x78287331  TODO: reverse
-s32 sceUmdManGetDiscInfo(void)
+/* 0xb754 - fill the caller's disc-info block (format info only) from the
+ * packed disc-info word when media is present, otherwise clear it. */
+static s32 umdManReadDiscInfo(void *info)
 {
+    if (info == NULL)
+        return 0x80010016;
+    if (sceUmdManMediaPresent() == 0) {
+        *(s32 *)((u8 *)info + 4) = 0;
+        return 0;
+    }
+    *(s32 *)((u8 *)info + 4) = g_discInfoWord & 0x000FFFF0;
     return 0;
 }
 
-// 0xa334  0xb8dc7b48  TODO: reverse
-s32 sceUmdManGetDiscInfo4VSH(void)
+/* 0xb7c0 - VSH variant of umdManReadDiscInfo: also exposes the disc type
+ * nibble, and reports -1 for it when no media is present. */
+static s32 umdManReadDiscInfo4Vsh(void *info)
 {
+    if (info == NULL)
+        return 0x80010016;
+    if (sceUmdManMediaPresent() == 0) {
+        *(s32 *)((u8 *)info + 8) = -1;
+        *(s32 *)((u8 *)info + 4) = 0;
+        return 0;
+    }
+    *(s32 *)((u8 *)info + 8) = g_discInfoWord & 0xf;
+    *(s32 *)((u8 *)info + 4) = g_discInfoWord & 0x000FFFF0;
     return 0;
+}
+
+/* 0xa2d8  0x78287331 - query disc info (non-DVD only; a DVD drive yields 0). */
+s32 sceUmdManGetDiscInfo(void *info)
+{
+    if (info == NULL)
+        return 0x80010016;
+    if (sceAtaIsDvdDrive() != 0)
+        return 0;
+    return umdManReadDiscInfo(info);
+}
+
+/* 0xa334  0xb8dc7b48 - VSH variant of sceUmdManGetDiscInfo. */
+s32 sceUmdManGetDiscInfo4VSH(void *info)
+{
+    if (info == NULL)
+        return 0x80010016;
+    if (sceAtaIsDvdDrive() != 0)
+        return 0;
+    return umdManReadDiscInfo4Vsh(info);
 }
 
 /* 0xa718  0x921E7B7D - return the cached media-ready flag */
