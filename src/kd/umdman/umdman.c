@@ -191,6 +191,10 @@ s32 sceUmdExecInquiryCmd(void *drive, void *cdb, void *buf);
 s32 sceUmdExecModSenseCmd(void *drive, void *cdb, void *buf);
 s32 sceUmdExecModSelectCmd(void *drive, void *cdb, void *buf);
 
+/* Forward declaration: exported below (0x1F9AFFF4), used by the power-mode
+ * state machine (0xA684063D). */
+s32 sceUmdManMediaPresent(void);
+
 /* ======================================================================== */
 /* Alarm handler - retail 0x9a44                                            */
 /* ======================================================================== */
@@ -2723,10 +2727,242 @@ s32 sceUmdManGetPowerStat(s32 arg)
     return 0;
 }
 
-// 0x80f8  0xa684063d  TODO: reverse
-s32 sceUmdManChangePowerMode(void)
+/* 0x7a88 - sample the drive door/tray-motion sense line (GPIO bit 24). */
+static s32 umdManReadDoorGpioBit(void)
 {
+    return (sceGpioPortRead() >> 24) & 1;
+}
+
+/* 0x9988 - reprogram the UMD door GPIO (port 24, mode 2) with interrupts
+ * masked; this runs once the drive has reached the active/door-ready state. */
+static s32 umdManSetDoorGpioMode(void)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = sceGpioSetPortMode(24, 2);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/*
+ * 0x831c - drive the UMD into its active/ready power state: issue a START STOP
+ * UNIT (retried under a 5-second watchdog), then poll GET EVENT STATUS under a
+ * 10-second alarm until the drive reports a door-ready sub-state (response
+ * byte 5 == 4 or 5). Finally wait for the door GPIO to settle, reprogram it and
+ * delay. A fired watchdog soft-resets the drive and re-arms; a busy status
+ * issues a REQUEST SENSE. Used by the non-DVD power-mode 256 transition.
+ */
+static s32 umdManStartUnitWaitDoor(void *drive, void *startCdb)
+{
+    u8 cdb[16];
+    u8 buf[16];
+    SceUID alarmId;
+    s32 ret;
+
+    if (drive == NULL || startCdb == NULL)
+        return 0x80010016;
+
+    alarmId = sceUmdManSetAlarm(5000000);
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            (void)*(volatile u8 *)0xBD70000E;
+            sceAtaDoSoftResetBit();
+            alarmId = sceUmdManSetAlarm(5000000);
+        }
+        ret = sceUmdExecStartStopUnitCmd(drive, startCdb);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100FU) {
+            sceKernelDelayThread(5000);
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        }
+        sceKernelDelayThread(50000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    sceKernelDelayThread(50000);
+
+    cdb[0] = 8;
+    cdb[1] = 0;
+    cdb[2] = 4;
+    cdb[3] = 1;
+    alarmId = sceUmdManSetAlarm(10000000);
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            if (buf[5] == 4 || buf[5] == 5) {
+                (void)*(volatile u8 *)0xBD700007;
+                goto done;
+            }
+            (void)*(volatile u8 *)0xBD70000E;
+            sceAtaDoSoftResetBit();
+            alarmId = sceUmdManSetAlarm(10000000);
+        }
+        ret = sceUmdExecGetEventStatusCmd(drive, cdb, buf);
+        if (ret != 0) {
+            if ((u32)ret == 0x8021100FU) {
+                sceKernelDelayThread(5000);
+                sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+            }
+            sceKernelDelayThread(50000);
+            continue;
+        }
+        if ((buf[4] & 0xf) == 1 && (buf[5] == 4 || buf[5] == 5)) {
+            (void)*(volatile u8 *)0xBD700007;
+            while (umdManReadDoorGpioBit() != 0)
+                ;
+            goto done;
+        }
+        sceKernelDelayThread(50000);
+    }
+done:
+    sceUmdManCancelAlarm(alarmId);
+    umdManSetDoorGpioMode();
+    sceKernelDelayThread(10000);
     return 0;
+}
+
+/*
+ * 0x8570 - drive the UMD to the power sub-state identified by targetState:
+ * issue a START STOP UNIT (retried under a 5-second watchdog), then poll GET
+ * EVENT STATUS under a 10-second alarm until the drive reports that sub-state
+ * (response byte 5 == targetState). Both loops abort with 0x80210003 if the
+ * media disappears. Used by the non-DVD power-mode 8/16/32 transitions.
+ */
+static s32 umdManStartUnitWaitState(void *drive, void *startCdb, s32 targetState)
+{
+    u8 cdb[16];
+    u8 buf[16];
+    SceUID alarmId;
+    s32 ret;
+
+    if (drive == NULL || startCdb == NULL)
+        return 0x80010016;
+
+    alarmId = sceUmdManSetAlarm(5000000);
+    for (;;) {
+        if (sceUmdManMediaPresent() == 0) {
+            sceAtaWaitBusBusyIE();
+            (void)*(volatile u8 *)0xBD70000E;
+            sceAtaDoSoftResetBit();
+            sceUmdManCancelAlarm(alarmId);
+            return 0x80210003;
+        }
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            (void)*(volatile u8 *)0xBD70000E;
+            sceAtaDoSoftResetBit();
+            alarmId = sceUmdManSetAlarm(5000000);
+        }
+        ret = sceUmdExecStartStopUnitCmd(drive, startCdb);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100FU) {
+            sceKernelDelayThread(5000);
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        }
+        sceKernelDelayThread(50000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+
+    cdb[0] = 8;
+    cdb[1] = 0;
+    cdb[2] = 4;
+    cdb[3] = 1;
+    alarmId = sceUmdManSetAlarm(10000000);
+    for (;;) {
+        if (sceUmdManMediaPresent() == 0) {
+            sceAtaWaitBusBusyIE();
+            (void)*(volatile u8 *)0xBD70000E;
+            sceAtaDoSoftResetBit();
+            ret = 0x80210003;
+            break;
+        }
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            (void)*(volatile u8 *)0xBD70000E;
+            sceAtaDoSoftResetBit();
+            alarmId = sceUmdManSetAlarm(10000000);
+        }
+        ret = sceUmdExecGetEventStatusCmd(drive, cdb, buf);
+        if (ret != 0) {
+            if ((u32)ret == 0x8021100FU) {
+                sceKernelDelayThread(5000);
+                sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+            }
+            sceKernelDelayThread(50000);
+            continue;
+        }
+        if ((buf[4] & 0xf) == 1 && buf[5] == targetState)
+            break;
+        sceKernelDelayThread(50000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    return ret;
+}
+
+/*
+ * 0x80f8  0xA684063D - change the UMD drive power mode. The current mode is
+ * confirmed with a GET EVENT STATUS (sceUmdManGetPowerStat) and cached at
+ * drive+4; if it already matches, nothing is done. Otherwise a START STOP UNIT
+ * command block {1, <condition>, 0} is built and the transition is driven: a
+ * DVD drive issues the command inline under a watchdog retry loop, while a UMD
+ * drive delegates to the GET-EVENT-STATUS state-machine helpers. The accepted
+ * modes and their START STOP UNIT power conditions differ by drive type.
+ */
+s32 sceUmdManChangePowerMode(void *drive, s32 mode)
+{
+    u8 cdb[16];
+    SceUID alarmId;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    ret = sceUmdManGetPowerStat(0);
+    if (ret != 0)
+        return ret;
+    if (*(s32 *)((u8 *)drive + 4) == mode)
+        return 0;
+
+    cdb[0] = 1;
+    cdb[2] = 0;
+
+    if (sceAtaIsDvdDrive() != 0) {
+        switch (mode) {
+        case 8:   cdb[1] = 32; break;
+        case 64:  cdb[1] = 48; break;
+        case 256: return 0;             /* the DVD drive handles this itself */
+        default:  return 0x80010016;
+        }
+        alarmId = sceUmdManSetAlarm(5000000);
+        for (;;) {
+            if (sceUmdManGetCommandTimerFlag() == 1) {
+                (void)*(volatile u8 *)0xBD70000E;
+                sceAtaDoSoftResetBit();
+                alarmId = sceUmdManSetAlarm(5000000);
+            }
+            ret = sceUmdExecStartStopUnitCmd(drive, cdb);
+            if (ret == 0)
+                break;
+            if ((u32)ret == 0x8021100FU) {
+                sceKernelDelayThread(5000);
+                sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+            }
+            sceKernelDelayThread(50000);
+        }
+        *(s32 *)((u8 *)drive + 4) = mode;
+        sceUmdManCancelAlarm(alarmId);
+    } else {
+        switch (mode) {
+        case 8:   cdb[1] = 32;  ret = umdManStartUnitWaitState(drive, cdb, 2); break;
+        case 16:  cdb[1] = 96;  ret = umdManStartUnitWaitState(drive, cdb, 7); break;
+        case 32:  cdb[1] = 112; ret = umdManStartUnitWaitState(drive, cdb, 8); break;
+        case 256: cdb[1] = 80;  ret = umdManStartUnitWaitDoor(drive, cdb);     break;
+        default:  return 0x80010016;
+        }
+    }
+
+    if (ret == 0)
+        *(s32 *)((u8 *)drive + 4) = mode;
+    return ret;
 }
 
 // 0x87c0  0xbe985da1  TODO: reverse
