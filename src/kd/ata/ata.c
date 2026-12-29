@@ -852,7 +852,76 @@ s32 sceAtaIsDvdDrive(void)
 /* TODO: reverse engineer the remaining exports.                             */
 /* ------------------------------------------------------------------------- */
 
-s32 sceAtaScanDevice(void) { return 0; }
+/*
+ * Classify the drive from the signature registers left in the task file after a
+ * soft reset, and record the result in the caller's context block.  Retail
+ * 0x1e14.  The ATA/ATAPI signature is:
+ *   sector-count == 1 && LBA-low == 1  (otherwise the drive is absent), and
+ *   LBA-mid:LBA-high == 0xEB:0x14 for ATAPI (type 2) or 0x00:0x00 for ATA
+ *   (type 1); anything else is "none" (type 0).
+ * Field use (the layout the retail helper writes):
+ *   ctx->device        (byte 0) <- selected device index ((DEVICE >> 4) & 1)
+ *   ctx->reserved01[0] (byte 1) <- signature type 0/1/2
+ *   *(u32 *)&ctx->reserved01[3] (word @ +4) <- cleared on the not-ready paths
+ */
+static s32 ataProbeDrive(SceAtaCtx *ctx)
+{
+    u8 sectorCnt = ATA_HW8(ATA_REG_INT_REASON);  /* reg 2 */
+    u8 lbaLow    = ATA_HW8(ATA_REG_LBA_LOW);      /* reg 3 */
+    u8 lbaMid    = ATA_HW8(ATA_REG_LBA_MID);      /* reg 4 */
+    u8 lbaHigh   = ATA_HW8(ATA_REG_LBA_HIGH);     /* reg 5 */
+    u8 devHead   = ATA_HW8(ATA_REG_DEVICE);       /* reg 6 */
+
+    if (sectorCnt != 1 || lbaLow != 1) {
+        ctx->device = (u8)-1;
+        *(u32 *)(void *)&ctx->reserved01[3] = 0;
+        ctx->reserved01[0] = 0;
+        return 0x80211003;
+    }
+
+    if (lbaMid == 0x14 && lbaHigh == 0xEB)
+        ctx->reserved01[0] = 2;         /* ATAPI, signature 0xEB14 */
+    else if (lbaMid == 0 && lbaHigh == 0)
+        ctx->reserved01[0] = 1;         /* ATA, signature 0x0000   */
+    else
+        ctx->reserved01[0] = 0;
+
+    if (ctx->reserved01[0] == 0) {
+        *(u32 *)(void *)&ctx->reserved01[3] = 0;
+        return 0x80211003;
+    }
+
+    ctx->device = (u8)((devHead >> 4) & 1);
+    sceAtaSetDriveStat((devHead >> 4) & 1, 1);
+    return 0;
+}
+
+/*
+ * Reset-and-probe the drive.  Waits for the controller to leave BSY, classifies
+ * the attached device (ataProbeDrive), then waits once more.  Retail 0xcc0.
+ */
+s32 sceAtaScanDevice(SceAtaCtx *ctx)
+{
+    s32 ret;
+
+    if (ctx == NULL)
+        return 0x80010016;
+
+    do {
+        ret = sceAtaWaitBusBusy2();
+    } while (ret == (s32)0x80010074);
+    if (ret != 0)
+        return ret;
+
+    ret = ataProbeDrive(ctx);
+    if (ret != 0)
+        return ret;
+
+    do {
+        ret = sceAtaWaitBusBusy2();
+    } while (ret == (s32)0x80010074);
+    return ret;
+}
 
 s32 sceAtaGetByteLimitCount(u32 count);     /* defined below */
 s32 sceAtaWaitBusBusyIE(void);              /* defined below */
@@ -1720,7 +1789,7 @@ s32 sceAtaCheckDeviceReady(SceAtaCtx *ctx)
     if ((s8)ctx->reserved01[0] == 2)
         return 1;
 
-    sceAtaScanDevice();
+    sceAtaScanDevice(ctx);
     sceAtaSelectDevice((s8)ctx->device);
     return 0x80210001;
 }
