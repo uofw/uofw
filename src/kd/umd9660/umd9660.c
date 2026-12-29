@@ -1618,6 +1618,12 @@ static s32 umd9660_sub_6dd0(u32 base, s32 count, s32 ring, s32 *outNext, s32 *ou
  * the drive zone and the dual-layer boundary), and spins on sceKernelDelayThread
  * until at least that long has passed. Transcribed instruction-faithfully from
  * the 6.60 retail driver; the address labels mirror the retail basic blocks.
+ *
+ * This is a register-level transcription of a hardware-timing polynomial (the
+ * locals are the retail CPU registers, reused across the computation) and is
+ * deliberately left in that form: a structured rewrite cannot preserve the
+ * exact evaluation order the timing depends on without reproducing the same
+ * register aliasing, so it would carry risk without becoming more readable.
  */
 static s32 umd9660_sub_62b8(u32 lbn, s32 sectors, s32 seekDist, s32 variant, s32 zone, s32 flag)
 {
@@ -1966,6 +1972,8 @@ L_6760:
  * sub_62b8 but single-shot (it issues at most one sceKernelDelayThread rather
  * than spinning), with its own coefficient table. Transcribed instruction-
  * faithfully from the 6.60 retail driver; the labels mirror the retail blocks.
+ * Like sub_62b8 this is a register-level transcription of a hardware-timing
+ * polynomial and is deliberately left in that form (see sub_62b8).
  */
 static s32 umd9660_sub_6794(u32 lbn, s32 sectors, s32 seekDist, s32 variant, s32 zone)
 {
