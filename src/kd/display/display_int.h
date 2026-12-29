@@ -137,8 +137,7 @@ typedef struct {
     s32 fadeStep; // 0x0C intensity decrement per frame
     s32 intensity; // 0x10 current fade intensity (starts at 255)
     s32 bufIndex; // 0x14 which scratch framebuffer is next (0/1)
-    s32 fb0; // 0x18 first scratch framebuffer (EDRAM address)
-    s32 fb1; // 0x1C second scratch framebuffer (EDRAM address)
+    s32 fb[2]; // 0x18 the two scratch framebuffers (EDRAM addresses)
     s32 listBuf; // 0x20 GE display-list buffer (EDRAM address)
 } SceDisplayGeClear;
 
@@ -176,6 +175,9 @@ s32 scePwm_driver_B99A9B50(s32 timer);
  * ABI, an accepted calling-convention divergence. arg2 is always passed 0. */
 s32 sceLcdc_driver_2D80BB2E(s32 *pHSyncStart, s32 *pVSyncHeight, s32 arg2, s32 *pFrameClock, s32 *pHcountPerFrame);
 s32 sceLcdc_driver_9D4FB8B1(void);
+/* Hands the LCD controller the new/old framebuffer addresses across a display
+ * transition (both args observed in the VBLANK worker's pending-mode path). */
+s32 sceLcdc_driver_C004BBE0(s32 newFrameBuf, s32 curFrameBuf);
 s32 sceLcdc_driver_BAF165CE(s32 modeIndex, s32 width, s32 height, s32 arg3);
 /* The LCDC/DMACPLUS framebuffer-program argument layouts are inferred from the
  * retail register usage in programFrameBufToHw(). */

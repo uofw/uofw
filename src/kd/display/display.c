@@ -69,6 +69,8 @@ static void resetApbTimer1(void);
 static s32 readLcdcTimings(void);
 static s32 suspendFrameClock(void);
 static s32 programFrameBufToHw(s32 topAddr, s32 width, s32 height, s32 sync, s32 pixelFormat);
+static void togglePowerInternal(void);
+static s32 geClearStep(void);
 static s32 vblankSetup(void);
 static s32 vblankSubIntrHandler(void);
 static s32 vblankIntrHandler(s32 intrNum);
@@ -87,6 +89,9 @@ s32 sceDisplayEnd(void);
 s32 sceDisplay_driver_3E17FE8D(s32 slot, s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
 
 s32 sceDisplayGetFrameBuf(void **topAddr, s32 *bufferWidth, s32 *pixelFormat, s32 sync);
+s32 sceDisplaySetFrameBuf(void *topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
+s32 sceDisplayIsVsync(void);
+s32 sceDisplay_driver_8475E040(void);
 
 /* .data - the system-event handler, registered while the driver is resident. */
 SceSysEventHandler g_displaySysEvent = {
@@ -906,10 +911,195 @@ static s32 intr50Handler(void)
     return -1;
 }
 
-/* 0x00000E94 - VBLANK display sub-interrupt handler. */
+/*
+ * 0x00001204
+ *
+ * Bring the LCD panel's power rail in line with the requested state. When the
+ * current on-state already matches the request nothing happens; otherwise the
+ * panel is switched on (GPIO set + DMACPLUS kick, unless a scan-out is in
+ * progress) or off (GPIO clear, with a short switch delay queued). Called from
+ * the VBLANK worker for the panels that gate power through GPIO (model 0).
+ */
+static void togglePowerInternal(void)
+{
+    s32 oldIntr;
+
+    if (g_display.onState == g_display.enableResume)
+        return;
+
+    if (g_display.enableResume == 0) {
+        /* 0x1288: power the panel off. */
+        g_display.gpioPendingState = 2;
+        g_display.onState = g_display.enableResume;
+        sceGpioPortClear(1);
+        g_display.switchDelay = 11;
+        return;
+    }
+
+    /* 0x1234: power the panel on, but not in the middle of a scan-out. */
+    oldIntr = sceKernelCpuSuspendIntr();
+    if (sceDisplayIsVsync() == 0) {
+        g_display.gpioPendingState = 0;
+        g_display.onState = g_display.enableResume;
+        sceGpioPortSet(1);
+        sceDmacplus_driver_ED849260();
+    }
+    sceKernelCpuResumeIntr(oldIntr);
+}
+
+/*
+ * 0x00000E94
+ *
+ * The VBLANK display sub-interrupt handler: the per-frame worker that drives the
+ * whole display pipeline. Each VBLANK it advances the start-up clear/fade, then
+ * (with interrupts held) either applies a pending mode/framebuffer transition or
+ * drains the deferred framebuffer-command queue, programming the LCDC/DMACPLUS
+ * as needed. Finally it services the panel power sequencing, the GPIO/backlight
+ * switch delay and the brightness push. Registered as sub-interrupt 0x10 of the
+ * VBLANK line by sceDisplayInit; always returns -1 so the dispatcher keeps it.
+ */
 static s32 vblankSubIntrHandler(void)
 {
-    return SCE_ERROR_OK;
+    s32 oldIntr;
+    s32 slot;      /* lowest queue slot holding a live framebuffer, else -1 */
+    s32 fb;        /* that slot's framebuffer address */
+    s32 bw, type;  /* the stride and pixel-format being committed */
+    s32 active;    /* currently-programmed slot index (seeded from apitype) */
+    s32 inhibit;   /* brightness-inhibit countdown, shared across two sources */
+    s32 i;
+    SceDisplayFbCmd *cmd;
+
+    /* 0x11E8: step the start-up clear/fade; mark it done when it completes. */
+    if (g_display.initState == 1) {
+        if (geClearStep() != 0)
+            g_display.initState = 2;
+    }
+
+    /* 0xECC */
+    oldIntr = sceKernelCpuSuspendIntr();
+
+    if (g_display.curModeIndex != g_display.newModeIndex) {
+        /* A framebuffer/mode transition is in flight. */
+        s32 pending = g_display.pendingMode;
+
+        if (pending >= 2) {
+            /* 0x1084: still counting down to the switch point. */
+            g_display.pendingMode = pending - 1;
+            sceDmacplus_driver_A3AA8D00(0);
+        } else if (pending == 1) {
+            /* 0x1024: commit the new framebuffer to the hardware. */
+            programFrameBufToHw(g_display.newModeIndex, g_display.width,
+                                g_display.height, g_display.progSync,
+                                g_display.progPixelFormat);
+            g_display.pendingMode = 0;
+            readLcdcTimings();
+            if (g_display.sm1Operations != NULL) {
+                s32 (*op)(s32) =
+                    *(s32 (**)(s32))((u8 *)g_display.sm1Operations + 0x24);
+                s32 m = g_display.newModeIndex;
+                op((m == 0 || m == 0xB) ? 3 : 0);
+            }
+        } else {
+            /* 0xEFC: hand the controller the new/old buffers and latch it. */
+            sceLcdc_driver_C004BBE0(g_display.newModeIndex,
+                                    g_display.curModeIndex);
+            g_display.curModeIndex = g_display.newModeIndex;
+        }
+    } else {
+        /* 0x10A0: no transition - apply the deferred command queue. */
+        slot = -1;
+        fb = 0;
+        for (i = 0, cmd = &g_display.fbCmd[0]; i < 4; i++, cmd++) {
+            if (cmd->flags != 0) {
+                cmd->flags = 0;
+                cmd->curFrameBuf = cmd->newFrameBuf;
+            }
+            if (slot < 0 && cmd->curFrameBuf != NULL) {
+                fb = (s32)cmd->curFrameBuf;
+                slot = i;
+            }
+        }
+
+        if (slot >= 0) {
+            cmd = &g_display.fbCmd[slot];
+            bw = cmd->bufferWidth;
+            type = cmd->type;
+        } else {
+            /* 0x11C4: nothing queued - compare against what is live. */
+            bw = 0;
+            type = g_display.progPixelFormat;
+        }
+
+        if (g_display.progPixelFormat == type && g_display.progSync == bw) {
+            /* 0x11B4: identical to what is already programmed. */
+            g_display.apitype = (s8)slot;
+            sceDmacplus_driver_A3AA8D00(fb);
+        } else if (sceDisplay_driver_8475E040() < 2) {
+            /* 0x1154: too late in the frame - requeue and retry next VBLANK. */
+            if (slot >= 0) {
+                cmd = &g_display.fbCmd[slot];
+                cmd->flags = 2;
+                cmd->newFrameBuf = cmd->curFrameBuf;
+            }
+            active = g_display.apitype;
+            if (active != -2) {
+                fb = (active < 0) ? 0 : (s32)g_display.fbCmd[active].curFrameBuf;
+                sceDmacplus_driver_A3AA8D00(fb);
+            }
+        } else {
+            /* 0x1124: enough lines left - program it now. */
+            sceDmacplus_driver_A3AA8D00(fb);
+            g_display.apitype = (s8)slot;
+            programFrameBufToHw(g_display.newModeIndex, g_display.width,
+                                g_display.height, bw, type);
+        }
+    }
+
+    /* 0xF10: release the lock and service the panel. */
+    sceKernelCpuResumeIntr(oldIntr);
+
+    if (g_display.model == 0)
+        togglePowerInternal();
+
+    /* 0xF28: tick down the mode-switch settle delay. */
+    if (g_display.switchDelay > 0)
+        g_display.switchDelay--;
+
+    /* 0xF34: tick down the GPIO change, flushing DMACPLUS when it lands. */
+    {
+        s32 gpio = g_display.gpioPendingState;
+        if (gpio > 0) {
+            g_display.gpioPendingState = gpio - 1;
+            if (gpio - 1 == 0 && g_display.enable == 0)
+                inhibit = sceDmacplus_driver_E9B746F9();
+            else
+                inhibit = g_display.brightnessInhibit;
+        } else {
+            inhibit = g_display.brightnessInhibit;
+        }
+        if (inhibit > 0)
+            g_display.brightnessInhibit = inhibit - 1;
+    }
+
+    /* 0xF68: push the backlight once the panel is on and settled. */
+    if (g_display.onState == 1) {
+        if (g_display.brightnessInhibit != 0)
+            return -1;
+        if (g_display.model != 0)
+            return -1;
+        if (g_display.lastBrightness != g_display.brightness)
+            applyBacklightPwm(g_display.brightness);
+        if (g_display.pwmState == 2) {
+            g_display.pwmState = g_display.onState;
+            return -1;
+        }
+        if (g_display.pwmState != g_display.onState)
+            return -1;
+        g_display.pwmState = 0;
+        scePwm_driver_94552DD4(1, 24, 25, 25);
+    }
+
+    return -1;
 }
 
 /*
@@ -998,24 +1188,64 @@ static s32 clearScreen(s32 mode, s32 bufferWidth, s32 framesLeft, s32 fadeStep)
 
         if (mode < 3) {
             /* 16bpp: one and two frames past the visible buffer. */
-            g_geClear.fb0 = edramAddr + (frameSize << 5);
-            g_geClear.fb1 = edramAddr + (frameSize << 6);
+            g_geClear.fb[0] = edramAddr + (frameSize << 5);
+            g_geClear.fb[1] = edramAddr + (frameSize << 6);
         } else if (mode == 3) {
             /* 32bpp: twice the stride. */
-            g_geClear.fb0 = edramAddr + (frameSize << 6);
-            g_geClear.fb1 = edramAddr + (frameSize << 7);
+            g_geClear.fb[0] = edramAddr + (frameSize << 6);
+            g_geClear.fb[1] = edramAddr + (frameSize << 7);
         }
     }
 
     g_geClear.listBuf = edramAddr + bufferWidth * 3264;
 
-    listId = geBuildClearList(sceGeEdramGetAddr(), g_geClear.fb0,
+    listId = geBuildClearList(sceGeEdramGetAddr(), g_geClear.fb[0],
                               bufferWidth, mode, 480, 272, 0x00FFFFFF);
     sceGeListSync(listId, 0);
-    listId = geBuildClearList(listId, g_geClear.fb1,
+    listId = geBuildClearList(listId, g_geClear.fb[1],
                               bufferWidth, mode, 480, 272, 0x00FFFFFF);
     sceGeListSync(listId, 0);
     return SCE_ERROR_OK;
+}
+
+/*
+ * 0x00002D08
+ *
+ * Advance the start-up clear/fade by one frame. The picture is shown for the
+ * requested number of frames, then faded to black by stepping the intensity
+ * down by fadeStep each VBLANK. Each call flips the double-buffered scratch
+ * framebuffer, shows the one just filled, and rebuilds the clear list (a grey
+ * sprite whose colour is the current intensity) into the other. Returns a
+ * non-zero value once the intensity reaches zero and the fade is complete.
+ */
+static s32 geClearStep(void)
+{
+    s32 edram;
+    s32 idx;
+    s32 color;
+
+    if (g_geClear.intensity == 0)
+        return 1;
+
+    idx = g_geClear.bufIndex;
+    sceDisplaySetFrameBuf((void *)g_geClear.fb[idx], g_geClear.bufferWidth,
+                          g_geClear.mode, 0);
+    g_geClear.bufIndex = idx ^ 1;
+    edram = sceGeEdramGetAddr();
+
+    if (g_geClear.framesLeft > 0) {
+        g_geClear.framesLeft--;
+    } else {
+        s32 level = g_geClear.intensity - g_geClear.fadeStep;
+        g_geClear.intensity = (level >= 0) ? level : 0;
+    }
+
+    color = (g_geClear.intensity << 16) | (g_geClear.intensity << 8)
+            | g_geClear.intensity;
+    sceGeDrawSync(1);
+    geBuildClearList(edram, g_geClear.fb[idx ^ 1], g_geClear.bufferWidth,
+                     g_geClear.mode, 480, 272, color);
+    return 0;
 }
 
 /*
