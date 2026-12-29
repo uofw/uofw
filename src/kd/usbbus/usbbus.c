@@ -115,6 +115,7 @@ struct UsbConfiguration {
 #define USB_HW_GLOBAL        (USB_HW_BASE + 0x000)       /* bit6 busy, bit8 kick */
 #define USB_HW_EP_A(ep)      (USB_HW_BASE + 0x000 + (ep) * 0x20)
 #define USB_HW_EP_B(ep)      (USB_HW_BASE + 0x200 + (ep) * 0x20)
+#define USB_HW_STATUS        (USB_HW_BASE + 0x408)       /* bit15 (0x8000) controller active */
 #define USB_HW_DMA_ARM       (USB_HW_BASE + 0x40C)
 #define USB_HW_DMA_FLAG      (USB_HW_BASE + 0x410)
 #define USB_HW_REQ_START     (USB_HW_BASE + 0x414)
@@ -147,7 +148,9 @@ typedef struct {
 #define USB_EP0RING     ((UsbEpRing  *)((char *)&g_ctrl + 0x394))
 #define USB_PKT_READY   (*(u16 *)((char *)&g_ctrl + 0x472))
 #define USB_EP0_PKT     (*(u16 *)((char *)&g_ctrl + 0x470))
-#define USB_DMA_BUSY    (*(u16 *)((char *)&g_ctrl + 0x46E))
+#define USB_DMA_BUSY    (*(u16 *)((char *)&g_ctrl + 0x46E))  /* also: per-ep stall-pending bitmap */
+/* Per-endpoint ClearFIFO-pending bitmap (one bit per endpoint). */
+#define USB_CLEARFIFO_MASK (*(u16 *)((char *)&g_ctrl + 0x46C))
 
 /* One completed-transfer descriptor the controller writes into the harvest
    ring: the DMA buffer address and the byte count it transferred. */
@@ -1668,4 +1671,210 @@ int sceUsbStart(const char *name, u32 size, void *args)
     sceKernelSignalSema(g_ctrl.sema, 1);
     pspSetK1(oldK1);
     return ret;
+}
+
+/* Re-arm the endpoint's active hardware descriptor: clear its status nibble and
+   low 16 bits, set the "own" bit, point its link word at a completion-descriptor
+   buffer and hand the descriptor's physical address to the controller. When arm
+   is zero the harvest cursor is rewound (and clamped once it passes 16) and the
+   descriptor at the current produce index is used. */
+// Subroutine sub_4a88 - Address 0x00004A88
+static void sub_4a88(UsbEpRing *r, s32 arm) __attribute__((noinline));
+static void sub_4a88(UsbEpRing *r, s32 arm)
+{
+    UsbEpQueue *ctx = r->ctx;
+    s32 hwep = ((s32 *)ctx->q0)[1];
+    u32 *desc = ((u32 **)&r->r16)[r->r24];
+    UsbEpDma *cur = &USB_DMACUR(hwep);
+    s32 idx;
+
+    if (arm) {
+        idx = 0;
+    } else {
+        if (hwep == 0) {
+            cur->produced = 0;
+            cur->consumed = 0;
+        }
+        if (cur->produced >= 16) {
+            cur->consumed = 0;
+            cur->produced = 0;
+        }
+        idx = cur->produced;
+    }
+
+    desc[0] &= 0x0FFFFFFF;
+    *(u16 *)desc = 0;
+    desc[0] |= 0x08000000;
+    desc[2] = (u32)cur->descBase[idx].buf & 0x1FFFFFFF;
+    HW(USB_HW_EP_B(hwep) + 0x14) = (u32)desc & 0x1FFFFFFF;
+    r->flags |= 0x400;
+}
+
+/* sceUsbbdClearFIFO worker: abort the endpoint's in-flight transfer, then either
+   restart it (configured endpoint) or arm a fresh descriptor, depending on the
+   controller's run state. Returns 0, or early-out 0 if already cleared. */
+// Subroutine sub_3c10 - Address 0x00003C10
+static s32 sub_3c10(s32 ep) __attribute__((noinline));
+static s32 sub_3c10(s32 ep)
+{
+    UsbEpRing  *r = &USB_EPRING(ep);
+    UsbEpQueue *ctx;
+    s32 intr;
+
+    if (!(g_ctrl.unkE8 == 512 && g_ctrl.unkEC == 32 && g_ctrl.unkF0 != 4))
+        return SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED;
+
+    if ((USB_CLEARFIFO_MASK >> ep) & 1)
+        return 0;
+
+    r->flags |= 0x40;
+    if (ep == 0)
+        USB_EP0RING->flags |= 0x40;
+
+    intr = sceKernelCpuSuspendIntr();
+    ctx = r->ctx;
+    if (sceUsbbdReqCancel(ctx->head) < 0) {
+        sceKernelCpuResumeIntr(intr);
+        return 0;
+    }
+
+    ctx = r->ctx;
+    if (ctx->state == 128) {
+        r->flags &= ~0x40;
+        HW(USB_HW_EP_A(ep)) |= 0x2;
+        if (ctx->head != NULL)
+            sub_40b8(ep);
+        sceKernelCpuResumeIntr(intr);
+        return 0;
+    }
+
+    r->flags &= ~0x10;
+    USB_DMACUR(ep).produced = 0;
+    USB_DMACUR(ep).consumed = 0;
+
+    if (HW(USB_HW_STATUS) & 0x8000) {
+        UsbEpRing  *rr;
+        UsbEpQueue *cc;
+
+        if (ep == 0) {
+            r->flags &= ~0x40;
+            rr = USB_EP0RING;
+            cc = rr->ctx;
+        } else {
+            rr = r;
+            cc = ctx;
+        }
+        if (cc->state == 255)
+            HW(USB_HW_EP_A(ep)) |= 0x2;
+        rr->flags &= ~0x40;
+        if (cc->head != NULL) {
+            if (cc->head->retcode == 2)
+                sub_4328(ep);
+            else
+                sub_40b8(ep);
+        }
+        sceKernelCpuResumeIntr(intr);
+        return 0;
+    }
+
+    USB_CLEARFIFO_MASK |= (1 << ep);
+    r->r12 = 16;
+    if (USB_DMACUR(ep).descBase != NULL)
+        sub_4a88(r, 1);
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/* sceUsbbdStall worker: halt the endpoint. Mirrors sub_3c10 but marks it stalled
+   across the whole bus (sub_405c masks every unconfigured endpoint) and drives
+   the halt bits on both register banks. */
+// Subroutine sub_3e34 - Address 0x00003E34
+static s32 sub_3e34(s32 ep) __attribute__((noinline));
+static s32 sub_3e34(s32 ep)
+{
+    UsbEpRing  *r = &USB_EPRING(ep);
+    UsbEpQueue *ctx;
+    s32 intr;
+
+    if (!(g_ctrl.unkE8 == 512 && g_ctrl.unkEC == 32 && g_ctrl.unkF0 != 4))
+        return SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED;
+
+    if ((USB_DMA_BUSY >> ep) & 1)
+        return 0;
+
+    r->flags |= 0x80;
+    if (ep == 0)
+        USB_EP0RING->flags |= 0x80;
+
+    intr = sceKernelCpuSuspendIntr();
+    ctx = r->ctx;
+    if (sceUsbbdReqCancel(ctx->head) < 0) {
+        sceKernelCpuResumeIntr(intr);
+        return 0;
+    }
+
+    sub_405c();
+
+    ctx = r->ctx;
+    if (ctx->state != 128) {
+        r->flags &= ~0x10;
+        USB_DMACUR(ep).produced = 0;
+        USB_DMACUR(ep).consumed = 0;
+    }
+
+    if (HW(USB_HW_STATUS) & 0x8000) {
+        UsbEpRing  *rr;
+        UsbEpQueue *cc;
+
+        if (ctx->state != 128) {
+            r->flags &= ~0x80;
+            HW(USB_HW_EP_B(ep)) |= 0x1;
+        }
+        if (ep == 0) {
+            rr = USB_EP0RING;
+            cc = rr->ctx;
+        } else {
+            rr = r;
+            cc = ctx;
+        }
+        if (cc->state != 0) {
+            rr->flags &= ~0x80;
+            HW(USB_HW_EP_A(ep)) |= 0x2;
+            HW(USB_HW_EP_A(ep)) |= 0x1;
+        }
+        if (cc->head != NULL) {
+            if (cc->head->retcode == 2)
+                sub_4328(ep);
+            else
+                sub_40b8(ep);
+        }
+        sceKernelCpuResumeIntr(intr);
+        return 0;
+    }
+
+    USB_DMA_BUSY |= (1 << ep);
+    if (USB_DMACUR(ep).descBase != NULL)
+        sub_4a88(r, 1);
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+// Subroutine sceUsbbdClearFIFO - Address 0x00005E04 - Export 0x951A24CC
+int sceUsbbdClearFIFO(struct UsbEndpoint *endp)
+{
+    if (endp == NULL)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+    if (endp->busEndpNumber == 0)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+    return sub_3c10(endp->busEndpNumber);
+}
+
+// Subroutine sceUsbbdStall - Address 0x00005E48 - Export 0xE65441C1
+int sceUsbbdStall(struct UsbEndpoint *endp)
+{
+    if (endp == NULL)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+    if (endp->busEndpNumber == 0)
+        return SCE_ERROR_USB_INVALID_ARGUMENT;
+    return sub_3e34(endp->busEndpNumber);
 }
