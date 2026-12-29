@@ -1366,10 +1366,131 @@ end:
     return ret;
 }
 
-// 0x5c34  0x6d17fd57  TODO: reverse
-s32 sceUmdExecReadMKICmd(void)
+/*
+ * 0x5c34  0x6D17FD57 - issue an ATAPI READ MKI (opcode 0xF1) and move the
+ * media key information off the disc through the UMD DMA engine. Only UMD media
+ * (drive signature 0xB0) carries an MKI; 'cdb' is the command block, 'count' the
+ * number of key blocks, and 'buf' the ATAPI data buffer. The DMA target itself
+ * is the MKI staging buffer owned by the SPK layer (resolved inside the
+ * descriptor builder), so a UMD sector is 2064 bytes here as well.
+ */
+s32 sceUmdExecReadMKICmd(void *drive, void *cdb, s32 count, void *buf)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc cmdDesc;
+    u32 dmaDesc[8];
+    u32 waitOut;
+    u32 descLen;
+    u32 len;
+    s32 door;
+    s32 ret;
+
+    if (drive == NULL || *(void **)drive == NULL || buf == NULL)
+        return 0x80010016;
+    if (cdb == NULL || count <= 0)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(241, drive);
+    descLen = (u32)count << 11;
+    if (ret != 0)
+        goto end;
+
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (ata == NULL) {
+        ret = 0x80010016;
+        goto end;
+    }
+
+    ata->desc2 = &cmdDesc;
+    *(u32 *)cmdDesc.taskFile = 241;
+    cmdDesc.buf = buf;
+    ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 241, (s32)cdb);
+    if (ret != 0)
+        goto classify;
+
+    /* data phase: stage the MKI buffer and size the UMD transfer */
+    umdManBuildReadDesc(8, dmaDesc, 0, descLen, (u32)buf, 0, 2);
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (*(s32 *)((u8 *)ata + 8) != 0xB0) {
+        ret = 0x80010016;
+        goto end;
+    }
+
+    len = descLen + ((u32)count << 4);   /* UMD sector = 2064 bytes */
+    ret = sceAtaCheckXferReady((s8)ata->device, 2, 8);
+    if (ret != 0)
+        goto classify;
+
+    sceAta_driver_A06499E5();
+    sceAta_driver_A52D77C0(1);
+    umdManDmaSetRun(1);
+
+    ret = umdManDmaDispatch(8, (s32)len, dmaDesc);
+    if (ret != 0) {
+        if ((u32)ret == 0x8021100F)
+            goto doorrecovery;
+        goto classify74;
+    }
+
+    ret = umdManDmaIssue(8);
+    if (ret != 0) {
+        umdManDmaReset();
+        if ((u32)ret == 0x8021100F)
+            goto doorrecovery;
+        goto classify74;
+    }
+
+    ret = umdManDmaWait(8, &waitOut, 2);
+    if (ret != 0) {
+        umdManDmaReset();
+        (void)*(volatile u8 *)0xBD700007;
+        if ((u32)ret == 0x8021100F)
+            goto doorcheck;
+        if ((u32)ret == 0x80010074)
+            goto doorfail;
+        sceAtaDoSoftResetBit();
+        goto end;
+    }
+
+    ret = sceAtaCheckPacketCmdComplete(ata, 4096);
+    if (ret == 0)
+        goto end;
+    umdManDmaReset();
+    if ((u32)ret == 0x8021100F)
+        goto doorcheck;
+    if ((u32)ret == 0x80010074)
+        ret = 0x802110D0;
+    goto end;
+
+doorrecovery:
+    door = *(volatile u8 *)0xBD700001;
+    (void)*(volatile u8 *)0xBD700007;
+    if ((door & 0xF0) == 0xF0)
+        ret = 0x802110D0;
+    goto end;
+
+classify:
+    if ((u32)ret == 0x8021100F)
+        goto doorcheck;
+classify74:
+    if ((u32)ret == 0x80010074)
+        goto doorfail;
+    goto end;
+
+doorcheck:
+    door = *(volatile u8 *)0xBD700001;
+    if ((door & 0xF0) != 0xF0)
+        goto end;
+doorfail:
+    ret = 0x802110D0;
+
+end:
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
 /*
