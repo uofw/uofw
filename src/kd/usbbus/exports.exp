@@ -1,0 +1,20 @@
+# Copyright (C) The uOFW team
+# See the file COPYING for copying permission.
+
+PSP_BEGIN_EXPORTS
+
+PSP_EXPORT_START(syslib, 0x0000, 0x8000)
+PSP_EXPORT_FUNC_HASH(module_start)
+PSP_EXPORT_VAR_HASH(module_info)
+PSP_EXPORT_VAR_HASH(module_sdk_version)
+PSP_EXPORT_END
+
+PSP_EXPORT_START(sceUsbBus_driver, 0x0000, 0x0001)
+PSP_EXPORT_FUNC_NID(sceUsbbdAccessoryGetHostPowerStat, 0x48CCE3C1)
+PSP_EXPORT_FUNC_NID(sceUsbbdAccessoryUnuseHostPower, 0x7B87815D)
+PSP_EXPORT_FUNC_NID(sceUsbbdAccessoryGetAuthStat, 0x8A3EB5D2)
+PSP_EXPORT_FUNC_NID(sceUsbbdAccessoryUseHostPower, 0x90B82F55)
+PSP_EXPORT_FUNC_NID(sceUsbbdAccessoryAuthenticated, 0xFBA2072B)
+PSP_EXPORT_END
+
+PSP_END_EXPORTS
