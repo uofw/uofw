@@ -1727,11 +1727,15 @@ s32 sceAtaCheckXferReady(s32 device, s32 waitMode, s32 xferKind)
  * or fails. Uses a 60-second command timeout and services the UMD drive on
  * each pass. Returns 0 on completion.
  */
-s32 sceAtaCheckPacketCmdComplete(SceAtaCtx *ctx)
+s32 sceAtaCheckPacketCmdComplete(SceAtaCtx *ctx, s32 unused)
 {
     SceUID to;
     s32 r;
     s32 iter;
+
+    /* The 6.60 body never reads the second argument, but the Sony interface is
+     * two-argument (retail callers pass a value in a1); keep it for fidelity. */
+    (void)unused;
 
     if (ctx == NULL)
         return 0x80010016;

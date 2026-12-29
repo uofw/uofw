@@ -152,11 +152,14 @@ s32 sceAtaAccessDataPortTS(SceAtaCtx *ctx, s32 mode, s32 subMode, s32 lenBytes);
  * Wait for an in-flight ATAPI PACKET command to complete, polling the interrupt
  * reason and status registers under a fixed 60 second timeout.
  *
- * @param ctx Caller-owned transfer context.
+ * @param ctx    Caller-owned transfer context.
+ * @param unused Reserved. The 6.60 body ignores it, but the original Sony
+ *               interface is two-argument (retail callers still pass a value
+ *               in a1), so it is kept in the signature for ABI fidelity.
  *
  * @return 0 on success, < 0 on error.
  */
-s32 sceAtaCheckPacketCmdComplete(SceAtaCtx *ctx);
+s32 sceAtaCheckPacketCmdComplete(SceAtaCtx *ctx, s32 unused);
 
 /**
  * Issue an ATA SET FEATURES command (ATA command 0xEF), retrying on a busy
@@ -172,6 +175,34 @@ s32 sceAtaCheckPacketCmdComplete(SceAtaCtx *ctx);
  */
 s32 sceAtaExecSetFeaturesCmd(SceAtaCtx *ctx, s32 feature, s32 arg3, s32 arg4,
     s32 arg5);
+
+/* ------------------------------------------------------------------------- */
+/* Transfer-ready / soft reset                                               */
+/* ------------------------------------------------------------------------- */
+
+/**
+ * Wait until the drive is ready to transfer a data chunk: polls the interrupt
+ * reason and status registers, validating the data-direction and command/data
+ * phase against the requested transfer.
+ *
+ * @param device   Device index (0).
+ * @param waitMode Poll/timeout selector.
+ * @param xferKind Expected transfer direction/phase.
+ *
+ * @return 0 when ready, < 0 on error.
+ */
+s32 sceAtaCheckXferReady(s32 device, s32 waitMode, s32 xferKind);
+
+/** Interrupt-enabled companion to sceAtaCheckXferReady (same arguments). */
+s32 sceAtaCheckXferReadyIE(s32 device, s32 waitMode, s32 xferKind);
+
+/**
+ * Pulse the soft-reset (SRST) bit in the device-control register to reset the
+ * ATA bus. Takes no arguments.
+ *
+ * @return 0.
+ */
+s32 sceAtaDoSoftResetBit(void);
 
 /* ------------------------------------------------------------------------- */
 /* AHB host-bridge helpers                                                   */
