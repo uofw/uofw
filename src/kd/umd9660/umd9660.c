@@ -87,6 +87,7 @@ extern s32 sceUmdMan_driver_3A05AC3C(void);                 /* a cached disc-inf
 extern s32 sceUmdMan_driver_78287331(SceUmdDiscInfo *info); /* fill a UMD disc-info buffer from the drive */
 extern s32 sceUmdMan_driver_3A6DE7D6(void *cb, void *ctx);  /* register the DVD-cache mount callback */
 extern s32 sceUmdMan_driver_57FDAC38(void);                 /* unregister the DVD-cache mount callback */
+extern s32 sceUmdMan_driver_B01F65CE(void *drive, u32 lba, s32 flags); /* position + read the medium at an LBA */
 
 /*
  * sceUmdCache_driver entry points used by the read path (no public header). The
@@ -3437,12 +3438,271 @@ signal:
     return sceUmd_040A7090(ret);
 }
 
+/*
+ * sub_16d8: resolve an lseek on an open handle.  indata carries the signed
+ * 64-bit offset (word 0 low, word 1 high) and a whence selector (word 3):
+ * 0 seeks from the start, 1 from the current sector, 2 from the medium end
+ * (maxLba).  The new position is validated against [0, maxLba] and committed
+ * to handle->pos.
+ *
+ * The result is packed as a 64-bit value: on success the new position (whose
+ * high word is 0), otherwise an error code in the low word with the high word
+ * set to -1, so the caller detects failure with a single sign test.
+ */
+static s64 umd9660_sub_16d8(Umd9660File *handle, u32 offLo, u32 offHi, s32 whence)
+{
+    u64 base;
+    u64 pos;
+
+    if (handle == NULL)
+        return (s64)(0xFFFFFFFF00000000ULL | (u32)SCE_ERROR_ERRNO_INVALID_ARGUMENT);
+
+    switch (whence) {
+    case 0:
+        base = 0;
+        break;
+    case 1:
+        base = (u64)handle->pos;
+        break;
+    case 2:
+        base = (u64)handle->maxLba;
+        break;
+    default:
+        return (s64)(0xFFFFFFFF00000000ULL | (u32)SCE_ERROR_ERRNO_INVALID_ARGUMENT);
+    }
+
+    pos = base + (((u64)offHi << 32) | offLo);
+    if (pos > (u64)handle->maxLba)
+        return (s64)(0xFFFFFFFF00000000ULL | 0x8001b003u);   /* out of range */
+
+    handle->pos = (SceOff)pos;
+    return (s64)pos;
+}
+
+/*
+ * sub_5ffc: model the mechanical seek latency of a DVD-based UMD.  sub_6b38
+ * classifies the move from the previous read-end LBA (unk147C) to lba into a
+ * distance and a zone code; this routine turns that into a sceKernelDelayThread
+ * so the read timing matches a real drive.  The per-zone distance bump tables
+ * and the ~2.65 s clamp are reproduced from the retail firmware.  unk1474
+ * carries the resulting head state (0 or 2) into the next seek.
+ */
+static void umd9660_sub_5ffc(u32 lba)
+{
+    s32 zone = 0;
+    u32 dist;
+    u32 delay;
+    s32 state;
+
+    dist = (u32)umd9660_sub_6b38(lba, (u32)g_umd9660.unk147C, &zone);
+    delay = dist * 5;
+    if (zone & 1)
+        delay += 50000;
+
+    state = g_umd9660.unk1474;
+    if (state == 0 && (zone & 2)) {
+        if ((u32)(dist - 10753) > 54782)
+            delay += (dist > 65536) ? 0xa0000 : 0x28000;
+        else
+            delay += 0x60000;
+    } else if ((state & 2) && !(zone & 2)) {
+        if (dist < 12289)
+            delay += 0x30000;
+        else if (dist <= 65535)
+            delay += 0x80000;
+        else if ((u32)(dist - 0x10001) <= 0xffff)
+            delay += 0x50000;
+        else if (dist <= 0x2ffff)
+            delay += 0xa0000;
+    } else {
+        if (dist < 65) {
+            /* below the seek floor: no extra latency */
+        } else if ((u32)(dist - 513) < 496) {
+            delay += 0x15000;
+        } else if ((u32)(dist - 1009) < 3088) {
+            delay += 0x5000;
+        } else if ((u32)(dist - 4097) <= 0xefff) {
+            delay += 0x90000;
+        }
+    }
+
+    if (delay > 0x28847a)
+        delay = 0x28847a;
+    if (delay != 0)
+        sceKernelDelayThread(delay);
+
+    g_umd9660.unk147C = (s32)lba;
+    g_umd9660.unk1474 = (zone & 2) ? 2 : 0;
+}
+
+/*
+ * sub_3b08: position the physical drive at lba and read the sector under a
+ * 10-second watchdog.  When a cached disc-info snapshot exists the LBA is
+ * rebased by the medium offset; otherwise it is remapped for a dual-layer disc
+ * and, for a DVD medium with the cache idle, handed to the seek-latency model
+ * first.  Transient SCSI sense makes the access retry until it clears, the
+ * watchdog fires, or a terminal sense maps to a UMD error.
+ */
+static s32 umd9660_sub_3b08(Umd9660Pool *pool, u32 lba)
+{
+    void *drive;
+    u8 *sense;
+    SceUID alarm;
+    u32 target;
+    s32 result = SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    if (pool == NULL)
+        return result;
+
+    drive = pool->drive;
+
+    if (sceUmdMan_driver_3A05AC3C() != 0) {
+        target = lba + sceUmdMan_driver_F31D8208();
+    } else {
+        target = umd9660DualLayerRemap(lba);
+        if (sceUmdMan_driver_65E2B3E0() != 0 &&
+            g_umd9660.unk1398 == 0 && g_umd9660.unk139C == 0)
+            umd9660_sub_5ffc(target);
+    }
+
+    sense = (u8 *)drive + 0x28;
+    sceUmdMan_driver_0DC8D26D();
+    alarm = sceUmdMan_driver_6519F8D1(10000000);
+
+    for (;;) {
+        if (sceUmdMan_driver_2CE918B1() == 1) {
+            result = (s32)0x80010074;
+            break;
+        }
+        result = sceUmdMan_driver_B01F65CE(drive, target, 0);
+        if (result == 0)
+            break;
+        if (result == (s32)0x80211020) {
+            result = (s32)0x80210001;
+            break;
+        }
+        sceUmdMan_driver_2CBE959B(drive, sense, 18);
+        result = sceUmdMan_driver_C8D137FA(sense);
+        if (result == (s32)0x80210001 || result == (s32)0x80210002 ||
+            result == (s32)0xc0210005)
+            break;
+        if (result == (s32)0x802110a0 || result == (s32)0x802110a1) {
+            result = (s32)0x80210003;
+            break;
+        }
+    }
+
+    sceUmdMan_driver_709E7035(alarm);
+    sceUmdMan_driver_B0A43DA7();
+    return result;
+}
+
 /* df_ioctl dispatch @0x6a8. */
 static int umd9660IoctlInternal(SceIoIob *iob, int cmd, void *indata, SceSize inlen,
                                 void *outdata, SceSize outlen)
 {
-    (void)iob; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen;
-    return 0;
+    Umd9660File *handle = iob->i_private;
+    Umd9660Pool *pool;
+    s32 ret;
+
+    ret = sceKernelWaitSema(handle->sema, 1, NULL);
+    if (ret < 0)
+        return ret;
+
+    pool = umd9660GetPool(iob->i_unit);
+    if (pool == NULL) {
+        sceKernelSignalSema(handle->sema, 1);
+        return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
+    }
+
+    switch ((u32)cmd) {
+    case 0x208001:      /* control codes with no device action */
+    case 0x208006:
+    case 0x20800c:
+    case 0x208010:
+    case 0x208011:
+    case 0x208081:
+    case 0x208082:
+        ret = 0;
+        break;
+
+    case 0x1D20001:     /* query the current sector position */
+        if (outdata == NULL || outlen < 4) {
+            ret = SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        } else {
+            *(u32 *)outdata = (u32)handle->pos;
+            ret = 0;
+        }
+        break;
+
+    case 0x1F30003: {   /* read a run of sectors straight into outdata */
+        Umd9660ReadCmd rc;
+        u32 posLo;
+        s32 sectors;
+        s32 bytes;
+
+        if (indata == NULL || inlen < 4 || outdata == NULL) {
+            ret = SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+            break;
+        }
+        sectors = *(s32 *)indata;
+        if (outlen < (SceSize)sectors) {
+            ret = SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+            break;
+        }
+        posLo = (u32)handle->pos;
+        if ((u64)handle->pos + (u64)(s64)sectors > (u64)handle->maxLba)
+            sectors = (s32)(handle->maxLba - posLo + 1);
+        bytes = sectors << 11;
+
+        rc.unk00 = 1;
+        rc.flags = 0;
+        rc.lbn = posLo;
+        rc.sectors = sectors;
+        rc.bytes = bytes;
+        rc.bytesDup = bytes;
+        rc.unk18 = 0;
+        rc.unk1c = 0;
+
+        ret = umd9660ReadSectors(handle->unit, outdata, bytes, &rc);
+        if (ret == 0) {
+            handle->pos += (u32)sectors;
+            ret = sectors;
+        }
+        break;
+    }
+
+    case 0x1F100A6: {   /* seek the handle, then position the drive */
+        u32 *in = indata;
+        s64 np;
+
+        if (indata == NULL || inlen < 4) {
+            ret = SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+            break;
+        }
+        np = umd9660_sub_16d8(handle, in[0], in[1], (s32)in[3]);
+        iob->i_fpos = np;
+        if (np < 0)
+            ret = (s32)np;
+        else
+            ret = umd9660_sub_3b08(pool, (u32)handle->pos);
+        break;
+    }
+
+    case 0x1F010DB:     /* notify the UMD cache after a disc event */
+        if (sceUmd9660_driver_44FD6377("umd") == 0)
+            ret = 0;
+        else
+            ret = sceUmdCache_driver_0A9E1368();
+        break;
+
+    default:
+        ret = SCE_ERROR_ERRNO_NOT_SUPPORTED;
+        break;
+    }
+
+    sceKernelSignalSema(handle->sema, 1);
+    return sceUmd_040A7090(ret);
 }
 
 /* df_devctl dispatch @0x9d0. */
