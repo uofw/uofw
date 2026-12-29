@@ -3512,7 +3512,70 @@ static int lfatfsDrvDread(SceIoIob *iob, SceIoDirent *dir)
     sceKernelPowerUnlockForUser(0);
     return ret;
 }
-static int lfatfsDrvGetstat(SceIoIob *iob, char *path, SceIoStat *stat) { (void)iob; (void)path; (void)stat; return 0; }
+/* argument block for the Getstat request run on the extended kernel stack */
+typedef struct {
+    SceIoIob   *iob;        /* +0x00 */
+    const char *path;       /* +0x04 */
+    SceIoStat  *stat;       /* +0x08 */
+} LfatfsGetstatArg;
+
+/*
+ * 0x4fbc : resolve a path on the unit named by iob->i_unit and fill *stat from
+ * the resolved directory entry. The node is released once the stat is built.
+ */
+static int lfatfsRealGetstat(SceIoIob *iob, const char *path, SceIoStat *stat)
+{
+    LfatfsFs   *fs = &g_lfatfsFs;
+    LfatfsUnit *unit;
+    LfatfsNode *node = NULL;
+    int idx, ret;
+
+    if (stat == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    idx = iob->i_unit;
+    if (idx < 0 || idx >= fs->unitCount)
+        return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+    unit = &fs->units[idx];
+    if (!(unit->flags & 1))
+        return SCE_ERROR_KERNEL_NO_SUCH_DEVICE;
+
+    ret = lfatfsResolvePath(iob, &node, unit, path, NULL);
+    if (ret < 0)
+        return ret;
+    lfatfsFillStat(iob, unit, node->dirEntry, stat);
+    lfatfsFreeNode(node);
+    return 0;
+}
+
+/* 0x34b4 : unpack the Getstat request and run it on the extended kernel stack */
+static s32 lfatfsGetstatWorker(void *argp)
+{
+    LfatfsGetstatArg *arg = (LfatfsGetstatArg *)argp;
+
+    return lfatfsRealGetstat(arg->iob, arg->path, arg->stat);
+}
+
+/*
+ * 0x2390 : the getstat device op. Takes the power lock and driver mutex,
+ * flushes, then builds the entry's stat on an extended kernel stack.
+ */
+static int lfatfsDrvGetstat(SceIoIob *iob, char *path, SceIoStat *stat)
+{
+    LfatfsGetstatArg arg;
+    int ret;
+
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    arg.iob = iob;
+    arg.path = path;
+    arg.stat = stat;
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsGetstatWorker, &arg);
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
 static int lfatfsDrvChstat(SceIoIob *iob, char *path, SceIoStat *stat, u32 bits) { (void)iob; (void)path; (void)stat; (void)bits; return 0; }
 /* 0x2518 : rename is not supported by the flashfat filesystem. */
 static int lfatfsDrvRename(SceIoIob *iob, const char *oldName, const char *newName) { (void)iob; (void)oldName; (void)newName; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
