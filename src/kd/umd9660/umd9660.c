@@ -78,7 +78,7 @@ extern s32 sceUmdMan_driver_17F40D76(void);                 /* raw */
 extern s32 sceUmdMan_driver_C8D137FA(const void *senseBuf); /* map SCSI sense data to an error code */
 extern s32 sceUmdMan_driver_77E81350(void *drive, const void *scsiCmd); /* execute a short SCSI command */
 extern u32 sceUmdMan_driver_F31D8208(void);                 /* base LBA offset for the current medium */
-extern s32 sceUmdMan_driver_D1478023(void);                 /* sample the current read-head sector */
+extern void *sceUmdMan_driver_D1478023(void);               /* return the current drive context */
 
 /*
  * sceUmdCache_driver entry points used by the read path (no public header). The
@@ -119,7 +119,17 @@ typedef struct {
 
 /** Element of the secondary 2-entry pool at manager+0x1c40 (0x68 each). */
 typedef struct {
-    u8 unk00[0x64];         /* 0x00 */
+    u8 unk00[0x3c];         /* 0x00 */
+    u8 unk3c;               /* 0x3c: disc field (manager 0x1418, or drive-ctx+100 when no disc) */
+    u8 unk3d;               /* 0x3d: disc field (manager 0x1419, or drive-ctx+101) */
+    u8 unk3e;               /* 0x3e: disc field (manager 0x141a, or drive-ctx+102) */
+    u8 unk3f;               /* 0x3f: disc field (manager 0x141b, or drive-ctx+103) */
+    u8 unk40[0x44 - 0x40];  /* 0x40 */
+    s32 unk44;              /* 0x44: disc field (manager 0x1420, or drive-ctx+108) */
+    s32 unk48;              /* 0x48: disc field (manager 0x1428, or drive-ctx+116) */
+    u8 unk4c[0x58 - 0x4c];  /* 0x4c */
+    s32 unk58;              /* 0x58: disc field (manager 0x1424, or drive-ctx+112) */
+    u8 unk5c[0x64 - 0x5c];  /* 0x5c */
     void *drive;            /* 0x64: UMD drive context pointer (NULL when no disc is mounted);
                                      the SCSI request-sense buffer lives at drive+0x28 */
 } Umd9660Pool;              /* 0x68 */
@@ -245,7 +255,13 @@ typedef struct {
     s32 unk139C;                            /* 0x139c: non-zero suppresses the watchdog */
     s32 unk13A0;                            /* 0x13a0 */
     s32 cacheEnabled;                       /* 0x13a4: non-zero when the UMD cache is active */
-    u8 unk13a8[0x1424 - 0x13a8];            /* 0x13a8 */
+    u8 unk13a8[0x1418 - 0x13a8];            /* 0x13a8 */
+    u8 unk1418;                             /* 0x1418 (getter sub_61c4) */
+    u8 unk1419;                             /* 0x1419 (getter sub_61dc) */
+    u8 unk141A;                             /* 0x141a (getter sub_61d0) */
+    u8 unk141B;                             /* 0x141b (getter sub_61e8) */
+    u8 unk141C[0x1420 - 0x141c];            /* 0x141c */
+    s32 unk1420;                            /* 0x1420 (getter sub_61ac) */
     /* Disc-layout fields, populated while mounting the UMD (dual-layer aware). */
     s32 unk1424;                            /* 0x1424 (export 7EB57F56): layer-0 sector count */
     s32 unk1428;                            /* 0x1428 (export 40FF9B68) */
@@ -294,6 +310,11 @@ static int umd9660DrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, Sce
 /* Internal helpers (named by retail address until behaviour is finalised). */
 static Umd9660Ctx *umd9660GetCtx(void);               /* sub_1c50 */
 static Umd9660Pool *umd9660GetPool(s32 index);        /* sub_1c5c */
+static s32 umd9660_sub_61ac(void);                    /* getter: manager field 0x1420 */
+static u8  umd9660_sub_61c4(void);                    /* getter: manager field 0x1418 */
+static u8  umd9660_sub_61d0(void);                    /* getter: manager field 0x141a */
+static u8  umd9660_sub_61dc(void);                    /* getter: manager field 0x1419 */
+static u8  umd9660_sub_61e8(void);                    /* getter: manager field 0x141b */
 static s32 umd9660InsertEjectCb(void);                /* retail callback @0x14c8 */
 
 /* Fully-reversed leaves used by the driver callbacks. */
@@ -332,6 +353,7 @@ static s32 umd9660CacheIoThread(SceSize args, void *argp);                 /* su
 static s32 umd9660_sub_39b8(void);                                         /* sub_39b8: sample the read-head LBA */
 static s32 umd9660_sub_4178(void);                                         /* sub_4178: interrupt-busy probe */
 s32 sceUmd9660_driver_40FF9B68(void);                                      /* export @0x61b8 (used by sub_39b8) */
+s32 sceUmd9660_driver_7EB57F56(void);                                      /* export @0x61f4 (used by 7C89B826) */
 static s32 umd9660_sub_2cfc(Umd9660ReadCmd *cmd, void *buf, s32 sel);      /* sub_2cfc: 8-case buffer slicer */
 static s32 umd9660_sub_2e88(Umd9660ReadCmd *cmd, void *buf, s32 sel);      /* sub_2e88: mode 3/7 buffer slicer */
 static int umd9660IoctlInternal(SceIoIob *iob, int cmd, void *indata, SceSize inlen,
@@ -2746,7 +2768,55 @@ static int umd9660DrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, Sce
 s32 sceUmd9660_driver_12A69916(void) { return 0; }
 s32 sceUmd9660_driver_393951B3(void) { return 0; }
 s32 sceUmd9660_driver_3CC9CE54(void) { return 0; }
-s32 sceUmd9660_driver_7C89B826(void) { return 0; }
+static s32 umd9660_sub_61ac(void) { return g_umd9660.unk1420; }
+static u8  umd9660_sub_61c4(void) { return g_umd9660.unk1418; }
+static u8  umd9660_sub_61d0(void) { return g_umd9660.unk141A; }
+static u8  umd9660_sub_61dc(void) { return g_umd9660.unk1419; }
+static u8  umd9660_sub_61e8(void) { return g_umd9660.unk141B; }
+
+/*
+ * Export 7C89B826 (@0x19a0): copy the current disc-layout fields into both
+ * secondary pool entries. When a disc is present (sceUmdMan 65E2B3E0 != 0) the
+ * values come from the manager's own disc-layout globals; otherwise they are
+ * read straight out of the live drive context returned by sceUmdMan D1478023.
+ */
+s32 sceUmd9660_driver_7C89B826(void)
+{
+    u8 f3c, f3d, f3e, f3f;
+    s32 f44, f48, f58;
+    s32 i;
+    Umd9660Pool *pool;
+
+    if (sceUmdMan_driver_65E2B3E0() != 0) {
+        f3c = umd9660_sub_61c4();
+        f3e = umd9660_sub_61d0();
+        f3d = umd9660_sub_61dc();
+        f44 = umd9660_sub_61ac();
+        f48 = sceUmd9660_driver_40FF9B68();
+        f58 = sceUmd9660_driver_7EB57F56();
+        f3f = umd9660_sub_61e8();
+    } else {
+        u8 *ctx = (u8 *)sceUmdMan_driver_D1478023();
+        f3c = ctx[100];
+        f3e = ctx[102];
+        f3d = ctx[101];
+        f3f = ctx[103];
+        f44 = *(s32 *)(ctx + 108);
+        f48 = *(s32 *)(ctx + 116);
+        f58 = *(s32 *)(ctx + 112);
+    }
+    for (i = 0; i < 2; i++) {
+        pool = umd9660GetPool(i);
+        pool->unk58 = f58;
+        pool->unk3c = f3c;
+        pool->unk3e = f3e;
+        pool->unk3f = f3f;
+        pool->unk3d = f3d;
+        pool->unk44 = f44;
+        pool->unk48 = f48;
+    }
+    return 0;
+}
 /*
  * sub_34f0 (export 9565BF47): validate a "umd" device-name string. Rejects a
  * NULL pointer and names of 32 bytes or more, skips any leading whitespace-class
