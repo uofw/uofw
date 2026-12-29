@@ -3383,7 +3383,145 @@ static int lfatfsDrvRemove(SceIoIob *iob, char *path)
     sceKernelPowerUnlockForUser(0);
     return ret;
 }
-static int lfatfsDrvMkdir(SceIoIob *iob, char *path, SceMode mode) { (void)iob; (void)path; (void)mode; return 0; }
+/* argument block for the Mkdir request run on the extended kernel stack */
+typedef struct {
+    SceIoIob   *iob;        /* +0x00 */
+    const char *path;       /* +0x04 */
+    int         mode;       /* +0x08 */
+} LfatfsMkdirArg;
+
+/*
+ * 0x471c : create a directory. The path must not already exist and its parent
+ * must. A fresh cluster is allocated and zero-filled, seeded with "." and ".."
+ * entries (the latter pointing at the parent, or at cluster 0 when the parent
+ * is the root), and a directory entry for the new name is added to the parent.
+ */
+static int lfatfsRealMkdir(SceIoIob *iob, const char *path, int mode)
+{
+    LfatfsFs   *fs = &g_lfatfsFs;
+    LfatfsUnit *unit;
+    LfatfsNode *node = NULL;
+    u32  parentCluster = 0;
+    u8   entry[64];                             /* "." at [0..31], ".." at [32..63] */
+    u16  fatDate, fatTime;
+    const char *slash, *base;
+    int  idx, ret, fret, newCluster;
+
+    idx = iob->i_unit;
+    if (idx < 0 || idx >= fs->unitCount)
+        return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+    unit = &fs->units[idx];
+    if (!(unit->flags & 1))
+        return SCE_ERROR_KERNEL_NO_SUCH_DEVICE;
+
+    ret = lfatfsResolvePath(iob, &node, unit, path, &parentCluster);
+    if (ret >= 0) {                             /* path already exists */
+        lfatfsFreeNode(node);
+        return SCE_ERROR_ERRNO_FILE_ALREADY_EXISTS;
+    }
+    if (ret != (int)SCE_ERROR_ERRNO_FILE_NOT_FOUND)
+        return ret;
+    if ((s32)parentCluster < 0)                 /* the parent directory is missing */
+        return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+
+    newCluster = lfatfsAllocCluster(unit);
+    if (newCluster < 0) {
+        ret = newCluster;
+        goto cleanup;
+    }
+    ret = lfatfsWriteDataInner(unit, newCluster, 0, NULL, (int)unit->clusterBytes);
+    if (ret < 0)
+        goto cleanup;
+
+    /* build the "." entry */
+    bzero(entry, 32);
+    memset(entry, ' ', 11);
+    entry[0] = '.';
+    entry[0x0b] = (u8)((mode & 0x80) ? 0x11 : 0x10);   /* DIRECTORY (+ READ-ONLY) */
+    lfatfsFatNow(&fatDate, &fatTime);
+    entry[0x0d] = 50;                                  /* creation time, 10ms units */
+    entry[0x0e] = (u8)fatTime; entry[0x0f] = (u8)(fatTime >> 8);   /* creation time */
+    entry[0x10] = (u8)fatDate; entry[0x11] = (u8)(fatDate >> 8);   /* creation date */
+    entry[0x12] = (u8)fatDate; entry[0x13] = (u8)(fatDate >> 8);   /* last-access date */
+    entry[0x14] = (u8)((u32)newCluster >> 16); entry[0x15] = (u8)((u32)newCluster >> 24);
+    entry[0x16] = (u8)fatTime; entry[0x17] = (u8)(fatTime >> 8);   /* write time */
+    entry[0x18] = (u8)fatDate; entry[0x19] = (u8)(fatDate >> 8);   /* write date */
+    entry[0x1a] = (u8)newCluster; entry[0x1b] = (u8)((u32)newCluster >> 8);
+
+    /* ".." is a copy of "." with a second dot and the parent's first cluster */
+    memcpy(entry + 32, entry, 32);
+    entry[0x21] = '.';
+    if (parentCluster == unit->rootCluster) {
+        entry[32 + 0x14] = 0; entry[32 + 0x15] = 0;
+        entry[32 + 0x1a] = 0; entry[32 + 0x1b] = 0;
+    } else {
+        entry[32 + 0x14] = (u8)(parentCluster >> 16); entry[32 + 0x15] = (u8)(parentCluster >> 24);
+        entry[32 + 0x1a] = (u8)parentCluster;         entry[32 + 0x1b] = (u8)(parentCluster >> 8);
+    }
+
+    ret = lfatfsWriteDataInner(unit, newCluster, 0, entry, 64);
+    if (ret < 0)
+        goto cleanup;
+
+    slash = strrchr((char *)path, '/');
+    base = (slash != NULL) ? slash + 1 : path;
+    ret = lfatfsCreateDirEntry(unit, parentCluster, entry, NULL, NULL, base);
+    if (ret < 0)
+        goto cleanup;
+    newCluster = -1;                            /* committed: do not release the cluster */
+    ret = 0;
+
+cleanup:
+    if (newCluster > 0)
+        lfatfsFreeCluster(unit, newCluster);
+    if (node != NULL)
+        lfatfsFreeNode(node);
+    fret = lfatfsFlushUnit(unit);
+    if (fret < 0)
+        return fret;
+    if (unit->unk58 != 0) {
+        u32 info[2];
+
+        info[0] = (u32)unit->unk5c;
+        info[1] = unit->unk60;
+        lfatfsWriteRange(unit, (int)(unit->unk58 << unit->sectorShift) + 488, info, 8);
+    }
+    return ret;
+}
+
+/* 0x342c : unpack the Mkdir request and run it on the extended kernel stack */
+static s32 lfatfsMkdirWorker(void *argp)
+{
+    LfatfsMkdirArg *arg = (LfatfsMkdirArg *)argp;
+
+    return lfatfsRealMkdir(arg->iob, arg->path, arg->mode);
+}
+
+/*
+ * 0x2064 : the mkdir device op. Checks write permission, then creates the
+ * directory under the power lock and driver mutex on an extended kernel stack.
+ */
+static int lfatfsDrvMkdir(SceIoIob *iob, char *path, SceMode mode)
+{
+    LfatfsMkdirArg arg;
+    int ret;
+
+    ret = lfatfsCheckWritePerm(iob);
+    if (ret != 0)
+        return ret;
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    arg.iob = iob;
+    arg.path = path;
+    arg.mode = mode;
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsMkdirWorker, &arg);
+    lfatfsFlush();
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
 static int lfatfsDrvRmdir(SceIoIob *iob, char *path) { (void)iob; (void)path; return 0; }
 /* argument block for the Dopen request run on the extended kernel stack */
 typedef struct {
