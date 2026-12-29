@@ -1147,7 +1147,66 @@ s32 sceAtaExecPacketCmdTS(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
     return 0;
 }
 
-s32 sceAtaGetErrorCodeFromReqSense(void) { return 0; }
+/*
+ * Translate the SCSI REQUEST SENSE result into a driver error code. The sense
+ * key is the low nibble of byte 2; the additional sense code (ASC) and its
+ * qualifier (ASCQ) are bytes 12 and 13. Returns 0 for "no error" (sense key 0)
+ * and 0x80211006 for any combination not specifically recognised.
+ */
+s32 sceAtaGetErrorCodeFromReqSense(const u8 *reqSense)
+{
+    s32 senseKey = reqSense[2] & 0xF;
+    s32 asc      = reqSense[12];
+    s32 ascq     = reqSense[13];
+
+    switch (senseKey) {
+    case 0:                                             /* NO SENSE            */
+        return 0;
+    case 2:                                             /* NOT READY           */
+        if (asc == 0x04)
+            return 0x80210001;
+        if (asc == 0x3A)
+            return (ascq == 2) ? 0x802110A0 : 0x802110A1;
+        return 0x80211006;
+    case 3:                                             /* MEDIUM ERROR        */
+        if (asc == 0x11)
+            return 0xC0210005;
+        return 0x80211006;
+    case 4:                                             /* HARDWARE ERROR      */
+        if (asc == 0x3E)
+            return 0xC0210005;
+        if (asc == 0x08 || asc == 0x09)
+            return 0x802110B1;
+        return 0x80211006;
+    case 5:                                             /* ILLEGAL REQUEST     */
+        if (asc == 0x21 && ascq == 0)
+            return 0x80210002;
+        return 0x80211006;
+    case 6:                                             /* UNIT ATTENTION      */
+        if (asc == 0x28 || asc == 0x29)
+            return 0x80211024;
+        if (asc == 0x2A)
+            return 0x80211025;
+        if (asc == 0x2E)
+            return 0x802110D0;
+        if (asc == 0x5E)
+            return 0x80211026;
+        return 0x80211006;
+    case 9:                                             /* vendor specific     */
+        if (asc == 0x06 && ascq == 0)
+            return 0x802110B2;
+        if (asc == 0x07) {
+            if (ascq == 3)
+                return 0x80210002;
+            if (ascq == 0 || ascq == 2 || ascq == 4)
+                return 0xC0210004;
+            return 0x80211006;
+        }
+        return 0x802110B1;
+    default:
+        return 0x80211006;
+    }
+}
 /**
  * Interrupt-enabled transfer-ready poll. Like sceAtaCheckXferReady but without
  * the bus-busy wait or handler servicing: it polls the task-file registers with
@@ -1434,7 +1493,15 @@ s32 sceAtaDoSoftResetBit(void)
 
     return sceAtaWaitBusBusy1();
 }
-s32 sceAtaDisplayIPD(void) { return 0; }
+/*
+ * Dump the drive's inquiry product data for debugging. In the retail (release)
+ * build the kernel debug print has been compiled out, so the body reduces to
+ * nothing observable; kept as a no-op, matching sceAtaDisplayReqSense.
+ */
+void sceAtaDisplayIPD(const void *inquiryData)
+{
+    (void)inquiryData;
+}
 
 s32 module_start(SceSize args, void *argp);
 
