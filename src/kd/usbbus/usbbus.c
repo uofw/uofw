@@ -57,17 +57,24 @@ struct UsbInterface {
  * field keeps the exact offset it has in the retail module.
  */
 typedef struct {
-    /* 0x000 */ struct UsbDriver *sysDriverList; /* head of the built-in (system) driver list */
+    /* 0x000 */ struct UsbDriver *sysDriverList; /* head of the started-driver list: a driver
+                                                    moves here from driverList while it is
+                                                    started, and sceUsbbdUnregister rejects a
+                                                    driver found here with DRIVER_IS_SYSTEM */
     u8  reserved_4[0xDC - 0x4];
     /* 0x0DC */ s32 started;                 /* non-zero once the bus driver is started */
     u8  reserved_e0[0xE8 - 0xE0];
     /* 0x0E8 */ s32 unkE8;                    /* USB state word, OR'd by sceUsbGetState */
     /* 0x0EC */ s32 unkEC;                    /* USB state word, OR'd by sceUsbGetState */
     /* 0x0F0 */ s32 unkF0;                    /* USB state word, OR'd by sceUsbGetState */
-    u8  reserved_f4[0x170 - 0xF4];
+    /* 0x0F4 */ s32 totalInterfaces;         /* sum of the started drivers' interface counts */
+    /* 0x0F8 */ s32 totalEndpoints;          /* sum of the started drivers' (endpoints - 1) */
+    u8  reserved_fc[0x170 - 0xFC];
     /* 0x170 */ SceUID sema;                 /* "SceUsb" semaphore */
     /* 0x174 */ SceUID evFlag;               /* USB state event flag */
-    u8  reserved_178[0x190 - 0x178];
+    u8  reserved_178[0x188 - 0x178];
+    /* 0x188 */ int (*busStartFunc)(int size, void *args); /* the bus driver's own start/stop */
+    /* 0x18C */ int (*busStopFunc)(int size, void *args);  /* routines, installed by the HW engine */
     /* 0x190 */ s32 unk190;                  /* set to 1 at module start */
     u8  reserved_194[0x198 - 0x194];
     /* 0x198 */ s32 unk198;                  /* set to -1 at module start */
@@ -526,4 +533,101 @@ int sceUsbGetDrvList(u32 flags, struct UsbDriverName *list, int size)
     sceKernelSignalSema(g_ctrl.sema, 1);
     pspSetK1(oldK1);
     return count;
+}
+
+/*
+ * Remap a driver name while the GPS-debug driver is active (gpsDebugFlag bit 0):
+ * the accessory base driver is hidden (NULL, so start/stop skips it) and the
+ * normal GPS driver is replaced by its debug variant. Otherwise the name passes
+ * through unchanged.
+ */
+// Subroutine sub_8dec - Address 0x00008DEC
+static const char *usbRemapGpsDebugName(const char *name) __attribute__((noinline));
+static const char *usbRemapGpsDebugName(const char *name)
+{
+    if (g_ctrl.gpsDebugFlag == 0)
+        return name;
+    if ((g_ctrl.gpsDebugFlag & 1) == 0)
+        return name;
+    if (strncmp(name, "USBAccBaseDriver", 16) == 0)
+        return NULL;
+    if (strncmp(name, "USBGps_Driver", 13) == 0)
+        return "USBGpsDebug_Driver";
+    return name;
+}
+
+// Subroutine sceUsbStop - Address 0x00007B3C - Export 0xC2464FA0
+int sceUsbStop(const char *name, u32 size, void *args)
+{
+    s32 oldK1;
+    struct UsbDriver *prev;
+    struct UsbDriver *found;
+    int ret;
+
+    if (name == NULL)
+        return SCE_ERROR_INVALID_POINTER;
+
+    oldK1 = pspShiftK1();
+    if (sceKernelIsIntrContext()) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_ILLEGAL_CONTEXT;
+    }
+    if (!pspK1PtrOk(name) || !pspK1PtrOk(name + strlen(name))
+        || !pspK1DynBufOk(args, size)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_POINTER;
+    }
+
+    ret = sceKernelWaitSema(g_ctrl.sema, 1, NULL);
+    if (ret < 0) {
+        pspSetK1(oldK1);
+        return ret;
+    }
+
+    if (g_ctrl.unkE8 == 512) {
+        ret = SCE_ERROR_USB_DRIVER_IS_SYSTEM;
+    } else if (strncmp(name, "USBBusDriver", 12) == 0) {
+        if (g_ctrl.started == 0) {
+            ret = SCE_ERROR_USB_ALREADY_DONE;
+        } else {
+            ret = g_ctrl.busStopFunc(size, args);
+            if (ret >= 0) {
+                g_ctrl.started = 0;
+                ret = 0;
+            }
+        }
+    } else if (g_ctrl.started == 0) {
+        ret = SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED;
+    } else {
+        const char *drvName = usbRemapGpsDebugName(name);
+
+        if (drvName == NULL) {
+            ret = 0;
+        } else {
+            found = usbFindDriverPrev(g_ctrl.sysDriverList, &prev, drvName);
+            if (found == NULL) {
+                if (usbFindDriver(g_ctrl.driverList, drvName) != NULL)
+                    ret = SCE_ERROR_USB_ALREADY_DONE;
+                else
+                    ret = SCE_ERROR_USB_DRIVER_NOT_FOUND;
+            } else {
+                ret = found->stop_func(size, args);
+                if (ret >= 0) {
+                    if (prev == NULL)
+                        g_ctrl.sysDriverList = found->link;
+                    else
+                        prev->link = found->link;
+                    if (usbAppendDriver(g_ctrl.driverList, found) == NULL)
+                        g_ctrl.driverList = found;
+                    g_ctrl.totalEndpoints -= found->endpoints - 1;
+                    g_ctrl.totalInterfaces -= found->intp->numInterfaces;
+                    ret = 0;
+                }
+            }
+        }
+    }
+
+    sceKernelSignalSema(g_ctrl.sema, 1);
+    pspSetK1(oldK1);
+    return ret;
 }
