@@ -35,6 +35,7 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define SCE_ERROR_USB_ALREADY_DONE            0x80243001
 #define SCE_ERROR_USB_INVALID_ARGUMENT        0x80243002
 #define SCE_ERROR_USB_CALLBACK_IN_USE         0x80243003
+#define SCE_ERROR_USB_DRIVER_ERROR            0x80243004 /* inferred: activate build/setup failure */
 #define SCE_ERROR_USB_DRIVER_NOT_FOUND        0x80243005
 #define SCE_ERROR_USB_DRIVER_IS_SYSTEM        0x80243006
 #define SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED  0x80243007
@@ -85,6 +86,8 @@ struct ConfigDescriptor {
     /* 0x06 */ u8  iConfiguration;
     /* 0x07 */ u8  bmAttributes;
     /* 0x08 */ u8  bMaxPower;
+    /* 0x0C */ struct UsbInterfaces *interfaces; /* bus-driver internal back-pointer; the serializer
+                   stores it here and the linearizer walks it. Belongs in usbbus.h at integration. */
 };
 
 struct EndpointDescriptor {
@@ -94,6 +97,31 @@ struct EndpointDescriptor {
     /* 0x03 */ u8  bmAttributes;
     /* 0x04 */ u16 wMaxPacketSize;
     /* 0x06 */ u8  bInterval;
+    /* 0x08 */ void *extra;        /* class-specific trailing bytes (0 if none) */
+    /* 0x0C */ s32   extraLength;
+};
+
+/*
+ * The bus driver's internal interface descriptor. The public usbbus.h
+ * struct InterfaceDescriptor is the 9-byte wire descriptor; a protocol driver
+ * actually hands over this richer 24-byte form (the wire fields plus the
+ * endpoint list and class-specific "extra" bytes). confp->infp and
+ * UsbInterfaces.infp[] point at arrays of these. Kept local until the header
+ * is completed at integration.
+ */
+struct UsbIfDesc {
+    /* 0x00 */ u8  bLength;
+    /* 0x01 */ u8  bDescriptorType;
+    /* 0x02 */ u8  bInterfaceNumber;
+    /* 0x03 */ u8  bAlternateSetting;
+    /* 0x04 */ u8  bNumEndpoints;
+    /* 0x05 */ u8  bInterfaceClass;
+    /* 0x06 */ u8  bInterfaceSubClass;
+    /* 0x07 */ u8  bInterfaceProtocol;
+    /* 0x08 */ u8  iInterface;
+    /* 0x0C */ struct EndpointDescriptor *endpoints;
+    /* 0x10 */ void *extra;        /* class-specific trailing bytes (0 if none) */
+    /* 0x14 */ s32   extraLength;
 };
 
 /* A driver's confp / confp_hi point to one of these (pspsdk UsbConfiguration).
@@ -190,6 +218,27 @@ typedef struct {
     (((((u32)(d) >> 31) ^ 1u) << 30) | ((u32)(d) & 0x1FFFFFFF))
 
 /*
+ * A small self-referencing control block the activate worker initialises just
+ * before it creates the hardware ring pool (its exact role is managed by the
+ * HW engine). Carved from reserved space; belongs with the rest of the control
+ * block in usbbus.h at integration.
+ */
+typedef struct {
+    /* 0x00 */ void *h0;
+    /* 0x04 */ s32   h4;
+    /* 0x08 */ s32   h8;
+    /* 0x0C */ void *self;      /* set to point at this block */
+    /* 0x10 */ s32   w10;
+    /* 0x14 */ s32   w14;
+    /* 0x18 */ s32   w18;       /* set to 1 */
+    /* 0x1C */ s32   w1C;
+    /* 0x20 */ s32   w20;
+    /* 0x24 */ s32   w24;
+    /* 0x28 */ s32   w28;
+    /* 0x2C */ s32   w2C;
+} UsbPoolQueue;
+
+/*
  * The USB bus driver's global control block. A single instance lives in the
  * module's .data/.bss. Fields are named as they are identified; offsets that
  * are not yet understood are kept as reserved padding so that every known
@@ -209,13 +258,23 @@ typedef struct {
     /* 0x0F0 */ s32 unkF0;                    /* USB state word, OR'd by sceUsbGetState */
     /* 0x0F4 */ s32 totalInterfaces;         /* sum of the started drivers' interface counts */
     /* 0x0F8 */ s32 totalEndpoints;          /* sum of the started drivers' (endpoints - 1) */
-    u8  reserved_fc[0x100 - 0xFC];
-    /* 0x100 */ s32 unk100;                  /* non-zero once the 4th descriptor pool exists */
-    u8  reserved_104[0x120 - 0x104];
-    /* 0x120 */ s32 unk120;                  /* cleared on deactivate */
-    u8  reserved_124[0x130 - 0x124];
-    /* 0x130 */ s32 unk130;                  /* cleared on deactivate */
-    u8  reserved_134[0x170 - 0x134];
+    /* 0x0FC */ void *hsDevDescBuf;          /* inferred: high-speed device descriptor, NULL if the
+                                                device is full-speed only (doubles as the HS-present flag) */
+    /* 0x100 */ void *unk100;                /* inferred: high-speed configuration clone (hsConfigBuf);
+                                                non-zero once the 4th descriptor pool exists */
+    /* 0x104 */ void *devDescBuf;            /* inferred: device descriptor pool block */
+    /* 0x108 */ void *fsConfigBuf;           /* inferred: full-speed configuration clone */
+    /* 0x10C */ void *serialTmp;             /* inferred: string-descriptor section cursor */
+    /* 0x110 */ void *hsQualDst;             /* inferred: high-speed device-qualifier destination */
+    /* 0x114 */ void *fsQualDst;             /* inferred: full-speed device-qualifier destination */
+    /* 0x118 */ void *hsGetDescBuf;          /* inferred: linearised HS GetDescriptor buffer */
+    /* 0x11C */ void *fsGetDescBuf;          /* inferred: linearised FS GetDescriptor buffer */
+    /* 0x120 */ void *unk120;                /* points at descState (0x19C) once built, else NULL */
+    /* 0x124 */ void *cfgSecPtr[3];          /* inferred: string-descriptor section pointers */
+    /* 0x130 */ s32 unk130;                  /* string-descriptor index; cleared on deactivate */
+    u8  reserved_134[0x13C - 0x134];
+    /* 0x13C */ UsbPoolQueue poolQueue;      /* 0x13C..0x16B */
+    u8  reserved_16c[0x170 - 0x16C];
     /* 0x170 */ SceUID sema;                 /* "SceUsb" semaphore */
     /* 0x174 */ SceUID evFlag;               /* USB state event flag */
     /* 0x178 */ SceUID fpl178;               /* descriptor memory pools, created on activate */
@@ -227,7 +286,8 @@ typedef struct {
     /* 0x190 */ s32 unk190;                  /* set to 1 at module start */
     /* 0x194 */ s32 chargingEnabled;         /* charging flag from sceUsbActivateWithCharging */
     /* 0x198 */ SceUID notifyCbId;           /* state-change callback UID, -1 when none */
-    u8  reserved_19c[0x244 - 0x19c];
+    /* 0x19C */ s32 descState;               /* inferred: descriptor-table state; unk120 points here */
+    u8  reserved_1a0[0x244 - 0x1a0];
     /* 0x244 */ const char *gpsDebugName;    /* "USBGpsDebug_Driver" (init data) */
     u8  reserved_248[0x640 - 0x248];
     /* 0x640 */ struct UsbDriver *driverList; /* head of the registered driver list */
@@ -1923,6 +1983,10 @@ extern s32 sceGpioPortClear(s32 bits);
 extern s32 sceGpioSetPortMode(s32 port, s32 mode);
 extern s32 _sceSysconGetBaryonVersion(void);
 extern s32 scePowerBatteryDisableUsbCharging(void);
+extern s32 scePowerGetUsbChargingCapable(void);
+extern s32 sceIdStorageLookup(u32 key, u32 offset, void *buf, u32 len);
+extern s32 sceIdStorageGetLeafSize(void);
+extern s32 sceOpenPSIDGetOpenPSID(void *openpsid);
 
 /* Broadcast the current USB state (the OR of the three state words) to waiters
    on the event flag and to the registered state-change callback. */
@@ -2199,6 +2263,938 @@ int sceUsbRestart(int delay)
     }
 
     sceKernelSignalSema(g_ctrl.sema, 1);
+    pspSetK1(oldK1);
+    return ret;
+}
+
+/* ------------------------------------------------------------------------
+ * sceUsbActivate worker tree (NIDs 0x586DB82C / 0xE20B23A6).
+ *
+ * Activating the bus driver flattens the per-protocol-driver descriptor trees
+ * into three combined descriptor pools (device, configuration, GetDescriptor
+ * linearisation), allocates the DMA ring pool, then starts the controller.
+ * The whole tree below is private; keep it as one unit.
+ * ---------------------------------------------------------------------- */
+
+#define USB_ROUNDUP64(x)  (((x) + 63) & ~0x3F)
+
+/* UsbDriver.unk34 is used here as a per-driver "configuration built" callback,
+   not the plain word the public header models it as. */
+typedef int (*UsbCfgBuiltFn)(int speed, int stringBase, void *ifaces);
+
+static s32  sub_8e70(s32 pid) __attribute__((noinline));
+static s32  sub_8a9c(void) __attribute__((noinline));
+static s32  sub_0804(void) __attribute__((noinline));
+static s32  sub_0848(void) __attribute__((noinline));
+static void sub_0a98(void) __attribute__((noinline));
+static s32  sub_36d4(struct UsbDriver *drv, const void *devdesc,
+                     const struct UsbConfiguration *config) __attribute__((noinline));
+static s32  sub_363c(void) __attribute__((noinline));
+static s32  sub_33dc(void) __attribute__((noinline));
+static void sub_1544(s32 pid) __attribute__((noinline));
+static void sub_1728(s32 flag) __attribute__((noinline));
+static void sub_1968(const void *src, void *dst) __attribute__((noinline));
+static void sub_19c0(const struct ConfigDescriptor *srcCfg, void *dst) __attribute__((noinline));
+static s32  sub_0bc0(s32 pid, s32 *scratch) __attribute__((noinline));
+static void *sub_0f74(s32 speed, s32 *callerScratch) __attribute__((noinline));
+static s32  sub_17f4(void) __attribute__((noinline));
+static s32  sub_0b24(s32 pid) __attribute__((noinline));
+static s32  sub_0078(s32 pid, s32 flag) __attribute__((noinline));
+
+/* Debug PID remap: the GPS-debug driver forces a fixed product id. */
+static s32 sub_8e70(s32 pid)
+{
+    if (g_ctrl.gpsDebugFlag != 0 && (g_ctrl.gpsDebugFlag & 1) != 0)
+        return 593;
+    return pid;
+}
+
+/* Accessory host-power request flag. */
+static s32 sub_8a9c(void)
+{
+    return g_ctrl.accUseHostPower;
+}
+
+/* Composite-device class validator: a combined device must present class 0 in
+   every member driver's device descriptor. */
+static s32 sub_0804(void)
+{
+    struct UsbDriver *d = g_ctrl.sysDriverList;
+
+    if (d->link == NULL)
+        return 0;
+    do {
+        if (((const struct DeviceDescriptor *)d->devp)->bDeviceClass != 0)
+            return -1;
+        d = d->link;
+    } while (d != NULL);
+    return 0;
+}
+
+/* Allocate each driver a base interface number, honouring any that request a
+   fixed one, then order the driver list by the assigned interface number. */
+static s32 sub_0848(void)
+{
+    struct UsbDriver *d;
+    struct UsbDriver *cur;
+    struct UsbDriver *foundPrev;
+    struct UsbDriver *prevSorted;
+    s32 ifmap[8];
+    s32 i, base, n, slot, target;
+
+    for (d = g_ctrl.sysDriverList; d != NULL; d = d->link)
+        d->intp->alternateSetting = -1;
+    for (i = 0; i < 8; i++)
+        ifmap[i] = -2;
+
+    /* Pass 1: drivers that pin their own interface number. */
+    for (d = g_ctrl.sysDriverList; d != NULL; d = d->link) {
+        base = d->intp->interfaceNumber;
+        if (base == -1)
+            continue;
+        n = d->intp->numInterfaces;
+        for (i = base; i < base + n; i++) {
+            if (ifmap[i] != -2)
+                return -1;
+            ifmap[i] = base;
+        }
+        d->intp->alternateSetting = base;
+    }
+
+    /* Pass 2: auto-assign the rest into the first free interface-number runs. */
+    for (slot = 0; slot < g_ctrl.totalInterfaces; slot++) {
+        if (ifmap[slot] != -2)
+            continue;
+        for (d = g_ctrl.sysDriverList; d != NULL; d = d->link) {
+            s32 ok;
+            if (d->intp->interfaceNumber != -1)
+                continue;
+            if (d->intp->alternateSetting != -1)
+                continue;
+            n = d->intp->numInterfaces;
+            ok = 1;
+            for (i = 0; i < n; i++) {
+                if (ifmap[slot + i] != -2) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!ok)
+                continue;
+            for (i = 0; i < n; i++)
+                ifmap[slot + i] = -1;
+            d->intp->alternateSetting = slot;
+            break;
+        }
+    }
+
+    /* Selection-sort the list by ascending assigned interface number. */
+    prevSorted = NULL;
+    target = 0;
+    for (;;) {
+        foundPrev = NULL;
+        cur = (prevSorted == NULL) ? g_ctrl.sysDriverList : prevSorted->link;
+        while (cur->intp->alternateSetting != target) {
+            foundPrev = cur;
+            cur = cur->link;
+        }
+        n = cur->intp->numInterfaces;
+        if (foundPrev != NULL) {
+            foundPrev->link = cur->link;
+            if (prevSorted == NULL) {
+                cur->link = g_ctrl.sysDriverList;
+                g_ctrl.sysDriverList = cur;
+            } else {
+                cur->link = prevSorted->link;
+                prevSorted->link = cur;
+            }
+        }
+        prevSorted = cur;
+        target += n;
+        if (cur->link == NULL)
+            break;
+    }
+    return 0;
+}
+
+/* Assign each driver endpoint a bus-wide endpoint number and index the request
+   queues by it. */
+static void sub_0a98(void)
+{
+    struct UsbDriver *d;
+    s32 cumBase = 0;
+
+    for (d = g_ctrl.sysDriverList; d != NULL; d = d->link) {
+        struct UsbEndpoint *endp = d->endp;
+        s32 k;
+        endp[0].busEndpNumber = 0;
+        for (k = 1; k < d->endpoints; k++) {
+            s32 busEp = cumBase + endp[k].endpNumber;
+            endp[k].busEndpNumber = busEp;
+            if (k + 1 < d->endpoints)
+                USB_REQQ(busEp).q0 = &endp[k];
+        }
+        cumBase += d->endpoints - 1;
+    }
+}
+
+/* Accumulate the worst-case per-endpoint packet sizes for one configuration
+   and reject it if either direction would exceed the controller's budget. */
+static s32 sub_36d4(struct UsbDriver *drv, const void *devdesc,
+                    const struct UsbConfiguration *config)
+{
+    const struct ConfigDescriptor *P;
+    struct UsbInterfaces *IA;
+    s32 maxPkt, nif, g;
+    s32 outTotal, inTotal;
+
+    maxPkt = ((const struct DeviceDescriptor *)devdesc)->bMaxPacketSize;
+    if (USB_DMACUR(0).d4 < maxPkt)
+        USB_DMACUR(0).d4 = maxPkt;
+    P = config->confDesc;
+    nif = P->bNumInterfaces;
+    outTotal = maxPkt;
+    inTotal = maxPkt;
+    IA = P->interfaces;
+    for (g = 0; g < nif; g++, IA++) {
+        struct UsbIfDesc *inf = (struct UsbIfDesc *)IA->infp[0];
+        s32 num = IA->num;
+        s32 ii;
+        s32 outMax = 0, inMax = 0, outAcc = 0, inAcc = 0;
+        for (ii = 0; ii < num; ii++, inf = (struct UsbIfDesc *)((char *)inf + 24)) {
+            s32 ne = inf->bNumEndpoints;
+            struct EndpointDescriptor *ep = inf->endpoints;
+            s32 ee;
+            for (ee = 0; ee < ne; ee++, ep = (struct EndpointDescriptor *)((char *)ep + 16)) {
+                s8 addr = (s8)ep->bEndpointAddress;
+                s32 w = ep->wMaxPacketSize;
+                if (addr < 0) {
+                    inAcc += ((ep->bmAttributes & 3) == 1) ? w * 2 : w;
+                } else {
+                    s32 epnum = ep->bEndpointAddress & 0xf;
+                    s32 hwep = epnum;
+                    s32 j;
+                    outAcc += w;
+                    for (j = 0; j < drv->endpoints; j++) {
+                        if (drv->endp[j].endpNumber == epnum) {
+                            hwep = drv->endp[j].busEndpNumber;
+                            break;
+                        }
+                    }
+                    if (USB_DMACUR(hwep).d4 < w)
+                        USB_DMACUR(hwep).d4 = w;
+                }
+            }
+            if (outMax < outAcc)
+                outMax = outAcc;
+            if (inMax < inAcc)
+                inMax = inAcc;
+        }
+        outTotal += outMax;
+        inTotal += inMax;
+    }
+    if (outTotal < 3265 && inTotal < 3265)
+        return 0;
+    return -1;
+}
+
+/* Reset the per-endpoint packet-size table and fold in every started driver's
+   full- and high-speed configurations. */
+static s32 sub_363c(void)
+{
+    struct UsbDriver *d;
+    s32 i;
+
+    for (i = 0; i < 9; i++)
+        USB_DMACUR(i).d4 = 0;
+    for (d = g_ctrl.sysDriverList; d != NULL; d = d->link) {
+        if (d->devp_hi != NULL) {
+            if (sub_36d4(d, d->devp_hi, d->confp_hi) < 0)
+                return -1;
+        }
+        if (sub_36d4(d, d->devp, d->confp) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Allocate and carve the DMA ring pool from the per-endpoint packet sizes. */
+static s32 sub_33dc(void)
+{
+    s32 totalSize;
+    s32 descCount;
+    s32 i;
+    void *buf;
+    char *p;
+    char *q;
+    SceUID h;
+
+    totalSize = USB_ROUNDUP64(USB_DMACUR(0).d4);
+    descCount = 1;
+    for (i = 1; i <= 8; i++) {
+        s32 sz = USB_DMACUR(i).d4;
+        if (sz != 0) {
+            s32 t = sz << 4;
+            if (t >= 3265)
+                t = 3264;
+            t = USB_ROUNDUP64(t);
+            USB_DMACUR(i).d4 = t;
+            totalSize += t;
+            descCount += 16;
+        }
+    }
+    totalSize += descCount << 3;
+
+    h = sceKernelCreateFpl("SceUsbSoftwareFIFO", 1, 256, totalSize, 1, NULL);
+    USB_RING_FPL = h;
+    if (h < 0)
+        return SCE_ERROR_USB_DRIVER_ERROR;
+    if (sceKernelTryAllocateFpl(h, &buf) < 0) {
+        sceKernelDeleteFpl(USB_RING_FPL);
+        return SCE_ERROR_USB_DRIVER_ERROR;
+    }
+
+    p = buf;
+    for (i = 0; i <= 8; i++) {
+        if (USB_DMACUR(i).d4 != 0) {
+            USB_DMACUR(i).d0 = p;
+            p += USB_DMACUR(i).d4;
+        }
+    }
+    USB_DMACUR(0).descBase = (UsbDmaCompDesc *)p;
+    q = p + 8;
+    for (i = 1; i <= 8; i++) {
+        if (USB_DMACUR(i).d4 != 0) {
+            USB_DMACUR(i).descBase = (UsbDmaCompDesc *)q;
+            q += 128;
+        }
+    }
+
+    sub_353c();
+    if (sub_8a9c() == 0)
+        return 0;
+    USB_HW_TAG = 3000;
+    return 0;
+}
+
+/* Fill the device descriptor's manufacturer and product strings from the
+   IdStorage USB leaves, overriding vendor/product ids when present. */
+static void sub_1544(s32 pid)
+{
+    u8 *devDesc = g_ctrl.devDescBuf;
+    s32 leafSize;
+    s32 count;
+    s32 offset, key, rem, i;
+    u32 vendor;
+    u32 recId;
+
+    devDesc[14] = 0;
+    *(u16 *)(devDesc + 8) = 0x054C;
+    devDesc[15] = 0;
+    *(u16 *)(devDesc + 10) = (u16)pid;
+
+    leafSize = sceIdStorageGetLeafSize();
+    g_ctrl.unk130 = 0;
+
+    if (sceIdStorageLookup(65, 0, &vendor, 4) < 0)
+        return;
+    *(u16 *)(devDesc + 8) = (u16)vendor;
+
+    if (sceIdStorageLookup(65, 4, g_ctrl.cfgSecPtr[0], 64) < 0)
+        return;
+    g_ctrl.unk130++;
+    devDesc[14] = (u8)g_ctrl.unk130;
+
+    if (sceIdStorageLookup(65, 68, &count, 4) < 0)
+        return;
+    if (count <= 0)
+        return;
+
+    offset = 72;
+    key = 65;
+    for (i = 0; i < count; i++) {
+        rem = leafSize - offset;
+        if (rem >= 69)
+            rem = 68;
+        if (sceIdStorageLookup(key, offset, &recId, 4) < 0)
+            return;
+        if (recId == (u32)pid) {
+            if (sceIdStorageLookup(key, offset + 4, g_ctrl.cfgSecPtr[1], rem - 4) < 0)
+                return;
+            if (rem < 68) {
+                key = (key + 1) & 0xffff;
+                if (key >= 67)
+                    return;
+                if (sceIdStorageLookup(key, 0, (char *)g_ctrl.cfgSecPtr[1] + rem, 68 - rem) < 0)
+                    return;
+            }
+            g_ctrl.unk130++;
+            devDesc[15] = (u8)g_ctrl.unk130;
+            return;
+        }
+        if (rem < 68) {
+            key = (key + 1) & 0xffff;
+            if (key >= 67)
+                return;
+            offset = 68 - rem;
+        } else {
+            offset += rem;
+        }
+    }
+}
+
+/* Build the serial-number string descriptor from the OpenPSID (low nibbles of
+   the 16 PSID bytes as UTF-16 hex), or clear iSerialNumber when not requested. */
+static void sub_1728(s32 flag)
+{
+    u8 psid[16];
+    u8 *sec;
+    u16 *p;
+    s32 i;
+
+    if (flag == 0) {
+        ((u8 *)g_ctrl.devDescBuf)[16] = 0;
+        return;
+    }
+    if (sceOpenPSIDGetOpenPSID(psid) < 0) {
+        for (i = 0; i < 16; i++)
+            psid[i] = 0;
+    }
+    sec = g_ctrl.cfgSecPtr[g_ctrl.unk130];
+    p = (u16 *)(sec + 2);
+    for (i = 0; i < 16; i++) {
+        s32 n = psid[i] & 0xf;
+        p[i] = (u16)((n < 10) ? (n + 48) : (n + 55));
+    }
+    sec[1] = 3;
+    sec[0] = 34;
+    g_ctrl.unk130++;
+    ((u8 *)g_ctrl.devDescBuf)[16] = (u8)g_ctrl.unk130;
+}
+
+/* Build a USB device-qualifier descriptor from a device descriptor. */
+static void sub_1968(const void *src, void *dst)
+{
+    u8 *d = dst;
+
+    sceKernelMemcpy(dst, src, 8);
+    d[0] = 10;
+    d[1] = 6;
+    d[9] = 0;
+    d[8] = ((const u8 *)src)[17];
+}
+
+/* Linearise a configuration descriptor tree (config, interfaces, endpoints and
+   their class-specific trailers) into a flat GetDescriptor buffer. */
+static void sub_19c0(const struct ConfigDescriptor *srcCfg, void *dst)
+{
+    char *p = dst;
+    struct UsbInterfaces *IA;
+    s32 g;
+
+    sceKernelMemcpy(p, srcCfg, 9);
+    p += 9;
+    if (srcCfg->bNumInterfaces == 0)
+        return;
+    IA = srcCfg->interfaces;
+    for (g = 0; g < srcCfg->bNumInterfaces; g++, IA++) {
+        struct UsbIfDesc *ID = (struct UsbIfDesc *)IA->infp[0];
+        s32 num = IA->num;
+        s32 ii;
+        if (num <= 0)
+            continue;
+        for (ii = 0; ii < num; ii++, ID = (struct UsbIfDesc *)((char *)ID + 24)) {
+            struct EndpointDescriptor *ep;
+            s32 ne, ee;
+            sceKernelMemcpy(p, ID, 9);
+            p += 9;
+            if (ID->extraLength != 0) {
+                sceKernelMemcpy(p, ID->extra, ID->extraLength);
+                p += ID->extraLength;
+            }
+            ne = ID->bNumEndpoints;
+            if (ne == 0)
+                continue;
+            ep = ID->endpoints;
+            for (ee = 0; ee < ne; ee++, ep = (struct EndpointDescriptor *)((char *)ep + 16)) {
+                sceKernelMemcpy(p, ep, 7);
+                p += 7;
+                if (ep->extraLength != 0) {
+                    sceKernelMemcpy(p, ep->extra, ep->extraLength);
+                    p += ep->extraLength;
+                }
+            }
+        }
+    }
+}
+
+/* Build the combined device descriptor pool (and the device strings) from all
+   started drivers. scratch[di] receives each driver's string count and
+   scratch[8] their total (consumed by the configuration serializer). */
+static s32 sub_0bc0(s32 pid, s32 *scratch)
+{
+    struct UsbDriver *d;
+    s32 driverIdx;
+    s32 speedKind;      /* 2 = high-speed combined, 1 = full-speed only */
+    s32 serialMarker;   /* 3 if any driver requests the IdStorage serial */
+    s32 minBcd;
+    s32 minMaxPkt;
+    s32 allocSize;
+    SceUID h;
+    void *buf;
+    u8 *devDesc;
+    u8 *secBase;
+    char *strOut;
+
+    speedKind = 2;
+    serialMarker = 0;
+    minBcd = 0;
+    minMaxPkt = 0;
+    scratch[8] = 0;
+
+    d = g_ctrl.sysDriverList;
+    if (d == NULL) {
+        speedKind = 1;
+    } else {
+        for (driverIdx = 0; d != NULL; d = d->link, driverIdx++) {
+            const struct DeviceDescriptor *dev = (const struct DeviceDescriptor *)d->devp;
+            if (d->devp_hi == NULL)
+                speedKind = 1;
+            if (d->confp_hi == NULL)
+                speedKind = 1;
+            if (driverIdx == 0) {
+                minBcd = dev->bcdUSB;
+                minMaxPkt = dev->bMaxPacketSize;
+            } else {
+                if (dev->bMaxPacketSize < minMaxPkt)
+                    minMaxPkt = dev->bMaxPacketSize;
+                if (dev->bcdUSB < minBcd)
+                    minBcd = dev->bcdUSB;
+            }
+            scratch[driverIdx] = 0;
+            if (dev->iSerialNumber == 3)
+                serialMarker = 3;
+            if (d->str != NULL && *(const u8 *)d->str != 0) {
+                const u8 *s = (const u8 *)d->str;
+                do {
+                    scratch[driverIdx]++;
+                    s += 64;
+                } while (*s != 0);
+            }
+            scratch[8] += scratch[driverIdx];
+        }
+    }
+
+    if (minBcd < 512)
+        speedKind = 1;
+    if (speedKind != 2) {
+        g_ctrl.unk100 = NULL;
+        g_ctrl.hsDevDescBuf = NULL;
+        allocSize = 20;
+    } else {
+        allocSize = 40;
+    }
+    allocSize += 192;
+    if (scratch[8] > 0)
+        allocSize += scratch[8] * 64 + 64;
+
+    h = sceKernelCreateFpl("SceUsbDevDesc", 1, 256, allocSize, 1, NULL);
+    g_ctrl.fpl178 = h;
+    if (h < 0)
+        return -1;
+    if (sceKernelTryAllocateFpl(h, &buf) < 0) {
+        sceKernelDeleteFpl(g_ctrl.fpl178);
+        return -1;
+    }
+
+    g_ctrl.devDescBuf = buf;
+    devDesc = buf;
+    sceKernelMemcpy(devDesc, g_ctrl.sysDriverList->devp, 20);
+    devDesc[7] = (u8)minMaxPkt;
+    *(u16 *)(devDesc + 2) = (u16)minBcd;
+    if (speedKind == 2) {
+        u8 *hsDesc = devDesc + 20;
+        g_ctrl.hsDevDescBuf = hsDesc;
+        sceKernelMemcpy(hsDesc, g_ctrl.sysDriverList->devp_hi, 20);
+        for (d = g_ctrl.sysDriverList->link; d != NULL; d = d->link) {
+            u16 b = *(const u16 *)((const u8 *)d->devp_hi + 2);
+            if (b < *(u16 *)(hsDesc + 2))
+                *(u16 *)(hsDesc + 2) = b;
+        }
+        secBase = devDesc + 40;
+    } else {
+        secBase = devDesc + 20;
+    }
+
+    g_ctrl.cfgSecPtr[0] = secBase;
+    g_ctrl.cfgSecPtr[1] = secBase + 64;
+    g_ctrl.cfgSecPtr[2] = secBase + 128;
+    strOut = (char *)secBase + 192;
+
+    sub_1544(pid);
+    sub_1728(serialMarker);
+
+    if (speedKind == 2) {
+        u8 *hsDesc = g_ctrl.hsDevDescBuf;
+        *(u16 *)(hsDesc + 8) = *(u16 *)(devDesc + 8);
+        *(u16 *)(hsDesc + 10) = *(u16 *)(devDesc + 10);
+        hsDesc[14] = devDesc[14];
+        hsDesc[15] = devDesc[15];
+        hsDesc[16] = devDesc[16];
+    }
+
+    if (scratch[8] == 0) {
+        g_ctrl.serialTmp = NULL;
+    } else {
+        char *sb = strOut;
+        g_ctrl.serialTmp = strOut;
+        for (d = g_ctrl.sysDriverList, driverIdx = 0; d != NULL; d = d->link, driverIdx++) {
+            if (scratch[driverIdx] != 0) {
+                sceKernelMemcpy(sb, d->str, scratch[driverIdx] * 64);
+                sb += scratch[driverIdx] * 64;
+            }
+        }
+        *sb = 0;
+    }
+
+    if (g_ctrl.unk130 != 0 || g_ctrl.serialTmp != NULL)
+        g_ctrl.unk120 = &g_ctrl.descState;
+    else
+        g_ctrl.unk120 = NULL;
+    sceKernelDcacheWritebackRange(g_ctrl.devDescBuf, allocSize);
+    return 0;
+}
+
+/* Serialize every driver's descriptor tree for one speed into a single
+   renumbered combined configuration, returning the pool block (or NULL). */
+static void *sub_0f74(s32 speed, s32 *callerScratch)
+{
+    struct UsbDriver *d;
+    s32 di, numDrv;
+    s32 sumWTot, accA, accB, accC;
+    s32 arrGroups[8], arrIfaces[8], arrEpm1[8];
+    s32 base, allocSize, combinedWTot;
+    SceUID *fplDst;
+    SceUID h;
+    void *buf;
+    u8 *bufp;
+    struct ConfigDescriptor *outCD;
+    struct UsbInterfaces *ifOut;
+    struct UsbIfDesc *idOut;
+    struct EndpointDescriptor *epOut;
+    char *rawOut;
+    s32 ifNumBase, epBase, stringBase;
+
+    numDrv = 0;
+    sumWTot = 0;
+    accA = 0;
+    accB = 0;
+    accC = 0;
+
+    /* Size pass. */
+    for (d = g_ctrl.sysDriverList, di = 0; d != NULL; d = d->link, di++) {
+        const struct UsbConfiguration *cfg =
+            (speed == 1) ? (const struct UsbConfiguration *)d->confp
+                         : (const struct UsbConfiguration *)d->confp_hi;
+        const struct ConfigDescriptor *P = cfg->confDesc;
+        struct UsbInterfaces *IA = cfg->interfaces;
+        s32 nIfGroups = P->bNumInterfaces;
+        s32 ifaceCount = 0;
+        s32 g;
+        sumWTot += P->wTotalLength;
+        arrGroups[di] = nIfGroups;
+        for (g = 0; g < nIfGroups; g++)
+            ifaceCount += IA[g].num;
+        arrIfaces[di] = ifaceCount;
+        arrEpm1[di] = d->endpoints - 1;
+        accA += nIfGroups;
+        accB += ifaceCount;
+        accC += d->endpoints - 1;
+        numDrv++;
+    }
+
+    base = sumWTot - numDrv * 9;
+    allocSize = base + 80 + accA * 12 + accB * 15 + accC * 9;
+    combinedWTot = base + 9;
+    fplDst = (speed == 1) ? &g_ctrl.fpl17C : &g_ctrl.fpl180;
+
+    h = sceKernelCreateFpl("SceUsbConfig", 1, 256, allocSize, 1, NULL);
+    *fplDst = h;
+    if (h < 0)
+        return NULL;
+    if (sceKernelTryAllocateFpl(h, &buf) < 0) {
+        sceKernelDeleteFpl(*fplDst);
+        return NULL;
+    }
+
+    /* Buffer layout. */
+    bufp = buf;
+    outCD = (struct ConfigDescriptor *)(bufp + 16);
+    ifOut = (struct UsbInterfaces *)(bufp + 40);
+    idOut = (struct UsbIfDesc *)(bufp + 40 + accA * 12);
+    epOut = (struct EndpointDescriptor *)(bufp + 64 + accA * 12 + accB * 24);
+    ((void **)buf)[0] = outCD;
+    ((void **)buf)[1] = ifOut;
+    ((void **)buf)[2] = idOut;
+    if (accC == 0) {
+        ((void **)buf)[3] = NULL;
+        rawOut = (char *)epOut;
+    } else {
+        ((void **)buf)[3] = epOut;
+        rawOut = (char *)epOut + accC * 16 + 16;
+    }
+
+    /* Configuration descriptor, copied once from the first driver. */
+    {
+        const struct UsbConfiguration *cfg0 =
+            (speed == 1) ? (const struct UsbConfiguration *)g_ctrl.sysDriverList->confp
+                         : (const struct UsbConfiguration *)g_ctrl.sysDriverList->confp_hi;
+        sceKernelMemcpy(bufp + 16, cfg0->confDesc, 24);
+    }
+    outCD->iConfiguration = 0;
+    outCD->wTotalLength = (u16)combinedWTot;
+    outCD->bNumInterfaces = (u8)accA;
+    if (g_ctrl.chargingEnabled == 1) {
+        outCD->bmAttributes = 0x80;
+        outCD->bMaxPower = 0xFA;
+    } else {
+        outCD->bmAttributes = 0xC0;
+        outCD->bMaxPower = 1;
+    }
+    outCD->interfaces = ifOut;
+
+    /* Per-driver build + renumber pass. */
+    stringBase = g_ctrl.unk130;
+    ifNumBase = 0;
+    epBase = 0;
+    for (d = g_ctrl.sysDriverList, di = 0; d != NULL; d = d->link, di++) {
+        const struct UsbConfiguration *cfg =
+            (speed == 1) ? (const struct UsbConfiguration *)d->confp
+                         : (const struct UsbConfiguration *)d->confp_hi;
+        struct UsbInterfaces *srcIA = cfg->interfaces;
+        struct UsbInterfaces *ifOutDriver = ifOut;
+        s32 nIfGroups = arrGroups[di];
+        s32 g;
+
+        sceKernelMemcpy(ifOut, srcIA, nIfGroups * 12);
+        sceKernelMemcpy(idOut, cfg->infp, arrIfaces[di] * 24);
+        if (arrEpm1[di] != 0)
+            sceKernelMemcpy(epOut, cfg->endp, arrEpm1[di] * 16);
+
+        for (g = 0; g < nIfGroups; g++, srcIA++, ifOut++) {
+            struct UsbIfDesc *srcID = (struct UsbIfDesc *)srcIA->infp[0];
+            s32 numIf = ifOut->num;
+            s32 ii;
+            ifOut->infp[0] = (struct InterfaceDescriptor *)idOut;
+            for (ii = 0; ii < numIf;
+                 ii++, idOut = (struct UsbIfDesc *)((char *)idOut + 24),
+                 srcID = (struct UsbIfDesc *)((char *)srcID + 24)) {
+                s32 ne, ee;
+                idOut->bInterfaceNumber = (u8)(idOut->bInterfaceNumber + ifNumBase);
+                if (idOut->iInterface != 0)
+                    idOut->iInterface = (u8)(idOut->iInterface + stringBase);
+                if (idOut->extraLength != 0) {
+                    idOut->extra = rawOut;
+                    sceKernelMemcpy(rawOut, srcID->extra, idOut->extraLength);
+                    rawOut += idOut->extraLength;
+                }
+                ne = idOut->bNumEndpoints;
+                if (ne == 0)
+                    continue;
+                idOut->endpoints = epOut;
+                {
+                    struct EndpointDescriptor *srcEp = srcID->endpoints;
+                    for (ee = 0; ee < ne;
+                         ee++, epOut = (struct EndpointDescriptor *)((char *)epOut + 16),
+                         srcEp = (struct EndpointDescriptor *)((char *)srcEp + 16)) {
+                        if (di != 0) {
+                            u8 a = epOut->bEndpointAddress;
+                            epOut->bEndpointAddress = (u8)((a & 0x80) | ((a & 0xf) + epBase));
+                        }
+                        if (epOut->extraLength != 0) {
+                            epOut->extra = rawOut;
+                            sceKernelMemcpy(rawOut, srcEp->extra, epOut->extraLength);
+                            rawOut += epOut->extraLength;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (d->unk34 != 0)
+            ((UsbCfgBuiltFn)(u32)d->unk34)(speed, stringBase, ifOutDriver);
+
+        ifNumBase += arrGroups[di];
+        epBase += arrEpm1[di];
+        stringBase += callerScratch[di];
+    }
+
+    *(u8 *)idOut = 0;
+    if (accC != 0)
+        *(u8 *)epOut = 0;
+    return buf;
+}
+
+/* Build the GetDescriptor linearisation pool: a device qualifier and a flat
+   configuration for each supported speed. */
+static s32 sub_17f4(void)
+{
+    const struct UsbConfiguration *fsCfg = g_ctrl.fsConfigBuf;
+    s32 fsLen = USB_ROUNDUP64(fsCfg->confDesc->wTotalLength);
+    s32 size;
+    SceUID h;
+    void *buf;
+    char *p;
+
+    if (g_ctrl.unk100 == NULL) {
+        size = fsLen + 12;
+    } else {
+        const struct UsbConfiguration *hsCfg = g_ctrl.unk100;
+        size = fsLen + 24 + USB_ROUNDUP64(hsCfg->confDesc->wTotalLength);
+    }
+
+    h = sceKernelCreateFpl("SceUsbGetDescData", 1, 256, size, 1, NULL);
+    g_ctrl.fpl184 = h;
+    if (h < 0)
+        return -1;
+    if (sceKernelTryAllocateFpl(h, &buf) < 0) {
+        sceKernelDeleteFpl(g_ctrl.fpl184);
+        return -1;
+    }
+
+    g_ctrl.fsGetDescBuf = buf;
+    p = (char *)buf + USB_ROUNDUP64(((const struct UsbConfiguration *)g_ctrl.fsConfigBuf)->confDesc->wTotalLength);
+    if (g_ctrl.unk100 != NULL) {
+        g_ctrl.hsGetDescBuf = p;
+        p += USB_ROUNDUP64(((const struct UsbConfiguration *)g_ctrl.unk100)->confDesc->wTotalLength);
+    }
+    g_ctrl.fsQualDst = p;
+    if (g_ctrl.unk100 != NULL)
+        g_ctrl.hsQualDst = p + 12;
+
+    sub_1968(g_ctrl.devDescBuf, g_ctrl.fsQualDst);
+    sub_19c0(((const struct UsbConfiguration *)g_ctrl.fsConfigBuf)->confDesc, g_ctrl.fsGetDescBuf);
+    if (g_ctrl.unk100 != NULL) {
+        sub_1968(g_ctrl.hsDevDescBuf, g_ctrl.hsQualDst);
+        sub_19c0(((const struct UsbConfiguration *)g_ctrl.unk100)->confDesc, g_ctrl.hsGetDescBuf);
+    }
+    sceKernelDcacheWritebackRange(g_ctrl.fsGetDescBuf, size);
+    return 0;
+}
+
+/* Build the full-speed and, where supported, high-speed combined
+   configuration pools. */
+static s32 sub_0b24(s32 pid)
+{
+    s32 scratch[16];
+    void *r;
+    void *r2;
+    void *needHs;
+
+    if (sub_0bc0(pid, scratch) < 0)
+        return -1;
+
+    r = sub_0f74(1, scratch);
+    g_ctrl.fsConfigBuf = r;
+    if (r == NULL)
+        sceKernelDeleteFpl(g_ctrl.fpl178);
+    needHs = g_ctrl.hsDevDescBuf;
+    if (needHs == NULL)
+        return 0;
+
+    r2 = sub_0f74(2, scratch);
+    g_ctrl.unk100 = r2;
+    if (r2 != NULL)
+        return 0;
+    sceKernelDeleteFpl(g_ctrl.fpl17C);
+    sceKernelDeleteFpl(g_ctrl.fpl178);
+    return -1;
+}
+
+/* The activate gate and worker, shared by sceUsbActivate and
+   sceUsbActivateWithCharging. */
+static s32 sub_0078(s32 pid, s32 flag)
+{
+    s32 ret;
+    s32 intr;
+
+    if (sceKernelIsIntrContext())
+        return SCE_ERROR_KERNEL_CANNOT_BE_CALLED_FROM_INTERRUPT;
+    ret = sceKernelWaitSema(g_ctrl.sema, 1, NULL);
+    if (ret < 0)
+        return ret;
+
+    if (g_ctrl.started == 0) {
+        ret = SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED;
+    } else if (g_ctrl.unkE8 == 512) {
+        ret = SCE_ERROR_USB_ALREADY_DONE;
+    } else if (g_ctrl.sysDriverList == NULL) {
+        ret = SCE_ERROR_USB_DRIVER_NOT_FOUND;
+    } else if (sub_0804() < 0) {
+        ret = SCE_ERROR_USB_INVALID_ARGUMENT;
+    } else if (g_ctrl.totalInterfaces >= 9) {
+        ret = SCE_ERROR_USB_CALLBACK_IN_USE;
+    } else if (g_ctrl.totalEndpoints >= 10) {
+        ret = SCE_ERROR_USB_CALLBACK_IN_USE;
+    } else {
+        s32 pidRemap;
+        g_ctrl.chargingEnabled = flag;
+        pidRemap = sub_8e70(pid);
+        if (sub_0848() < 0) {
+            ret = SCE_ERROR_USB_INVALID_ARGUMENT;
+        } else {
+            sub_0a98();
+            if (sub_363c() < 0) {
+                ret = SCE_ERROR_USB_DRIVER_ERROR;
+            } else if (sub_0b24(pidRemap) != 0) {
+                ret = SCE_ERROR_USB_DRIVER_ERROR;
+            } else if (sub_17f4() < 0) {
+                ret = SCE_ERROR_USB_DRIVER_ERROR;
+                sceKernelDeleteFpl(g_ctrl.fpl178);
+                sceKernelDeleteFpl(g_ctrl.fpl17C);
+                if (g_ctrl.unk100 != NULL)
+                    sceKernelDeleteFpl(g_ctrl.fpl180);
+            } else {
+                g_ctrl.poolQueue.w18 = 1;
+                g_ctrl.poolQueue.w24 = 0;
+                g_ctrl.poolQueue.w10 = 0;
+                g_ctrl.poolQueue.w14 = 0;
+                g_ctrl.poolQueue.w1C = 0;
+                g_ctrl.poolQueue.w28 = 0;
+                g_ctrl.poolQueue.w2C = 0;
+                g_ctrl.poolQueue.w20 = 0;
+                g_ctrl.poolQueue.self = &g_ctrl.poolQueue;
+                ret = sub_33dc();
+                if (ret != 0) {
+                    sceKernelDeleteFpl(g_ctrl.fpl184);
+                    sceKernelDeleteFpl(g_ctrl.fpl178);
+                    sceKernelDeleteFpl(g_ctrl.fpl17C);
+                    if (g_ctrl.unk100 != NULL)
+                        sceKernelDeleteFpl(g_ctrl.fpl180);
+                } else {
+                    intr = sceKernelCpuSuspendIntr();
+                    g_ctrl.unkE8 = 512;
+                    sub_79c();
+                    if (g_ctrl.unkEC == 32 && g_ctrl.unkE4 == 16)
+                        sub_5d88();
+                    sceKernelCpuResumeIntr(intr);
+                }
+            }
+        }
+    }
+
+    sceKernelSignalSema(g_ctrl.sema, 1);
+    return ret;
+}
+
+// Subroutine sceUsbActivate - Address 0x00002F60 - Export 0x586DB82C
+int sceUsbActivate(u32 pid)
+{
+    s32 oldK1;
+    int ret;
+
+    oldK1 = pspShiftK1();
+    ret = sub_0078(pid, 0);
     pspSetK1(oldK1);
     return ret;
 }
