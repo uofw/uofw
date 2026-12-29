@@ -1909,6 +1909,9 @@ int sceUsbbdStall(struct UsbEndpoint *endp)
  * module Makefile's LIBS.
  */
 extern s32 sceSysregUsbResetEnable(void);
+extern s32 sceSysregUsbResetDisable(void);
+extern s32 sceSysregUsbQueryIntr(void);
+extern s32 sceSysregUsbAcquireIntr(s32 arg);
 extern s32 sceSysregGetTachyonVersion(void);
 extern s32 sceSysregUsbBusClockEnable(void);
 extern s32 sceSysregUsbBusClockDisable(void);
@@ -2084,6 +2087,115 @@ int sceUsbDeactivate(void)
         sub_79c();
         sceKernelCpuResumeIntr(intr);
         ret = 0;
+    }
+
+    sceKernelSignalSema(g_ctrl.sema, 1);
+    pspSetK1(oldK1);
+    return ret;
+}
+
+/* Clear the accessory authentication status. */
+// Subroutine sub_8A68 - Address 0x00008A68
+static void sub_8a68(void) __attribute__((noinline));
+static void sub_8a68(void)
+{
+    g_ctrl.accAuthStat = 0;
+}
+
+/* Ask the attached accessory to turn host power on; counterpart of sub_8afc. */
+// Subroutine sub_8AA8 - Address 0x00008AA8
+static void sub_8aa8(void) __attribute__((noinline));
+static void sub_8aa8(void)
+{
+    if (g_ctrl.accUseHostPower != 0 && g_ctrl.accHostPowerStat == 0) {
+        (*(void (**)(void))((char *)g_ctrl.acc648 + 8))();
+        g_ctrl.accHostPowerStat = 1;
+    }
+}
+
+/* Start the USB controller: bring the clocks up and, on the early Baryon
+   revisions, drive the external D+ pull-up up over GPIO. Counterpart of
+   sub_35c4. */
+// Subroutine sub_353C - Address 0x0000353C
+static void sub_353c(void) __attribute__((noinline));
+static void sub_353c(void)
+{
+    s32 baryon;
+
+    if (g_ctrl.unk190 == 0)
+        return;
+    baryon = (_sceSysconGetBaryonVersion() >> 16) & 0xFF;
+    if ((u32)(baryon - 48) < 2) {
+        sceGpioSetPortMode(2, 0);
+        sceGpioPortSet(4);
+        HW(USB_TACHYON_CTRL) &= ~1;
+    }
+    sub_58d8(1);
+    sub_8a68();
+    sub_8aa8();
+}
+
+/* Release USB reset and re-arm the controller interrupt after a restart. */
+// Subroutine sub_5D88 - Address 0x00005D88
+static void sub_5d88(void) __attribute__((noinline));
+static void sub_5d88(void)
+{
+    sceSysregUsbResetDisable();
+    if (sceSysregUsbQueryIntr() & 4)
+        sceSysregUsbAcquireIntr(4);
+    pspSync();
+    sceKernelEnableIntr(57);
+}
+
+// Subroutine sceUsbRestart - Address 0x000005C4 - Export 0xEDA8A020
+int sceUsbRestart(int delay)
+{
+    s32 oldK1;
+    s32 intr;
+    int ret;
+
+    oldK1 = pspShiftK1();
+    if (sceKernelIsIntrContext()) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_KERNEL_CANNOT_BE_CALLED_FROM_INTERRUPT;
+    }
+    ret = sceKernelWaitSema(g_ctrl.sema, 1, NULL);
+    if (ret < 0) {
+        pspSetK1(oldK1);
+        return ret;
+    }
+
+    if (g_ctrl.started == 0) {
+        ret = SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED;
+    } else if (g_ctrl.unkE8 == 256) {
+        ret = SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED;
+    } else {
+        intr = sceKernelCpuSuspendIntr();
+        g_ctrl.unkE8 = 256;
+        if (g_ctrl.unkE4 == 16) {
+            if (g_ctrl.unkEC == 32)
+                sub_38bc();
+            if (g_ctrl.unkF0 == 2) {
+                s32 i;
+                sub_22b0();
+                for (i = 0; i < g_ctrl.totalEndpoints; i++)
+                    sub_26d4(i);
+            }
+        }
+        sub_35c4();
+        g_ctrl.unkF0 = 1;
+        g_ctrl.unkE8 = 512;
+        sub_79c();
+        g_ctrl.unkE8 = 256;
+        sceKernelCpuResumeIntr(intr);
+        sceKernelDelayThread(delay);
+        intr = sceKernelCpuSuspendIntr();
+        sub_353c();
+        g_ctrl.unkE8 = 512;
+        sub_79c();
+        if (g_ctrl.unkEC == 32 && g_ctrl.unkE4 == 16)
+            sub_5d88();
+        sceKernelCpuResumeIntr(intr);
     }
 
     sceKernelSignalSema(g_ctrl.sema, 1);
