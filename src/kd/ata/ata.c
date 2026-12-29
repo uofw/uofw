@@ -855,6 +855,7 @@ s32 sceAtaIsDvdDrive(void)
 s32 sceAtaScanDevice(void) { return 0; }
 
 s32 sceAtaGetByteLimitCount(u32 count);     /* defined below */
+s32 sceAtaWaitBusBusyIE(void);              /* defined below */
 
 /*
  * ATA/ATAPI command engine
@@ -1191,7 +1192,7 @@ s32 sceAtaExecPacketCmd(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
     packet[1] = 0;
     packet[2] = 0;
 
-    byteLimit = sceAtaGetByteLimitCount(lenBytes);
+    byteLimit = sceAtaGetByteLimitCount(lenBytes & 0xFFFF);
     ctx->chunk = byteLimit;
 
     ataBuildPacketTaskFile(tf.taskFile, devCtl, byteLimit, feature,
@@ -1207,6 +1208,254 @@ s32 sceAtaExecPacketCmd(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
         return r;
 
     return ataDispatch(ctx, 0xA0, 128, &arg6);
+}
+
+/**
+ * Interrupt-enabled companion to ataWaitPacketReady: the same device-ready poll
+ * but with the short 50 ms timeout, no drive-type branch, and the IE bus-busy
+ * wait. Shared by the IE and TS dispatchers.
+ */
+static s32 ataWaitPacketReadyIE(s32 device)                         /* 0x2e20 */
+{
+    u8 intReason, altStatus;
+    s32 iter = 0;
+    SceUID alarm;
+    s32 r;
+
+    sceAtaWaitBusBusyIE();
+    alarm = ataStartTimeout(0xC350);                 /* 50 ms */
+    if (alarm < 0)
+        return alarm;
+
+    for (;;) {
+        intReason = ATA_HW8(ATA_REG_INT_REASON);
+        altStatus = ATA_HW8(ATA_REG_ALT_STATUS);
+
+        if (altStatus & ATA_STATUS_ERR) {
+            (void)ATA_HW8(ATA_REG_STATUS);
+            ataStopTimeout(alarm);
+            return 0x8021100F;
+        }
+        if (ataTimedOut()) {
+            (void)ATA_HW8(ATA_REG_STATUS);
+            ataStopTimeout(alarm);
+            return 0xC0212004;
+        }
+        r = ataServiceDrive(device);
+        if (r) {
+            (void)ATA_HW8(ATA_REG_STATUS);
+            ataStopTimeout(alarm);
+            return r;
+        }
+        if (iter != 0)
+            sceKernelDelayThread(100);
+        iter++;
+
+        if (intReason & ATA_INT_REASON_CD)
+            break;
+        if (!(intReason & ATA_INT_REASON_IO))
+            break;
+        if (!(intReason & ATA_INT_REASON_REL))
+            break;
+        if ((s8)altStatus >= 0)
+            break;
+        if (!(altStatus & ATA_STATUS_DRQ))
+            continue;
+        break;
+    }
+
+    ataStopTimeout(alarm);
+    return 0;
+}
+
+/**
+ * Dispatch a prepared command by transfer class, interrupt-enabled variant:
+ * identical to ataDispatch but data classes use sceAtaAccessDataPortIE and the
+ * packet class waits with ataWaitPacketReadyIE.
+ */
+static s32 ataDispatchIE(SceAtaCtx *ctx, s32 cmdByte, s32 class, s32 *argPtr)
+{                                                                   /* 0x2c38 */
+    s32 r;
+
+    switch (class) {
+    case 1:
+        return ataWriteIssuer(cmdByte, ctx);
+    case 2:
+        r = ataReadIssuer(cmdByte, ctx, argPtr);
+        if (r)
+            return r;
+        r = sceAtaAccessDataPortIE(ctx, 2, 1, *argPtr);
+        if (r)
+            return r;
+        return (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR) ? 0x8021100D : 0;
+    case 4:
+        r = sceAtaAccessDataPortIE(ctx, 4, 1, *argPtr);
+        if (r)
+            return r;
+        return (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR) ? 0x8021100D : 0;
+    case 16:
+        return SCE_ATA_ERROR_UNSUPPORTED;
+    case 32:
+        ATA_HW8(ATA_REG_DEVICE)     = (u8)(ctx->device << 4);
+        ATA_HW8(ATA_REG_FEATURE)    = 0;
+        ATA_HW8(ATA_REG_INT_REASON) = 0;
+        ATA_HW8(ATA_REG_LBA_LOW)    = 0;
+        ATA_HW8(ATA_REG_LBA_MID)    = 0;
+        ATA_HW8(ATA_REG_LBA_HIGH)   = 0;
+        ATA_HW8(ATA_REG_COMMAND)    = (u8)cmdByte;
+        __asm__ volatile ("sync");
+        return 0;
+    case 128:
+        do {
+            r = ataWritePacketTaskFile(ctx->desc1);
+        } while (r != 0 && r != 1 && r != -1);
+        if (r == 1 || r == -1)
+            return 0x8021100D;
+        if (ATA_HW8(ATA_REG_ALT_STATUS) & ATA_STATUS_ERR)
+            return 0x8021100D;
+        r = ataWaitPacketReadyIE(ctx->device);
+        if (r)
+            return r;
+        r = sceAtaAccessDataPortIE(ctx, 128, 1, 12);
+        if (r)
+            return r;
+        return (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR) ? 0x8021100F : 0;
+    default:
+        return 0x8021101D;
+    }
+}
+
+/**
+ * Dispatch a prepared command by transfer class, "TS" variant: identical to
+ * ataDispatchIE but data classes use sceAtaAccessDataPortTS.
+ */
+static s32 ataDispatchTS(SceAtaCtx *ctx, s32 cmdByte, s32 class, s32 *argPtr)
+{                                                                   /* 0x309c */
+    s32 r;
+
+    switch (class) {
+    case 1:
+        return ataWriteIssuer(cmdByte, ctx);
+    case 2:
+        r = ataReadIssuer(cmdByte, ctx, argPtr);
+        if (r)
+            return r;
+        r = sceAtaAccessDataPortTS(ctx, 2, 1, *argPtr);
+        if (r)
+            return r;
+        return (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR) ? 0x8021100D : 0;
+    case 4:
+        r = sceAtaAccessDataPortTS(ctx, 4, 1, *argPtr);
+        if (r)
+            return r;
+        return (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR) ? 0x8021100D : 0;
+    case 16:
+        return SCE_ATA_ERROR_UNSUPPORTED;
+    case 32:
+        ATA_HW8(ATA_REG_DEVICE)     = (u8)(ctx->device << 4);
+        ATA_HW8(ATA_REG_FEATURE)    = 0;
+        ATA_HW8(ATA_REG_INT_REASON) = 0;
+        ATA_HW8(ATA_REG_LBA_LOW)    = 0;
+        ATA_HW8(ATA_REG_LBA_MID)    = 0;
+        ATA_HW8(ATA_REG_LBA_HIGH)   = 0;
+        ATA_HW8(ATA_REG_COMMAND)    = (u8)cmdByte;
+        __asm__ volatile ("sync");
+        return 0;
+    case 128:
+        do {
+            r = ataWritePacketTaskFile(ctx->desc1);
+        } while (r != 0 && r != 1 && r != -1);
+        if (r == 1 || r == -1)
+            return 0x8021100D;
+        if (ATA_HW8(ATA_REG_ALT_STATUS) & ATA_STATUS_ERR)
+            return 0x8021100D;
+        r = ataWaitPacketReadyIE(ctx->device);
+        if (r)
+            return r;
+        r = sceAtaAccessDataPortTS(ctx, 128, 1, 12);
+        if (r)
+            return r;
+        return (ATA_HW8(ATA_REG_STATUS) & ATA_STATUS_ERR) ? 0x8021100F : 0;
+    default:
+        return 0x8021101D;
+    }
+}
+
+/**
+ * Interrupt-enabled PACKET executor (NID 33E53775). Same shape as
+ * sceAtaExecPacketCmd but restricted to device 0 and dispatched through
+ * ataDispatchIE.
+ */
+s32 sceAtaExecPacketCmdIE(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
+    s32 secCount, s32 arg6, s32 arg7)                               /* 0x2b04 */
+{
+    SceAtaCmdDesc tf;
+    u32 packet[3];
+    s32 byteLimit;
+    s32 r;
+    volatile s32 oldGp;
+
+    if (ctx == NULL || ctx->device != 0 || g_ata.cb5Func == NULL)
+        return 0x80010016;
+
+    packet[0] = 0;
+    packet[1] = 0;
+    packet[2] = 0;
+
+    byteLimit = sceAtaGetByteLimitCount(lenBytes & 0xFFFF);
+    ctx->chunk = byteLimit;
+
+    ataBuildPacketTaskFile(tf.taskFile, devCtl, byteLimit, feature,
+        0, secCount, ctx->packetClass);
+    tf.buf = packet;
+    ctx->desc1 = &tf;
+
+    oldGp = pspSetGp(g_ata.cb5Gp);
+    r = ((s32 (*)(SceAtaCtx *, s32, s32, void *))g_ata.cb5Func)(ctx, arg6, arg7,
+        packet);
+    pspSetGp(oldGp);
+    if (r)
+        return r;
+
+    return ataDispatchIE(ctx, 0xA0, 128, &arg6);
+}
+
+/**
+ * "TS" PACKET executor (NID 5DBACD0F). Same shape as sceAtaExecPacketCmdIE but
+ * dispatched through ataDispatchTS.
+ */
+s32 sceAtaExecPacketCmdTS(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
+    s32 secCount, s32 arg6, s32 arg7)                               /* 0x2f68 */
+{
+    SceAtaCmdDesc tf;
+    u32 packet[3];
+    s32 byteLimit;
+    s32 r;
+    volatile s32 oldGp;
+
+    if (ctx == NULL || ctx->device != 0 || g_ata.cb5Func == NULL)
+        return 0x80010016;
+
+    packet[0] = 0;
+    packet[1] = 0;
+    packet[2] = 0;
+
+    byteLimit = sceAtaGetByteLimitCount(lenBytes & 0xFFFF);
+    ctx->chunk = byteLimit;
+
+    ataBuildPacketTaskFile(tf.taskFile, devCtl, byteLimit, feature,
+        0, secCount, ctx->packetClass);
+    tf.buf = packet;
+    ctx->desc1 = &tf;
+
+    oldGp = pspSetGp(g_ata.cb5Gp);
+    r = ((s32 (*)(SceAtaCtx *, s32, s32, void *))g_ata.cb5Func)(ctx, arg6, arg7,
+        packet);
+    pspSetGp(oldGp);
+    if (r)
+        return r;
+
+    return ataDispatchTS(ctx, 0xA0, 128, &arg6);
 }
 
 /**
@@ -1458,14 +1707,6 @@ s32 sceAtaCheckPacketCmdComplete(SceAtaCtx *ctx)
     return r;
 }
 
-s32 sceAtaExecPacketCmdIE(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
-    s32 secCount, s32 arg6, s32 arg7)
-{
-    (void)ctx; (void)devCtl; (void)lenBytes; (void)feature;
-    (void)secCount; (void)arg6; (void)arg7;
-    return 0;
-}
-
 /*
  * Report whether the drive described by @p ctx is ready. State byte 2 means
  * ready (returns 1); otherwise the bus is rescanned, the device reselected,
@@ -1488,14 +1729,6 @@ s32 sceAtaExecSetFeaturesCmd(SceAtaCtx *ctx, s32 feature, s32 arg3, s32 arg4,
     s32 arg5)
 {
     (void)ctx; (void)feature; (void)arg3; (void)arg4; (void)arg5;
-    return 0;
-}
-
-s32 sceAtaExecPacketCmdTS(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
-    s32 secCount, s32 arg6, s32 arg7)
-{
-    (void)ctx; (void)devCtl; (void)lenBytes; (void)feature;
-    (void)secCount; (void)arg6; (void)arg7;
     return 0;
 }
 
