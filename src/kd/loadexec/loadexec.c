@@ -149,7 +149,7 @@ void fixupArgsAddr(SceKernelRebootParam *hwOpt, SceKernelLoadExecVSHParam *opt _
         // E94
         if (sceKernelDipsw(10) == 1) {
             addr = (void*)0x8B800000;
-            *(s32*)(0xBC100040) = (*(s32*)(0xBC100040) & 0xFFFFFFFC) | 2;
+            HW(HW_RAM_SIZE) = (HW(HW_RAM_SIZE) & ~(RAM_TYPE_32_MB | RAM_TYPE_64_MB)) | RAM_TYPE_64_MB;
         } else
             addr = (void*)0x8A000000;
     }
@@ -1535,10 +1535,10 @@ s32 runReboot(RunExecParams *opt)
     s32 ret = sceKernelLoadRebootBin(g_reboot, sizeof g_reboot);
     if (ret != 0) {
         sceKernelCpuSuspendIntr();
-        *(s32*)(0xBC100040) = (*(s32*)(0xBC100040) & 0xFFFFFFFC) | 1;
+        HW(HW_RAM_SIZE) = (HW(HW_RAM_SIZE) & ~(RAM_TYPE_32_MB | RAM_TYPE_64_MB)) | RAM_TYPE_32_MB;
         sceKernelMemset((void*)0x88600000, 0, 0x200000);
         sceKernelMemset(g_reboot, 0, sizeof g_reboot);
-        memset((void*)0xBFC00000, 0, 4096);
+        memset((void*)HW_RESET_VECTOR, 0, HW_RESET_VECTOR_SIZE);
         for (;;)
             ;
     }
@@ -1691,10 +1691,10 @@ s32 runReboot(RunExecParams *opt)
     if (ret < 0) {
         // 2DD0
         sceKernelCpuSuspendIntr();
-        *(s32*)(0xBC100040) = (*(s32*)(0xBC100040) & 0xFFFFFFFC) | 1;
+        HW(HW_RAM_SIZE) = (HW(HW_RAM_SIZE) & ~(RAM_TYPE_32_MB | RAM_TYPE_64_MB)) | RAM_TYPE_32_MB;
         sceKernelMemset((void*)0x88600000, 0, 0x200000);
         sceKernelMemset(g_reboot, 0, sizeof g_reboot);
-        memset((void*)0xBFC00000, 0, 4096);
+        memset((void*)HW_RESET_VECTOR, 0, HW_RESET_VECTOR_SIZE);
         for (;;)
             ;
     }
