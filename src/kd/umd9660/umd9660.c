@@ -478,7 +478,42 @@ static s32 umd9660InsertEjectCb(void) { return 0; }
 static s32 umd9660_sub_4204(void) { return 0; }
 static s32 umd9660_sub_4750(void) { return 0; }
 static s32 umd9660_sub_4778(void) { return 0; }
-static s32 umd9660_sub_4c10(SceIoIob *iob) { (void)iob; return 0; }
+/*
+ * sub_4c10: the body of umd9660CloseFile, run with interrupts disabled. Find
+ * the open handle that belongs to this iob and release it back to the free
+ * pool, clearing its owner, geometry and flags. Returns 0 on success (or when
+ * the table is empty), SCE_ERROR_ERRNO_FILE_NOT_FOUND when no open handle owns
+ * the iob, and SCE_ERROR_ERRNO_INVALID_ARGUMENT for a NULL iob.
+ */
+static s32 umd9660_sub_4c10(SceIoIob *iob)
+{
+    s32 count;
+    s32 i;
+    Umd9660File *file;
+
+    if (iob == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    count = g_umd9660.ctx.unk10;
+    if (count <= 0)
+        return 0;
+
+    file = &g_umd9660.files[0];
+    for (i = 0; i < count; i++) {
+        if ((SceIoIob *)file->iob == iob && file->state == UMD9660_FILE_OPEN) {
+            file->state = 1;
+            file->flags = 0;
+            file->unk58 = 0;
+            file->iob = NULL;
+            file->unit = NULL;
+            file->maxLba = 0;
+            return 0;
+        }
+        file++;
+    }
+
+    return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+}
 static s32 umd9660_sub_4d98(void) { return 0; }
 static s32 umd9660_sub_59ec(void) { return 0; }
 static s32 umd9660_sub_6c2c(void) { return 0; }
