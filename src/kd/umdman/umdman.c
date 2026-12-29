@@ -47,10 +47,18 @@ static s32    g_cmdTimerExpired;        /* v0xA3A4 - command-timeout alarm fired
 static s32    g_dmaAlarmFired;          /* v0xA3A0 - DMA transfer-timeout alarm fired flag */
 static SceUID g_dmaEvf;                  /* v0x00C0 - DMA handshake event flag id */
 static s32    g_dmaSel;                  /* v0x00E0 - current DMA operation selector */
-static s32    g_dmaSel9CtxA;             /* v0x01C0 - DMA sel-9 (alloc) context A (TODO);
-                                          * its word also holds the SPK format-version bits
-                                          * read by GetFmtVersion / SPKCheckAuth */
-static s32    g_dmaSel9CtxB;             /* v0x824C - DMA sel-9 (alloc) context B (TODO) */
+/*
+ * SPK/MKI context block (v0x01C0) and the sel-9 candidate context (v0x824C),
+ * modelled as word-indexed buffers because retail walks them by byte offset
+ * through pointer arithmetic. The sizes span the retail .bss regions between
+ * the two symbols (and from the candidate block to the next global); only the
+ * field offsets accessed below carry meaning (the module's own .bss layout is
+ * assigned independently). Word [0] of the SPK block is the format-version word
+ * read by GetFmtVersion / SPKCheckAuth and returned (as the MKI base) by
+ * SPKGetMKI; word [3] (+0x0c) is the entry count and the stride-24 entry table
+ * begins at +0x28. */
+static u32    g_spkCtx[(0x824C - 0x01C0) / 4];     /* v0x01C0 */
+static u32    g_spkCandCtx[(0x91C0 - 0x824C) / 4]; /* v0x824C */
 static s32    g_spkFwRev;                /* v0x0194 - SPK firmware revision word, stored
                                           * with a +0x30000 bias (see F31D8208 / setter) */
 static s32    g_dvdDiscPresent;          /* v0x0080 - cached DVD media-present flag returned
@@ -99,6 +107,10 @@ static SceUID g_driveStatEvf;              /* v0x91C0 - drive-status change even
 static s32    g_cachedPresence;            /* v0xA45C - cached media-presence flag */
 static s32    g_a460;                       /* v0xA460 - get/set via exports 0F648A61 /
                                              * 806CE160; semantics not yet reversed */
+/* UMD disc-information context (v0xA3D8), returned by GetUmdDiscInfo. The sel-9
+ * allocation path adjusts the two free-space counters at +0x70 / +0x74. Sized
+ * to the retail region up to g_a460; only those offsets carry meaning. */
+static u32    g_umdDiscInfoCtx[(0xA460 - 0xA3D8) / 4]; /* v0xA3D8 */
 static s32    g_lpnWakeupHold;             /* v0xA260 - when set, LPNNegateWakeup leaves
                                             * the Lepton wakeup line asserted (setter at
                                             * 0x4bbc; TODO: confirm exact semantics) */
@@ -121,6 +133,10 @@ static UmdManDrive g_umdDrive;             /* v0x91CC */
 
 s32   sceUmdManSPKRestart(s32 apitype);
 void *sceUmdManGetUmdDrive(s32 arg);
+void *sceUmdManGetUmdDiscInfo(void);
+
+/* InitForKernel import used by the selector-9 allocation path (0xe430). */
+extern s32 sceKernelApplicationType(void);
 
 /* sceUmd export used by the notify path, not declared in mediaman_kernel.h */
 extern SceUID sceUmdGetDetectUMDCallBackId(void);
@@ -460,7 +476,7 @@ s32 module_reboot_before(SceSize argc, const void *argp)
  * accessor the sel-9 path uses (inlined here to a direct load). */
 s32 sceUmdManGetFmtVersion(void)
 {
-    s32 fmt = g_dmaSel9CtxA;
+    s32 fmt = (s32)g_spkCtx[0];
 
     if ((fmt & 0x10000) != 0)
         return 1;
@@ -475,7 +491,7 @@ s32 sceUmdManGetFmtVersion(void)
  * kept noinline so the call site matches the retail jal. */
 void * __attribute__((noinline)) sceUmdManSPKGetMKI(void)
 {
-    return &g_dmaSel9CtxA;
+    return g_spkCtx;
 }
 
 // 0x2944  0xaef07041
@@ -483,7 +499,7 @@ void * __attribute__((noinline)) sceUmdManSPKGetMKI(void)
  * at or below 0x10001 (a signed comparison in retail). */
 s32 sceUmdManSPKCheckAuth(void)
 {
-    return g_dmaSel9CtxA <= 0x10001 ? 1 : 0;
+    return (s32)g_spkCtx[0] <= 0x10001 ? 1 : 0;
 }
 
 // 0x2970  0xf31d8208
@@ -1505,16 +1521,240 @@ static __attribute__((noinline)) s32 umdManDmaMoveSel45(const u32 *desc)
     return 0;
 }
 
-/* 0x0e48 - selector 9 (media-allocation DMA path). TODO: reverse; this pulls
- * in the allocation subsystem (sub_2478/sub_a724/...) that is still stubbed.
- * Kept as a stub so the selector-9 dispatch structure matches retail. */
-static __attribute__((noinline)) s32
-umdManDmaSel9Prepare(void *ctxA, void *ctxB, const u32 *desc)
+/* 0x1bbc - OR a decoded set of disc-information bits into g_discInfoWord under
+ * an interrupt lock. */
+static __attribute__((noinline)) void umdManOrDiscInfoWord(u32 bits)
 {
-    (void)ctxA;
-    (void)ctxB;
-    (void)desc;
+    s32 intr = sceKernelCpuSuspendIntr();
+    g_discInfoWord |= (s32)bits;
+    sceKernelCpuResumeIntr(intr);
+}
+
+/* 0x17ec - decode an SPK entry's type code into the disc-information word. When
+ * the entry's companion field is negative, map 'code' to a packed set of bits
+ * and OR them into g_discInfoWord (unmapped codes contribute nothing); a
+ * non-negative 'flag' leaves the word untouched. The mapping groups the code
+ * ranges 0x00-0x0a, 0x10-0x1a, 0x20-0x2a, 0x30-0x3a and 0x40-0x4a (each plus a
+ * trailing 0x..f) onto the 0x10|, 0x40|, identity, 0x100| and 0x200| bit
+ * groups, with a few 0x1000xxxx/0x2000000f special codes on top. */
+static __attribute__((noinline)) void
+umdManSpkDecodeDiscCode(u32 code, s32 flag)
+{
+    u32 bits;
+
+    if (flag >= 0)
+        return;
+
+    switch (code) {
+    case 0x00: bits = 0x10; break;
+    case 0x01: bits = 0x11; break;
+    case 0x02: bits = 0x12; break;
+    case 0x03: bits = 0x13; break;
+    case 0x04: bits = 0x14; break;
+    case 0x05: bits = 0x15; break;
+    case 0x06: bits = 0x16; break;
+    case 0x07: bits = 0x17; break;
+    case 0x08: bits = 0x18; break;
+    case 0x09: bits = 0x19; break;
+    case 0x0a: bits = 0x1a; break;
+    case 0x0f: bits = 0x1f; break;
+    case 0x10: bits = 0x40; break;
+    case 0x11: bits = 0x41; break;
+    case 0x12: bits = 0x42; break;
+    case 0x13: bits = 0x43; break;
+    case 0x14: bits = 0x44; break;
+    case 0x15: bits = 0x45; break;
+    case 0x16: bits = 0x46; break;
+    case 0x17: bits = 0x47; break;
+    case 0x18: bits = 0x48; break;
+    case 0x19: bits = 0x49; break;
+    case 0x1a: bits = 0x4a; break;
+    case 0x1f: bits = 0x4f; break;
+    case 0x20: bits = 0x20; break;
+    case 0x21: bits = 0x21; break;
+    case 0x22: bits = 0x22; break;
+    case 0x23: bits = 0x23; break;
+    case 0x24: bits = 0x24; break;
+    case 0x25: bits = 0x25; break;
+    case 0x26: bits = 0x26; break;
+    case 0x27: bits = 0x27; break;
+    case 0x28: bits = 0x28; break;
+    case 0x29: bits = 0x29; break;
+    case 0x2a: bits = 0x2a; break;
+    case 0x2f: bits = 0x2f; break;
+    case 0x30: bits = 0x100; break;
+    case 0x31: bits = 0x101; break;
+    case 0x32: bits = 0x102; break;
+    case 0x33: bits = 0x103; break;
+    case 0x34: bits = 0x104; break;
+    case 0x35: bits = 0x105; break;
+    case 0x36: bits = 0x106; break;
+    case 0x37: bits = 0x107; break;
+    case 0x38: bits = 0x108; break;
+    case 0x39: bits = 0x109; break;
+    case 0x3a: bits = 0x10a; break;
+    case 0x3f: bits = 0x10f; break;
+    case 0x40: bits = 0x200; break;
+    case 0x41: bits = 0x201; break;
+    case 0x42: bits = 0x202; break;
+    case 0x43: bits = 0x203; break;
+    case 0x44: bits = 0x204; break;
+    case 0x45: bits = 0x205; break;
+    case 0x46: bits = 0x206; break;
+    case 0x47: bits = 0x207; break;
+    case 0x48: bits = 0x208; break;
+    case 0x49: bits = 0x209; break;
+    case 0x4a: bits = 0x20a; break;
+    case 0x4f: bits = 0x20f; break;
+    case 0x1000000f: bits = 0x100f; break;
+    case 0x1000001f: bits = 0x200f; break;
+    case 0x1000002f: bits = 0x400f; break;
+    case 0x1000003f: bits = 0x1000f; break;
+    case 0x1000004f: bits = 0x2000f; break;
+    default: bits = 0; break;
+    }
+
+    umdManOrDiscInfoWord(bits);
+}
+
+/* 0x2134 - store the SPK firmware revision with its +0x30000 bias. */
+static __attribute__((noinline)) void umdManSetSpkFwRev(s32 value)
+{
+    g_spkFwRev = value + 0x30000;
+}
+
+/* 0x1048 - build the selector-9 scatter/gather descriptor by pairing each SPK
+ * table entry with a matching candidate DMA resource. For every entry (up to
+ * 'count') the type code is folded into the disc-information word; entries with
+ * a non-negative companion field claim the "positive" descriptor pair, negative
+ * ones the "negative" pair, matching the first free candidate (identified by
+ * equal code/flag and matching sign) in 'candCtx'. Each filled pair records the
+ * candidate slot address, the entry's data pointer and the fixed 16-byte size.
+ * Returns 0 once both pairs are filled, else 0xc0212006. */
+static __attribute__((noinline)) s32
+umdManSpkAllocMatch(u32 *table, s32 count, u32 *candCtx, s32 ncand, u32 *out)
+{
+    u32 *entry    = table + 4;          /* &table + 16 -> first stride-24 entry */
+    u32 *candBase = candCtx + 2;        /* &candCtx + 8 */
+    u32 *slotBase = candBase + (u32)ncand * 2 + 4; /* &candCtx + 8 + ncand*8 + 16 */
+    u32 i;
+
+    out[1] = 0;   /* +0x04 */
+    out[2] = 0;   /* +0x08 */
+    out[3] = 0;   /* +0x0c */
+    out[5] = 0;   /* +0x14 */
+    if (count == 0)
+        goto validate;
+
+    for (i = 0; i < (u32)count; i++, entry += 6) {
+        u32  code    = entry[0];
+        s32  flag    = (s32)entry[1];
+        u32 *dataPtr = entry + 2;       /* &entry + 8 */
+        u32 *cand    = candBase;
+        u32 *slot    = slotBase;
+        u32  j;
+
+        umdManSpkDecodeDiscCode(code, flag);
+
+        if (flag >= 0) {
+            if (out[2] == 0 && out[5] == 0) {
+                for (j = 0; j < (u32)ncand; j++, cand += 2, slot += 4) {
+                    if ((s32)cand[1] < 0)
+                        continue;
+                    if (cand[0] == code && (s32)cand[1] == flag) {
+                        out[2]  = (u32)slot;    /* +0x08 */
+                        out[11] = 16;           /* +0x2c */
+                        out[5]  = (u32)dataPtr; /* +0x14 */
+                        out[8]  = 16;           /* +0x20 */
+                        break;
+                    }
+                }
+            }
+        } else {
+            if (out[1] == 0 && out[3] == 0) {
+                for (j = 0; j < (u32)ncand; j++, cand += 2, slot += 4) {
+                    if ((s32)cand[1] >= 0)
+                        continue;
+                    if (cand[0] == code && (s32)cand[1] == flag) {
+                        out[1] = (u32)slot;     /* +0x04 */
+                        out[9] = 16;            /* +0x24 */
+                        out[3] = (u32)dataPtr;  /* +0x0c */
+                        out[7] = 16;            /* +0x1c */
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (out[0] != 0 && out[1] != 0 && out[2] != 0 &&
+            out[3] != 0 && out[4] != 0 && out[5] != 0)
+            break;
+    }
+
+validate:
+    if (out[0] == 0 || out[1] == 0 || out[2] == 0 ||
+        out[3] == 0 || out[4] == 0 || out[5] == 0)
+        return (s32)0xc0212006;
     return 0;
+}
+
+/* 0x0e48 - selector 9 (media-allocation DMA path): size the transfer from the
+ * candidate count, then build the scatter/gather descriptor for the SPK table.
+ * 'ctxA' is the SPK/MKI context (v0x01C0), 'ctxB' the candidate context
+ * (v0x824C) whose leading word is the candidate count, and 'desc' the DMA
+ * descriptor to fill. The upper half of the SPK format-version word selects the
+ * descriptor-layout variant; variant 1 also reconciles the disc free-space
+ * counters against the table entry (one bookkeeping formula for a normal boot,
+ * another when running as a game, sceKernelApplicationType()==256). */
+static __attribute__((noinline)) s32
+umdManDmaSel9Prepare(u32 *ctxA, u32 *ctxB, u32 *desc)
+{
+    u32  fmt   = ctxA[0];
+    u32  cb    = ctxB[0];
+    s32  count = (s32)ctxA[3];              /* +0x0c */
+    s32  ncand = (s32)((cb * 5) / 6) - 1;
+    u32  hi16  = (fmt >> 16) & 0xFFFF;
+    u32 *table = ctxA + 6;                  /* &ctxA + 0x18 */
+
+    if (desc == 0)
+        return 0x80010016;
+
+    desc[6]  = cb * 20 + 52;   /* +0x18 - transfer size of the first element */
+    desc[10] = 16;             /* +0x28 */
+    desc[0]  = (u32)ctxB;      /* +0x00 */
+
+    if (hi16 == 1) {
+        u32 *disc = (u32 *)sceUmdManGetUmdDiscInfo();
+        s32  need = (s32)ctxA[8 + (u32)count * 6];
+        u32 *slot;
+
+        if (((fmt >> 4) & 1) != 0)
+            slot = &ctxA[9 + (u32)count * 6];   /* 0x24 + count*24 */
+        else
+            slot = &ctxA[4 + (u32)count * 6];   /* 0x10 + count*24 */
+
+        if (sceKernelApplicationType() == 256) {
+            u32 old70 = disc[28];   /* +0x70 */
+            u32 old74 = disc[29];   /* +0x74 */
+
+            desc[4] = (u32)slot;    /* +0x10 */
+            umdManSetSpkFwRev(need);
+            disc[29] = old74 - (u32)need;
+            disc[28] = (old70 < (u32)need) ? (old74 - (u32)need)
+                                           : (old70 - (u32)need);
+        } else {
+            desc[4] = (u32)table;   /* +0x10 */
+            umdManSetSpkFwRev(0);
+            disc[29] = (u32)(need - 1);
+            if (disc[28] >= (u32)need)
+                disc[28] = (u32)(need - 1);
+        }
+    } else {
+        desc[4] = (u32)table;       /* +0x10 */
+        umdManSetSpkFwRev(0);
+    }
+
+    return umdManSpkAllocMatch(table, count, ctxB + 9, ncand, desc);
 }
 
 /* 0x0938 - DMA operation dispatcher: route selector 'sel' to its descriptor
@@ -1537,7 +1777,7 @@ static s32 umdManDmaDispatch(s32 sel, s32 len, const u32 *desc)
         case 8:
             return umdManDmaProgram8(len, desc);
         case 9:
-            r = umdManDmaSel9Prepare(&g_dmaSel9CtxA, &g_dmaSel9CtxB, desc);
+            r = umdManDmaSel9Prepare(g_spkCtx, g_spkCandCtx, (u32 *)desc);
             if (r != 0)
                 return r;
             return umdManDmaMoveSel9(desc);
@@ -3255,10 +3495,11 @@ s32 sceUmdManGetReadyFlag(void)
     return g_cachedPresence;
 }
 
-// 0xa724  0xd1478023  TODO: reverse
-s32 sceUmdManGetUmdDiscInfo(void)
+// 0xa724  0xd1478023
+/* Return the base address of the UMD disc-information context (v0xA3D8). */
+void *sceUmdManGetUmdDiscInfo(void)
 {
-    return 0;
+    return g_umdDiscInfoCtx;
 }
 
 /* 0xa730  0x0F648A61 - read the v0xA460 word (semantics TODO) */
