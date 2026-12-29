@@ -82,6 +82,35 @@ static s32    g_powerState;              /* v0xA5A8 - drive power-management sta
                                           * it is 1, the power subsystem (0x291AE376 etc.)
                                           * advances it */
 /*
+ * Power/command dispatch queue. The power subsystem keeps a small pool of
+ * pre-allocated task nodes (g_taskPool) and a FIFO of queued power-state
+ * transitions (g_taskQueue). Each node carries the target power-state bit in
+ * its 'type' field; g_queuedTasks mirrors the OR of all queued type bits so a
+ * pending transition can be tested without walking the list. Both the queue
+ * and the pool are the same 5-word list header {count, busy, current, head,
+ * tail}; the pool leaves 'busy'/'current' unused. (names inferred)
+ */
+typedef struct UmdTaskNode {
+    s32 type;                       /* +0x00 - target power-state bit */
+    s32 param;                      /* +0x04 - transition parameter */
+    struct UmdTaskNode *next;       /* +0x08 */
+} UmdTaskNode;
+
+typedef struct UmdTaskList {
+    s32 count;                      /* +0x00 */
+    s32 busy;                       /* +0x04 */
+    UmdTaskNode *current;           /* +0x08 - node the worker is processing */
+    UmdTaskNode *head;              /* +0x0C */
+    UmdTaskNode *tail;              /* +0x10 */
+} UmdTaskList;                       /* 0x14 bytes */
+
+static UmdTaskList g_taskQueue;          /* v0xA498 - active transition queue */
+static UmdTaskList g_taskPool;           /* v0xA4AC - free node pool */
+static SceUID g_taskEvf;                 /* v0xA590 - event flag kicking the dispatch
+                                          * worker thread when work is queued (inferred) */
+static SceUID g_dispatchThreadId;        /* v0xA588 - power/command dispatch worker thread
+                                          * started by the dispatcher (inferred) */
+/*
  * SPK/MKI context block (v0x01C0) and the sel-9 candidate context (v0x824C),
  * modelled as word-indexed buffers because retail walks them by byte offset
  * through pointer arithmetic. The sizes span the retail .bss regions between
@@ -213,6 +242,8 @@ extern s32 SysMemForKernel_F3BDB718(char *discData);
  * helpers take no arguments and return an s32 status/flag.
  */
 extern s32 sceAtaGetIntrStateFlag(void);           /* 0x3F4388F8 */
+extern s32 sceAtaSetIntrStateFlag(s32 flags);      /* 0x96B01017 */
+extern s32 sceAtaClearIntrStateFlag(s32 flags);    /* 0x68DEA2FF */
 extern s32 sceAtaIsDvdDrive(void);                 /* 0x8B32C14C */
 extern s32 sceAtaIsUmdDrive(void);                 /* 0xE0851D1A */
 extern s32 sceAtaGetErrorCodeFromReqSense(void);   /* 0x61368F99 */
@@ -4599,9 +4630,279 @@ s32 sceUmdManIsUmdDrive(void)
     return sceAtaIsUmdDrive();
 }
 
-// 0xe288  0x291ae376  TODO: reverse
+/* 0xdbc4 - append a task node to the tail of a list header (inferred). */
+static void umdManTaskListAppend(UmdTaskList *list, UmdTaskNode *node)   /* inferred */
+{
+    if (node == NULL)
+        return;
+    if (list->tail != NULL)
+        list->tail->next = node;
+    else
+        list->head = node;
+    list->tail = node;
+    list->count++;
+    node->next = NULL;
+}
+
+/* 0xdca8 - take a node from the free pool and push a power-state transition to
+ * the FRONT of the dispatch queue (urgent), recording its type bit and waking
+ * the worker when the queue was previously empty. (inferred) */
+static s32 umdManQueueTaskFront(s32 type, s32 param)   /* inferred */
+{
+    UmdTaskNode *node;
+    s32 queued;
+
+    node = g_taskPool.head;
+    if (node == NULL)
+        return 0x80000022;
+    queued = g_queuedTasks;
+    if (node->next == NULL)
+        g_taskPool.tail = NULL;
+    g_taskPool.head = node->next;
+    g_taskPool.count--;
+    node->next = g_taskQueue.head;
+    node->param = param;
+    node->type = type;
+    g_taskQueue.head = node;
+    if (g_taskQueue.tail == NULL)
+        g_taskQueue.tail = node;
+    g_taskQueue.count++;
+    if (queued == 0)
+        sceKernelSetEventFlag(g_taskEvf, 1);
+    g_queuedTasks = queued | type;
+    return 0;
+}
+
+/* 0xdbf8 - take a node from the free pool and append a power-state transition
+ * to the BACK of the dispatch queue (ordered), recording its type bit and
+ * waking the worker when the queue was previously empty. (inferred) */
+static s32 umdManQueueTaskBack(s32 type, s32 param)   /* inferred */
+{
+    UmdTaskNode *node;
+    s32 queued;
+
+    node = g_taskPool.head;
+    if (node == NULL)
+        return 0x80000022;
+    if (node->next == NULL)
+        g_taskPool.tail = NULL;
+    g_taskPool.count--;
+    g_taskPool.head = node->next;
+    node->param = param;
+    node->type = type;
+    umdManTaskListAppend(&g_taskQueue, node);
+    queued = g_queuedTasks;
+    if (queued == 0) {
+        sceKernelSetEventFlag(g_taskEvf, 1);
+        queued = g_queuedTasks;
+    }
+    g_queuedTasks = queued | type;
+    return 0;
+}
+
+/* 0xdd74 - cancel every queued transition whose type matches 'mask', returning
+ * each node to the free pool, clearing the matching bits from g_queuedTasks,
+ * and clearing the worker event flag once the queue drains. (inferred) */
+static s32 umdManCancelTasks(s32 mask)   /* inferred */
+{
+    UmdTaskNode *node;
+    UmdTaskNode *prev;
+    UmdTaskNode *next;
+
+    if ((g_queuedTasks & mask) == 0)
+        return 0;
+    node = g_taskQueue.head;
+    prev = NULL;
+    while (node != NULL) {
+        if ((node->type & mask) != 0) {
+            next = node->next;
+            if (prev == NULL)
+                g_taskQueue.head = next;
+            else
+                prev->next = next;
+            if (next == NULL)
+                g_taskQueue.tail = prev;
+            g_taskQueue.count--;
+            umdManTaskListAppend(&g_taskPool, node);
+            node = next;
+        } else {
+            prev = node;
+            node = node->next;
+        }
+    }
+    g_queuedTasks &= ~mask;
+    if (g_taskQueue.head == NULL)
+        sceKernelClearEventFlag(g_taskEvf, 0xFFFFFFFE);
+    return 0;
+}
+
+/* 0x96f4 - set the ATA interrupt-state flag (thin wrapper, inferred). */
+static __attribute__((noinline)) void umdManSetAtaIntrState(s32 flags)   /* inferred */
+{
+    sceAtaSetIntrStateFlag(flags);
+}
+
+/* 0x9710 - clear bits in the ATA interrupt-state flag (thin wrapper, inferred). */
+static __attribute__((noinline)) void umdManClearAtaIntrState(s32 flags)   /* inferred */
+{
+    sceAtaClearIntrStateFlag(flags);
+}
+
+/* 0xd108 - drive power-state transition dispatcher. 'cmd' selects a target
+ * power-state bit; the dispatcher reconciles it against the already-queued
+ * transitions (g_queuedTasks) and the device's current state, cancelling
+ * conflicting queued ops, enqueuing the new transition front/back, toggling
+ * the ATA interrupt-state flag, and kicking the dispatch worker thread.
+ * Returns 0, the mutex-cancel status (cmd 8), or 0x80000100 for a bad cmd.
+ * (control flow verified against retail; behaviour/names inferred) */
+static s32 umdManDispatchPower(s32 cmd, s32 param)   /* inferred */
+{
+    s32 intr;
+    s32 ret;
+    s32 queued;
+    s32 state;
+    UmdTaskNode *cur;
+
+    ret = 0;
+    intr = sceKernelCpuSuspendIntr();
+
+    switch (cmd) {
+    case 1:
+        queued = g_queuedTasks;
+        if (((queued >> 2) & 1) != 0) {
+            state = (g_umdDev != NULL) ? g_umdDev[0] : -1;
+            if (state != 1)
+                umdManClearAtaIntrState(1);
+        } else if (((queued >> 1) & 1) != 0) {
+            umdManCancelTasks(2);
+            cur = g_taskQueue.current;
+            if (((cur != NULL) ? cur->type : -1) != 2)
+                umdManClearAtaIntrState(2);
+            cur = g_taskQueue.current;
+            if (((cur != NULL) ? cur->type : -1) != 1)
+                umdManClearAtaIntrState(1);
+        } else {
+            if ((queued & 1) == 0)
+                umdManQueueTaskFront(1, param);
+            if (umdManGetLeptonPowerPending() != 0 &&
+                g_umdDev != NULL && g_umdDev[0] == 2)
+                sceKernelStartThread(g_dispatchThreadId, 0, NULL);
+        }
+        break;
+    case 2:
+        queued = g_queuedTasks;
+        if (((queued >> 2) & 1) != 0) {
+            state = (g_umdDev != NULL) ? g_umdDev[0] : -1;
+            if (state != 2)
+                umdManClearAtaIntrState(2);
+        } else {
+            umdManCancelTasks(2);
+            umdManQueueTaskBack(2, param);
+            if (umdManGetLeptonPowerPending() != 0 &&
+                g_umdDev != NULL && g_umdDev[0] == 1)
+                sceKernelStartThread(g_dispatchThreadId, 0, NULL);
+        }
+        break;
+    case 4:
+        queued = g_queuedTasks;
+        if (((queued >> 2) & 1) == 0)
+            umdManQueueTaskFront(4, param);
+        umdManCancelTasks(1043);
+        cur = g_taskQueue.current;
+        if (((cur != NULL) ? cur->type : -1) != 2)
+            umdManClearAtaIntrState(2);
+        cur = g_taskQueue.current;
+        if (((cur != NULL) ? cur->type : -1) != 1)
+            umdManClearAtaIntrState(1);
+        cur = g_taskQueue.current;
+        state = (cur != NULL) ? cur->type : -1;
+        if (state == 1024) {
+            cur = g_taskQueue.current;
+            state = (cur != NULL) ? cur->type : -1;
+            if (state != 16)
+                umdManClearAtaIntrState(16);
+        } else {
+            umdManClearAtaIntrState(16);
+        }
+        if (umdManGetLeptonPowerPending() == 0)
+            break;
+        cur = g_taskQueue.current;
+        if (cur == NULL)
+            break;
+        if ((u32)(cur->type - 1) < 2)
+            sceKernelStartThread(g_dispatchThreadId, 0, NULL);
+        break;
+    case 8:
+        ret = sceKernelCancelMutex(g_umdManMutex, 0, NULL);
+        if (((g_queuedTasks >> 3) & 1) == 0)
+            umdManQueueTaskFront(8, param);
+        if (umdManGetLeptonPowerPending() == 0)
+            break;
+        if (g_umdDev == NULL)
+            break;
+        if ((u32)(g_umdDev[0] - 1) < 2)
+            sceKernelStartThread(g_dispatchThreadId, 0, NULL);
+        break;
+    case 16:
+        queued = g_queuedTasks;
+        if (((queued >> 10) & 1) != 0 || ((queued >> 4) & 1) != 0)
+            umdManQueueTaskBack(16, param);
+        else
+            umdManQueueTaskFront(16, param);
+        break;
+    case 256:
+        queued = g_queuedTasks;
+        if (((queued >> 9) & 1) != 0) {
+            umdManCancelTasks(512);
+        } else {
+            umdManCancelTasks(256);
+            umdManQueueTaskBack(256, param);
+        }
+        break;
+    case 512:
+        queued = g_queuedTasks;
+        if (((queued >> 8) & 1) != 0) {
+            if (sceKernelApplicationType() != 256)
+                umdManCancelTasks(256);
+        } else {
+            umdManCancelTasks(512);
+            umdManQueueTaskBack(512, param);
+        }
+        break;
+    case 1024:
+        if (((g_queuedTasks >> 10) & 1) == 0)
+            umdManQueueTaskFront(1024, param);
+        break;
+    default:
+        ret = 0x80000100;
+        break;
+    }
+
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/* 0xe288  0x291AE376 - resume the drive power subsystem when it is idle and the
+ * drive has just been inserted/swapped: if no power transition is in progress
+ * (g_powerState == 0) and the drive reports present (bit1) and swapped (bit3),
+ * hand the subsystem an urgent power-up; then mark the subsystem advanced and
+ * re-enable UMD replacement. (behaviour inferred) */
 s32 sceUmdMan_driver_291AE376(void)
 {
+    s32 intr;
+    s32 status;
+
+    intr = sceKernelCpuSuspendIntr();
+    if (g_powerState == 0) {
+        status = sceUmdGetDriveStatus();
+        if ((status & 2) != 0 && (status & 8) != 0) {
+            umdManSetAtaIntrState(2);
+            umdManDispatchPower(2, -1);
+        }
+        g_powerState = 2;
+        sceKernelSetAllowReplaceUmd(1);
+    }
+    sceKernelCpuResumeIntr(intr);
     return 0;
 }
 
