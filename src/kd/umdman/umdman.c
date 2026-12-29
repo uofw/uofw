@@ -174,6 +174,15 @@ static s32 umdManAtaEnd(void *drive, s32 code);
 static s32 umdManNotifyDriveStatus(s32 status);
 static s32 umdManDispatchInsEject(s32 event, s32 arg2);
 
+/*
+ * ATAPI command leaves defined further down but called by the earlier
+ * drive-management exports (inquiry/read-ahead/cached-read probes).
+ */
+s32 sceUmdExecReqSenseCmd(void *drive, void *buf, s32 len);
+s32 sceUmdExecInquiryCmd(void *drive, void *cdb, void *buf);
+s32 sceUmdExecModSenseCmd(void *drive, void *cdb, void *buf);
+s32 sceUmdExecModSelectCmd(void *drive, void *cdb, void *buf);
+
 /* ======================================================================== */
 /* Alarm handler - retail 0x9a44                                            */
 /* ======================================================================== */
@@ -524,10 +533,36 @@ s32 sceUmdManCheckDeviceReady(void *drive)
     return ret;
 }
 
-// 0x38c4  0xe779ecef  TODO: reverse
-s32 sceUmdManGetInquiry(void)
+/*
+ * 0x38c4  0xE779ECEF - run an ATAPI INQUIRY (allocation length in allocLen),
+ * retrying under a two-second command alarm. A busy result (0x8021100F) is
+ * followed by a REQUEST SENSE into the drive context scratch before retrying;
+ * a fired command timer aborts with 0x80010074.
+ */
+s32 sceUmdManGetInquiry(void *drive, s32 allocLen, void *buf)
 {
-    return 0;
+    u8 cdb[16];
+    SceUID alarmId;
+    s32 ret;
+
+    cdb[0] = 0;
+    cdb[1] = 0;
+    cdb[2] = (u8)allocLen;
+
+    alarmId = sceUmdManSetAlarm(2000000);
+    for (;;) {
+        ret = 0x80010074;
+        if (sceUmdManGetCommandTimerFlag() == 1)
+            break;
+        ret = sceUmdExecInquiryCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        sceKernelDelayThread(10000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    return ret;
 }
 
 // 0x39a8  0x1ec3fd42  TODO: reverse
