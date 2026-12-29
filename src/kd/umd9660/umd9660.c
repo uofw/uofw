@@ -2243,8 +2243,9 @@ static s32 umd9660_sub_6c80(u32 start, s32 len, s32 gate, s32 ring, s32 *outA, s
  * sequential read-ahead), and records the new drive state. Returns the
  * "fully cached" flag produced by the ring probe (sub_6c80).
  *
- * Transcribed goto-faithfully from retail: the control flow is a dense state
- * machine, and the labels mirror the retail basic blocks (L_xxxx = offset xxxx).
+ * The control flow is a dense state machine; it is expressed here with the
+ * seek-vs-read-ahead decision made explicit rather than as address-labelled
+ * gotos.
  */
 static s32 umd9660_sub_5d4c(u32 lbn, s32 sectors, s32 mode, s32 flag, s32 *out0, s32 *out1)
 {
@@ -2258,11 +2259,13 @@ static s32 umd9660_sub_5d4c(u32 lbn, s32 sectors, s32 mode, s32 flag, s32 *out0,
     u32 a1v = 0;
     u32 pos = 0;
     s64 t;
+    s32 useReadAhead = 0;       /* 0 => seek (sub_62b8), 1 => read-ahead (sub_6794) */
 
+    /* The ring probe runs only for the mode-0 entry; otherwise s3 stays 0. */
     if (mode == 0)
-        goto L_5fec;
+        s3 = (umd9660_sub_6c80(lbn, sectors, mode, flag, out0, out1) != 0);
 
-L_5d94:
+    /* Classify the access as sequential relative to the previous read tail. */
     a1v = (u32)g_umd9660.unk1388;
     if ((((flag & 2) | s3) == 0) && (sectors < 65)) {
         u32 dist = (lbn < a1v) ? (a1v - lbn) : (lbn - a1v);
@@ -2271,11 +2274,20 @@ L_5d94:
                 s5 = (lbn >= a1v) ? 1 : 0;
         }
     }
-    if (((s0 == 0 ? 1 : 0) & s3) == 0)
-        goto L_5fd0;
-    s0 = 0;
 
-L_5de8:
+    /*
+     * Seek distance: left at 0 only when the previous access already covered
+     * this request (s0 == 0 && cached); otherwise the head model computes it.
+     */
+    if (s0 != 0 || s3 == 0)
+        s0 = umd9660_sub_6b38(lbn, (u32)g_umd9660.unk147C, &zone);
+    else
+        s0 = 0;
+
+    /*
+     * Stamp the read-start time.  If a previous read is still open, fold its
+     * elapsed interval into the timing model before overwriting the anchor.
+     */
     t = sceKernelGetSystemTimeWide();
     timeLo = (s32)(u32)t;
     timeHi = (s32)(u32)((u64)t >> 32);
@@ -2284,50 +2296,67 @@ L_5de8:
         s32 prevHi = g_umd9660.unk1494;
         g_umd9660.unk1488 = timeLo;
         g_umd9660.unk148C = timeHi;
-        if ((prevLo | prevHi) != 0)
-            goto L_5fa4;
+        if ((prevLo | prevHi) != 0) {
+            s32 borrow = ((u32)timeLo < (u32)prevLo) ? 1 : 0;
+            umd9660_sub_6dbc(timeLo - prevLo, (timeHi - prevHi) - borrow);
+        }
     }
     pos = (u32)g_umd9660.unk1388;
 
-L_5e28:
-    if (lbn == pos)
-        goto L_5f84;
-    if (lbn >= pos)
-        goto L_5e44;
-    if ((lbn >> 4) == (pos >> 4))
-        goto L_5f74;
-
-L_5e44:
-    if (s3 != 0)
-        goto L_5f60;
-    if (s5 != 0)
-        goto L_5f2c;
-    {
-        u32 a0v = (u32)g_umd9660.unk1388;
-        if (lbn < a0v) {
-            if ((lbn >> 4) == (a0v >> 4))
-                goto L_5f30;
-        } else if (a0v < lbn) {
-            if ((lbn & 0x0ffffff0u) == (a0v >> 4))
-                goto L_5f2c;
+    /*
+     * Choose the mechanical model (seek vs read-ahead) and its timing zone from
+     * how the requested LBA relates to the previous read position (pos).
+     */
+    if (lbn == pos) {
+        a3arg = 1;
+        useReadAhead = ((s3 | s5) != 0);
+    } else if (lbn < pos && (lbn >> 4) == (pos >> 4)) {
+        if ((s3 | s5) == 0) {
+            useReadAhead = 0;
+            a3arg = 3;
+        } else {
+            useReadAhead = 1;
+            a3arg = 1;
+        }
+    } else {
+        if (s3 != 0) {
+            useReadAhead = 1;
+            a3arg = 1;
+        } else if (s5 != 0) {
+            useReadAhead = 1;
+            a3arg = 2;
+        } else {
+            u32 a0v = (u32)g_umd9660.unk1388;
+            useReadAhead = 0;
+            a3arg = 3;
+            if (lbn < a0v) {
+                if ((lbn >> 4) == (a0v >> 4)) {
+                    useReadAhead = 1;
+                    a3arg = 2;
+                }
+            } else if (a0v < lbn) {
+                if ((lbn & 0x0ffffff0u) == (a0v >> 4)) {
+                    useReadAhead = 1;
+                    a3arg = 2;
+                }
+            }
         }
     }
-    goto L_5e90;
 
-L_5f84:
-    if ((s3 | s5) != 0)
-        goto L_5f60;
-    a3arg = 1;
-    goto L_5ea0;
+    /* Drive the chosen model, then advance the running read-end (s0). */
+    if (!useReadAhead) {
+        umd9660_sub_62b8(lbn, sectors, s0, a3arg, zone, flag);
+        s0 = (s32)(lbn + (u32)sectors);
+    } else {
+        umd9660_sub_6794(lbn, sectors, s0, a3arg, zone);
+        s0 = (s32)(lbn + (u32)sectors);
+        if (((s3 == 0 ? 1 : 0) & s5) != 0) {
+            s5 = s0 + 128;
+            g_umd9660.unk147C = s5;
+        }
+    }
 
-L_5e90:
-    a3arg = 3;
-
-L_5ea0:
-    umd9660_sub_62b8(lbn, sectors, s0, a3arg, zone, flag);
-    s0 = (s32)(lbn + (u32)sectors);
-
-L_5eac:
+    /* Record the new drive state and read-timing anchors. */
     t = sceKernelGetSystemTimeWide();
     timeLo = (s32)(u32)t;
     timeHi = (s32)(u32)((u64)t >> 32);
@@ -2342,49 +2371,6 @@ L_5eac:
     g_umd9660.unk1478 = flag;
     g_umd9660.unk147C = (s32)(s0 + g_umd9660.unk1D10);
     return s3;
-
-L_5f2c:
-L_5f30:
-    a3arg = 2;
-    goto L_5f3c;
-
-L_5f60:
-    a3arg = 1;
-
-L_5f3c:
-    umd9660_sub_6794(lbn, sectors, s0, a3arg, zone);
-    {
-        s32 cond = (s3 == 0 ? 1 : 0) & s5;
-        s0 = (s32)(lbn + (u32)sectors);
-        if (cond == 0)
-            goto L_5eac;
-    }
-    s5 = s0 + 128;
-    g_umd9660.unk147C = s5;
-    goto L_5eac;
-
-L_5f74:
-    if ((s3 | s5) == 0)
-        goto L_5e90;
-    goto L_5f60;
-
-L_5fa4:
-    {
-        s32 prevLo = g_umd9660.unk1490;
-        s32 prevHi = g_umd9660.unk1494;
-        s32 borrow = ((u32)timeLo < (u32)prevLo) ? 1 : 0;
-        umd9660_sub_6dbc(timeLo - prevLo, (timeHi - prevHi) - borrow);
-    }
-    pos = (u32)g_umd9660.unk1388;
-    goto L_5e28;
-
-L_5fd0:
-    s0 = umd9660_sub_6b38(lbn, (u32)g_umd9660.unk147C, &zone);
-    goto L_5de8;
-
-L_5fec:
-    s3 = (umd9660_sub_6c80(lbn, sectors, mode, flag, out0, out1) != 0);
-    goto L_5d94;
 }
 
 /*
