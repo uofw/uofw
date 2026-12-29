@@ -27,6 +27,10 @@ SCE_MODULE_INFO("sceUSB_Driver", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP
                                  | SCE_MODULE_ATTR_EXCLUSIVE_START, 1, 10);
 SCE_SDK_VERSION(SDK_VERSION);
 
+/* uOFW note: community USB headers call this PSP_USB_ERROR_BUS_DRIVER_NOT_STARTED;
+   value verified from the usb.prx disassembly. */
+#define SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED  0x80243007
+
 /*
  * The USB bus driver's global control block. A single instance lives in the
  * module's .data/.bss. Fields are named as they are identified; offsets that
@@ -96,6 +100,19 @@ static s32 sub_873c(void)
 s32 sceUsbGetState(void)
 {
     return g_ctrl.unkE8 | g_ctrl.unkEC | g_ctrl.unkF0;
+}
+
+// Subroutine sceUsbWaitCancel - Address 0x00002FC8 - Export 0x1C360735
+s32 sceUsbWaitCancel(void)
+{
+    s32 oldK1;
+
+    if (g_ctrl.started == 0)
+        return SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED;
+    oldK1 = pspShiftK1();
+    sceKernelCancelEventFlag(g_ctrl.evFlag, g_ctrl.unkE8 | g_ctrl.unkEC | g_ctrl.unkF0, NULL);
+    pspSetK1(oldK1);
+    return 0;
 }
 
 // Subroutine sceUsbbdAccessoryGetHostPowerStat - Address 0x00008A90 - Export 0x48CCE3C1
