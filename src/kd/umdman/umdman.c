@@ -50,6 +50,20 @@ static s32    g_umdActivated;           /* v0xA39C - "driver started" flag set b
 static SceUID g_dmaEvf;                  /* v0x00C0 - DMA handshake event flag id */
 static s32    g_dmaSel;                  /* v0x00E0 - current DMA operation selector */
 /*
+ * Worker-thread priority bookkeeping. umdman runs three kernel threads; the
+ * priority primitive (0x266580BB) changes all three together and caches each
+ * thread's previous priority so the set can be rolled back on failure. The
+ * thread ids and initial priorities are installed by the init path. The role
+ * names (task / callback / DVD) are inferred from the call sites and may be
+ * refined once the init path is recovered.
+ */
+static SceUID g_taskThreadId;            /* v0xA584 */
+static s32    g_taskThreadPrio;          /* v0xA58C - cached task-thread priority */
+static SceUID g_cbThreadId;              /* v0xA59C */
+static s32    g_cbThreadPrio;            /* v0xA5A0 - cached callback-thread priority */
+static SceUID g_dvdThreadId;             /* v0xA47C */
+static s32    g_dvdThreadPrio;           /* v0xA480 - cached DVD-thread priority */
+/*
  * SPK/MKI context block (v0x01C0) and the sel-9 candidate context (v0x824C),
  * modelled as word-indexed buffers because retail walks them by byte offset
  * through pointer arithmetic. The sizes span the retail .bss regions between
@@ -678,10 +692,85 @@ void sceUmdManStop(s32 mode)
     }
 }
 
-// 0x371c  0x266580bb  TODO: reverse
-s32 sceUmdMan_driver_266580BB(void)
+/*
+ * 0xdb68 - set the task thread's priority, caching the previous value. Returns
+ * the previous (cached) priority on success, or the error from the priority
+ * change. Kept out-of-line so the retail jal call sites are reproduced.
+ */
+static __attribute__((noinline)) s32 umdManSetTaskThreadPriority(s32 priority)
 {
-    return 0;
+    s32 oldPriority = g_taskThreadPrio;
+    s32 ret = sceKernelChangeThreadPriority(g_taskThreadId, priority);
+    if (ret < 0)
+        return ret;
+    g_taskThreadPrio = priority;
+    return oldPriority;
+}
+
+/*
+ * 0xe180 - set the callback thread's priority, caching the previous value.
+ * Same shape as umdManSetTaskThreadPriority.
+ */
+static __attribute__((noinline)) s32 umdManSetCbThreadPriority(s32 priority)
+{
+    s32 oldPriority = g_cbThreadPrio;
+    s32 ret = sceKernelChangeThreadPriority(g_cbThreadId, priority);
+    if (ret < 0)
+        return ret;
+    g_cbThreadPrio = priority;
+    return oldPriority;
+}
+
+/*
+ * 0xb3ec - set the DVD thread's priority, caching the previous value. Unlike
+ * the other two this is a no-op on non-DVD media: the cached priority is
+ * returned unchanged when the drive is not a DVD drive.
+ */
+static __attribute__((noinline)) s32 umdManSetDvdThreadPriority(s32 priority)
+{
+    s32 oldPriority = g_dvdThreadPrio;
+    s32 ret;
+
+    if (sceAtaIsDvdDrive() == 0)
+        return oldPriority;
+
+    ret = sceKernelChangeThreadPriority(g_dvdThreadId, priority);
+    if (ret < 0)
+        return ret;
+    g_dvdThreadPrio = priority;
+    return oldPriority;
+}
+
+/*
+ * 0x371c  0x266580BB - change all three worker threads' priorities as a unit:
+ * the task thread to the requested priority, the callback thread to
+ * priority + 1 and the DVD thread to priority - 1. If a later change fails the
+ * earlier ones are restored. Returns the task thread's previous priority on
+ * success, or the first error encountered.
+ */
+s32 sceUmdMan_driver_266580BB(s32 priority)
+{
+    s32 taskOldPriority;
+    s32 ret;
+
+    taskOldPriority = umdManSetTaskThreadPriority(priority);
+    if (taskOldPriority < 0)
+        return taskOldPriority;
+
+    ret = umdManSetCbThreadPriority(priority + 1);
+    if (ret < 0) {
+        umdManSetTaskThreadPriority(taskOldPriority);
+        return ret;
+    }
+
+    ret = umdManSetDvdThreadPriority(priority - 1);
+    if (ret < 0) {
+        umdManSetCbThreadPriority(taskOldPriority + 1);
+        umdManSetTaskThreadPriority(taskOldPriority);
+        return ret;
+    }
+
+    return taskOldPriority;
 }
 
 /*
