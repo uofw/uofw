@@ -733,21 +733,66 @@ static s32 umd9660_sub_6250(s32 arg)
 }
 
 /*
- * sub_4e7c / sub_5028: ISO9660 primary-volume-descriptor read and dual-layer
- * mount workers for the DVD-cache path (reached only through sub_6250). Still
- * stubbed — their bodies, and the leaf helpers they pull in (sub_5690 and the
- * USER_L1.IMG layout validators sub_57e4 / sub_5228 / sub_5adc / sub_5d40),
- * belong to the DVD-cache mount/dual-layer cluster reconstructed separately.
- * Kept non-inline so the callback's call structure matches retail.
+ * sub_4e7c: read the ISO9660 primary volume descriptor for the DVD-cache mount
+ * path into the shared descriptor buffer (dvdBuf1) and check its "CD001"
+ * standard identifier. The descriptor is sought first at LBN 16, then at LBN
+ * 256. When useDevctl is non-zero the sector is fetched with sceIoDevctl(dev,
+ * 0x1E380C0, cmd, 36, buf, 2048); otherwise it is read through the primary pool.
+ * Returns 0 once a sector has been read (the second read's identifier check is,
+ * as in retail, computed but discarded), the read error, or
+ * SCE_ERROR_ERRNO_INVALID_ARGUMENT for a NULL device or command.
  */
 static s32 umd9660_sub_4e7c(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl) __attribute__((noinline));
 static s32 umd9660_sub_4e7c(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl)
 {
-    (void)dev;
-    (void)cmd;
-    (void)useDevctl;
+    s32 ret;
+
+    if (dev == NULL || cmd == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    cmd->unk00 = 0;
+    cmd->flags = 240;
+    cmd->lbn = 16;
+    cmd->sectors = 1;
+    cmd->bytes = 2048;
+    cmd->bytesDup = 2048;
+    cmd->unk18 = 0;
+    cmd->unk1c = 0;
+    if (useDevctl != 0)
+        ret = sceIoDevctl(dev, 0x1E380C0, cmd, 36, g_umd9660.dvdBuf1, 2048);
+    else
+        ret = umd9660ReadSectors(umd9660GetPool(0), g_umd9660.dvdBuf1, 2048, cmd);
+    if (ret < 0)
+        return ret;
+    if (strncmp((char *)g_umd9660.dvdBuf1 + 1, "CD001", 5) == 0)
+        return 0;
+
+    cmd->unk00 = 0;
+    cmd->flags = 240;
+    cmd->lbn = 256;
+    cmd->sectors = 1;
+    cmd->bytes = 2048;
+    cmd->bytesDup = 2048;
+    cmd->unk18 = 0;
+    cmd->unk1c = 0;
+    if (useDevctl != 0)
+        ret = sceIoDevctl(dev, 0x1E380C0, cmd, 36, g_umd9660.dvdBuf1, 2048);
+    else
+        ret = umd9660ReadSectors(umd9660GetPool(0), g_umd9660.dvdBuf1, 2048, cmd);
+    if (ret < 0)
+        return ret;
+    (void)strncmp((char *)g_umd9660.dvdBuf1 + 1, "CD001", 5);
     return 0;
 }
+
+/*
+ * sub_5028: dual-layer mount worker for the DVD-cache path (reached only through
+ * sub_6250). Still stubbed — its body and the leaf helpers it pulls in (sub_5690
+ * and the USER_L1.IMG layout validators sub_57e4 / sub_5228 / sub_5adc /
+ * sub_5d40, with the retail 0x5134 block being its own continuation) belong to
+ * the DVD-cache dual-layer cluster reconstructed separately. Kept non-inline so
+ * the callback's call structure matches retail.
+ */
 static s32 umd9660_sub_5028(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl, s32 arg) __attribute__((noinline));
 static s32 umd9660_sub_5028(const char *dev, Umd9660ReadCmd *cmd, s32 useDevctl, s32 arg)
 {
