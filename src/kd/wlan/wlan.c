@@ -23,6 +23,8 @@
 #include <interruptman.h>
 #include <syscon.h>
 #include <sysmem_sysclib.h>
+#include <sysmem_sysevent.h>
+#include <dmacman.h>
 #include <net/psp_net_error.h>
 
 SCE_MODULE_INFO("sceWlan_Driver", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP
@@ -32,6 +34,8 @@ SCE_SDK_VERSION(SDK_VERSION);
 
 /* Kernel imports not declared in the public uOFW headers. */
 extern int sceKernelSendMbx(SceUID mbxId, void *msg);
+extern int sceKernelTerminateThread(SceUID thid);
+extern int sceKernelDeleteMbx(SceUID mbxid);
 
 /*
  * sceNetIfhandle_driver imports (external library, no uOFW module yet; linked
@@ -88,6 +92,12 @@ typedef struct {
 static WlanContext *g_wlanCtx;
 
 /*
+ * System-event handler for suspend/resume power management. Registered by
+ * module_start and torn down by module_stop.
+ */
+static SceSysEventHandler g_wlanSysEvent;
+
+/*
  * Wake-up configuration parameters (40-byte module global). Filled by
  * sceWlanSetWakeUp from the caller's parameter block; consumed by the
  * suspend/resume power path.
@@ -136,7 +146,7 @@ static void *wlanTryAllocateBuf(WlanContext *ctx, SceSize size)
 
 s32 module_start(SceSize args, void *argp);
 s32 module_stop(SceSize args, void *argp);
-s32 module_reboot_before(void *arg0, s32 arg1, s32 arg2, s32 arg3);
+s32 module_reboot_before(SceSize args, void *argp);
 
 s32 module_start(SceSize args, void *argp)
 {
@@ -344,15 +354,109 @@ s32 sceWlanDevGetStateGPIO(void *arg0)
     return 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Teardown helpers (internal; names inferred from behaviour).               */
+/* ------------------------------------------------------------------------- */
+
+/* Return a buffer to the context's packet-buffer pool. */
+static int wlanFreeBuffer(WlanContext *ctx, void *buf)
+{
+    return sceKernelFreeVpl(ctx->vpl, buf);
+}
+
+/* Destroy the context's packet-buffer pool. */
+static int wlanDeleteBufferPool(SceUID vpl)
+{
+    return sceKernelDeleteVpl(vpl);
+}
+
+/*
+ * Release a buffer chain anchored at the given 8-byte list head. The retail
+ * body is empty (the chain is always drained before teardown); it is retained
+ * for call-site fidelity and compiles away.
+ */
+static void wlanFreeBufferList(void *head)
+{
+    (void)head;
+}
+
+/*
+ * Destroy the low-level device object (hwDev) and free it back to the context
+ * pool. Deletes the device's event flags, semaphore, mailbox and DMA operation
+ * before releasing the object's own storage.
+ */
+static void wlanDestroyHwDev(void *hwDev)
+{
+    WlanContext *ctx;
+
+    if (hwDev == NULL)
+        return;
+
+    ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    sceKernelDeleteEventFlag(*(int *)((u8 *)hwDev + 0x10));
+    sceKernelDeleteSema(*(SceUID *)((u8 *)hwDev + 0x0C));
+    sceKernelDeleteEventFlag(*(int *)((u8 *)hwDev + 0xF4));
+    sceKernelDeleteMbx(*(SceUID *)((u8 *)hwDev + 0xF8));
+    sceKernelDmaOpFree(*(sceKernelDmaOperation **)((u8 *)hwDev + 0xE8));
+    wlanFreeBuffer(ctx, hwDev);
+}
+
+/*
+ * Tear the driver down: unregister the power event handler, stop the worker
+ * thread, destroy the hardware object and release every buffer, the device
+ * lock, the mailbox and the memory pool, then clear the global context.
+ * The module is CANT_STOP, so the return value is not meaningful.
+ */
 s32 module_stop(SceSize args, void *argp)
 {
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1;
+
     (void)args; (void)argp;
+
+    oldK1 = pspShiftK1();
+
+    if (ctx != NULL) {
+        SceUID vpl = ctx->vpl;   /* saved before ctx itself is freed */
+
+        sceKernelUnregisterSysEventHandler(&g_wlanSysEvent);
+
+        if (*(SceUID *)((u8 *)ctx + 0x168) > 0) {
+            u32 msg[9];
+
+            msg[2] = 0x80000005;   /* +0x08: worker "quit" command */
+            msg[6] = 2;            /* +0x18 */
+
+            if (*(SceUID *)((u8 *)ctx + 0x16C) > 0)
+                sceKernelTerminateThread(*(SceUID *)((u8 *)ctx + 0x16C));
+
+            sceKernelSendMbx(ctx->mbx, msg);
+            sceKernelWaitThreadEnd(*(SceUID *)((u8 *)ctx + 0x168), NULL);
+        }
+
+        if (ctx->hwDev != NULL)
+            wlanDestroyHwDev(ctx->hwDev);
+
+        wlanFreeBuffer(ctx, *(void **)((u8 *)ctx + 0x154));
+        wlanFreeBuffer(ctx, *(void **)((u8 *)ctx + 0x1C4));
+        wlanFreeBufferList((u8 *)ctx + 0x1B4);
+        wlanFreeBufferList((u8 *)ctx + 0x1BC);
+        wlanFreeBuffer(ctx, *(void **)((u8 *)ctx + 0x13C));
+        sceKernelDeleteSema(ctx->lock);
+        sceKernelDeleteMbx(ctx->mbx);
+        sceKernelFreeVpl(vpl, ctx);
+        wlanDeleteBufferPool(vpl);
+    }
+
+    g_wlanCtx = NULL;
+    pspSetK1(oldK1);
     return 0;
 }
 
-s32 module_reboot_before(void *arg0, s32 arg1, s32 arg2, s32 arg3)
+/* Reboot preparation: perform the normal teardown and report success. */
+s32 module_reboot_before(SceSize args, void *argp)
 {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3;
+    module_stop(args, argp);
     return 0;
 }
 
