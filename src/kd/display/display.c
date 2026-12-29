@@ -74,6 +74,7 @@ static s32 vblankSubIntrHandler(void);
 static s32 clearScreen(s32 mode, s32 bufferWidth, s32 framesLeft, s32 fadeStep);
 static s32 geBuildClearList(s32 texAddr, s32 fbAddr, s32 bufferWidth, s32 mode,
                             s32 width, s32 height, s32 color);
+static s32 geFinalize(void);
 static s32 displayInitCallback(void *data, s32 arg, void *opt);
 static s32 applyBacklightPwm(s32 level);
 s32 sceDisplayEnd(void);
@@ -134,6 +135,34 @@ static const u32 g_geClearTemplate[24] = {
     GE_CMD(SCE_GE_CMD_PRIM, 0x060010),   /* 0x54 draw 16 sprite vertices        */
     GE_CMD(SCE_GE_CMD_FINISH, 0),        /* 0x58 finish                         */
     GE_CMD(SCE_GE_CMD_END, 0)            /* 0x5C end                            */
+};
+
+/*
+ * GE "reset" display list used by geFinalize() when a new program takes over.
+ * Every command carries a zero argument, so it clears the framebuffer, texture
+ * and vertex state and draws nothing. Submitted verbatim - no slots are patched.
+ */
+static const u32 g_geFinalizeTemplate[20] = {
+    GE_CMD(SCE_GE_CMD_FBP, 0),
+    GE_CMD(SCE_GE_CMD_FBW, 0),
+    GE_CMD(SCE_GE_CMD_FPF, 0),
+    GE_CMD(SCE_GE_CMD_SCISSOR2, 0),
+    GE_CMD(SCE_GE_CMD_REGION2, 0),
+    GE_CMD(SCE_GE_CMD_TMODE, 0),
+    GE_CMD(SCE_GE_CMD_TBP0, 0),
+    GE_CMD(SCE_GE_CMD_TBW0, 0),
+    GE_CMD(SCE_GE_CMD_TSIZE0, 0),
+    GE_CMD(SCE_GE_CMD_TPF, 0),
+    GE_CMD(SCE_GE_CMD_TWRAP, 0),
+    GE_CMD(SCE_GE_CMD_TFUNC, 0),
+    GE_CMD(SCE_GE_CMD_TME, 0),
+    GE_CMD(SCE_GE_CMD_OFFSET, 0),
+    GE_CMD(SCE_GE_CMD_VTYPE, 0),
+    GE_CMD(SCE_GE_CMD_BASE, 0),
+    GE_CMD(SCE_GE_CMD_VADR, 0),
+    GE_CMD(SCE_GE_CMD_PRIM, 0),
+    GE_CMD(SCE_GE_CMD_FINISH, 0),
+    GE_CMD(SCE_GE_CMD_END, 0)
 };
 
 /* ------------------------------------------------------------------------- */
@@ -846,12 +875,62 @@ static s32 clearScreen(s32 mode, s32 bufferWidth, s32 framesLeft, s32 fadeStep)
     return SCE_ERROR_OK;
 }
 
-/* 0x00000B08 - init callback (EDRAM reset). */
+/*
+ * 0x00002FE0
+ *
+ * Flush the GE and submit the fixed "reset" list, so the GE is left in a clean
+ * state after a screen-clear fade and before another program takes the display.
+ */
+static s32 geFinalize(void)
+{
+    u32 *list = (u32 *)g_geClear.listBuf;
+    s32 i;
+
+    sceGeDrawSync(0);
+    for (i = 0; i < 20; i++)
+        list[i] = g_geFinalizeTemplate[i];
+    sceKernelDcacheWritebackRange((void *)g_geClear.listBuf, 80);
+    sceGeListEnQueue((void *)g_geClear.listBuf, NULL, -1, NULL);
+    sceGeDrawSync(0);
+    return SCE_ERROR_OK;
+}
+
+/*
+ * 0x00000B08
+ *
+ * Boot init callback. If a clear/fade is still running, ask it to stop, wait
+ * for it to finish and flush the GE. Then, unless this is a game eboot being
+ * launched (apitype 0x110..0x119, which keeps its framebuffer), wipe the whole
+ * of EDRAM so the next program starts from a clean display memory.
+ */
 static s32 displayInitCallback(void *data, s32 arg, void *opt)
 {
+    s32 apitype;
+    s32 hwSize;
+
     (void)data;
     (void)arg;
     (void)opt;
+
+    if (g_display.initState != 0) {
+        g_display.endRequested = 1;
+        while (g_display.initState == 1)
+            sceDisplayWaitVblankStart();
+        geFinalize();
+    }
+
+    apitype = sceKernelInitApitype();
+    if ((u32)(apitype - 0x110) < 10)
+        return SCE_ERROR_OK;
+
+    sceDisplay_driver_3E17FE8D(2, 0, 0, 3, 1);
+    sceDisplayWaitVblankStart();
+    sceGeEdramSetAddrTranslation(1024);
+    hwSize = sceGeEdramGetHwSize();
+    sceGeEdramSetSize(hwSize);
+    sceKernelMemset32((void *)sceGeEdramGetAddr(), 0, hwSize);
+    sceKernelDcacheWritebackAll();
+    sceGeEdramSetSize(0x200000);
     return SCE_ERROR_OK;
 }
 
