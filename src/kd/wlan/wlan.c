@@ -48,6 +48,7 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define SCE_WLAN_ERROR_INVALID_ID               0x80410D83  /* id value does not fit the field width */
 #define SCE_WLAN_ERROR_ALREADY_CONFIGURED       0x80410D88  /* one-shot parameter already set */
 #define SCE_WLAN_ERROR_INVALID_PARAM            0x80410003  /* null out-ptr / out-of-range value */
+#define SCE_WLAN_ERROR_WRONG_STATE              0x80410D16  /* device busy in a conflicting mode (flags & 0x3000) */
 
 /*
  * Wi-Fi device context. Field offsets are verified against the 6.60 retail
@@ -72,6 +73,13 @@ typedef struct {
 
 /* Global device-context pointer (retail: single relocated global). */
 static WlanContext *g_wlanCtx;
+
+/*
+ * Wake-up configuration parameters (40-byte module global). Filled by
+ * sceWlanSetWakeUp from the caller's parameter block; consumed by the
+ * suspend/resume power path.
+ */
+static u32 g_wakeUpParams[10];
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -181,10 +189,47 @@ s32 sceWlanGetEtherAddr(u8 *addr)
     return 0;
 }
 
-s32 sceWlanSetWakeUp(s32 arg0, s32 arg1, s32 arg2, s32 arg3)
+/*
+ * Configure the Wi-Fi wake-up parameters used when resuming from standby.
+ * The 40-byte parameter block is always cleared first; when enabling, the
+ * caller's block is copied in and the "wake-up armed" flag (ctx bit 0x4000)
+ * is set. Rejects reconfiguration while the device is in a conflicting mode
+ * (flags & 0x3000). Returns the updated context flags on success.
+ */
+s32 sceWlanSetWakeUp(s32 enable, const void *params)
 {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3;
-    return 0;
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+    const u32 *src;
+    s32 i;
+
+    if (!pspK1StaBufOk(params, sizeof g_wakeUpParams)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_POINTER;
+    }
+
+    for (i = 0; i < 10; i++)
+        g_wakeUpParams[i] = 0;
+
+    if (enable == 0) {
+        ctx->flags &= ~0x4000;
+        pspSetK1(oldK1);
+        return ctx->flags;
+    }
+
+    if ((ctx->flags & 0x3000) != 0) {
+        ctx->flags &= ~0x4000;
+        pspSetK1(oldK1);
+        return SCE_WLAN_ERROR_WRONG_STATE;
+    }
+
+    src = (const u32 *)params;
+    for (i = 0; i < 10; i++)
+        g_wakeUpParams[i] = src[i];
+    ctx->flags |= 0x4000;
+
+    pspSetK1(oldK1);
+    return ctx->flags;
 }
 
 s32 sceWlanSetHostDiscover(s32 arg0, s32 arg1, s32 arg2, s32 arg3)
@@ -944,7 +989,7 @@ s32 sceWlanDrv_driver_325F7172(u32 count, u32 base)
 s32 sceWlanDrv_driver_A9E6A56D(SceSize args, void *argp) __attribute__((alias("module_start")));
 s32 sceWlanDrv_driver_1C18F5FE(void) __attribute__((alias("sceWlanDevAttach")));
 s32 sceWlanDrv_driver_8DF43D4C(void) __attribute__((alias("sceWlanDevDetach")));
-s32 sceWlanDrv_driver_0CAB500F(s32, s32, s32, s32) __attribute__((alias("sceWlanSetWakeUp")));
+s32 sceWlanDrv_driver_0CAB500F(s32, const void *) __attribute__((alias("sceWlanSetWakeUp")));
 s32 sceWlanDrv_driver_58EDD140(s32, s32, s32, s32) __attribute__((alias("sceWlanSetHostDiscover")));
 s32 sceWlanDrv_driver_C4BCD411(s32, s32) __attribute__((alias("sceWlanDevSetGPIO")));
 s32 sceWlanDrv_driver_67645D5F(void *) __attribute__((alias("sceWlanDevGetStateGPIO")));
