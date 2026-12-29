@@ -2955,10 +2955,11 @@ s32 sceUmdManIsDvdDrive(void)
     return sceAtaIsDvdDrive();
 }
 
-// 0xc8a4  0x17f40d76  TODO: reverse
+/* 0xc8a4  0x17f40d76 - wait for the ATA bus to go idle, then soft-reset. */
 s32 sceUmdMan_driver_17F40D76(void)
 {
-    return 0;
+    sceAtaWaitBusBusyIE();
+    return sceAtaDoSoftResetBit();
 }
 
 /* 0xc8c8  0x1fe34641 - issue an ATA soft reset to the drive */
