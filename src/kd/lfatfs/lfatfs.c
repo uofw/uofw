@@ -1895,8 +1895,8 @@ static int lfatfsMakeShortName(const char *src, u8 *dst, int tildeNum, int flag)
     int len, i, dotPos = -1, kind = 1, k;
 
     memset(dst, ' ', 11);
-    if (flag == 0)
-        dst[11] = 0;
+    if (flag != 0)
+        dst[11] = 0;   /* flag != 0: also clear the attribute byte at dst[11] */
 
     for (len = 0; src[len] != '\0' && src[len] != '/'; len++)
         ;
@@ -1952,19 +1952,23 @@ static int lfatfsMakeShortName(const char *src, u8 *dst, int tildeNum, int flag)
         return (tildeNum < 2) ? kind : 0;
     if (tildeNum == 0)
         return 3;
-    /* build a "~<tildeNum>" disambiguation tail (used only by the create path) */
+    /* build a "~<tildeNum>" disambiguation tail (used only by the create path):
+       the "~<n>" is placed right after the significant 8.3 base characters,
+       truncating the base so the whole thing still ends within the 8-char field. */
     {
-        char tail[8];
+        char tail[12];
         int t = 0, n = tildeNum, j, base;
 
         do { tail[t++] = (char)('0' + n % 10); n /= 10; } while (n);
         base = 8 - (t + 1);
-        for (j = base; j < 8; j++)
+        if (base < 0)
+            return 0;                       /* number too large to fit */
+        for (j = 0; j < base; j++)
             if (dst[j] == ' ') { base = j; break; }
         dst[base] = '~';
         for (j = 0; j < t; j++)
             dst[base + 1 + j] = (u8)tail[t - 1 - j];
-        return 0;
+        return 3;
     }
 }
 
@@ -1986,7 +1990,7 @@ static int lfatfsWalkDir(SceIoIob *iob, u8 *outEntry, LfatfsUnit *unit,
 {
     LfatfsNode *node;
     u8   entry[32];
-    u8   shortName[11];
+    u8   shortName[12];
     int  ret, lfnCksum = -1, level;
 
     node = lfatfsAllocNode(unit, dirCluster);
@@ -2198,6 +2202,10 @@ static int lfatfsResolvePath(SceIoIob *iob, LfatfsNode **outNode, LfatfsUnit *un
     return 0;
 }
 
+/* 0x6d90 : O_CREAT handler, defined with the directory-write path below. */
+static int lfatfsCreateFile(SceIoIob *iob, const char *path, SceMode mode,
+                            LfatfsUnit *unit, u32 parentCluster);
+
 /*
  * 0x3ce4 : resolve path on the unit named by iob->i_unit and attach the node
  * to iob->i_private.  Honours the 8.3 attribute permission gates and rejects
@@ -2212,7 +2220,6 @@ static int lfatfsRealOpen(SceIoIob *iob, const char *path, int flags, SceMode mo
     u32  parentCluster = 0;
     int  idx, ret, attr, level;
 
-    (void)mode;
     idx = iob->i_unit;
     if (idx < 0 || idx >= fs->unitCount)
         return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
@@ -2226,8 +2233,7 @@ static int lfatfsRealOpen(SceIoIob *iob, const char *path, int flags, SceMode mo
             return ret;
         if (!(flags & 0x200 /*O_CREAT*/) || (s32)parentCluster < 0)
             return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
-        /* O_CREAT: file creation (retail 0x6d90) lands with the write path */
-        return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+        return lfatfsCreateFile(iob, path, mode, unit, parentCluster);
     }
 
     attr = node->dirEntry[0x0b];
@@ -2856,6 +2862,255 @@ static SceSSize lfatfsDrvWrite(SceIoIob *iob, const void *data, SceSize size)
     sceKernelUnlockMutex(g_mutex, 1);
     sceKernelPowerUnlockForUser(0);
     return ret;
+}
+
+/*
+ * 0x7a70 : fill the three UTF-16 name regions of one VFAT long-name directory
+ * entry (bytes 1-10, 14-25 and 28-31) from the slice of the name that belongs to
+ * this fragment. Fragments are stored in reverse order, so fragment chunkIdx
+ * holds the 13 characters starting at 13 * (totalChunks - chunkIdx - 1). The
+ * terminating NUL is written and any remaining positions are padded with 0xffff.
+ */
+static void lfatfsFillLfnName(u8 *entry, int chunkIdx, int totalChunks, const char *name)
+{
+    static const int region[3][2] = { { 1, 5 }, { 14, 6 }, { 28, 2 } };
+    int off = 13 * (totalChunks - chunkIdx - 1);
+    int rem = (int)strlen(name) + 1 - off;
+    const char *p = name + off;
+    int r, i;
+
+    for (r = 0; r < 3; r++) {
+        u8 *dst = entry + region[r][0];
+
+        for (i = 0; i < region[r][1]; i++) {
+            u16 c;
+
+            if (rem > 0) {
+                c = (u16)(u8)*p++;
+                rem--;
+            } else {
+                c = 0xffff;
+            }
+            dst[0] = (u8)c;
+            dst[1] = (u8)(c >> 8);
+            dst += 2;
+        }
+    }
+}
+
+/*
+ * 0x75d0 : find a free run of directory slots and write a new entry into it. The
+ * name is reduced to an 8.3 short name; a name that cannot be represented as a
+ * bare 8.3 name additionally gets VFAT long-name fragments, and a short name that
+ * would collide with an existing entry is disambiguated with a "~<n>" tail. The
+ * scan grows the directory (never the root) when it runs out of slots. On return
+ * the node is positioned just past the short entry that was written.
+ */
+static int lfatfsFindDirSlot(LfatfsNode *node, u32 parentCluster, u8 *entry,
+                             const char *basename)
+{
+    u8   lbuf[32];
+    int  ret, kind, run, chunks, need, i, cksum;
+
+    kind = lfatfsMakeShortName(basename, entry, 0, 0);
+    if (kind == 0)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    if (kind == 1) {
+        /* a bare 8.3 name needs a single free slot */
+        for (;;) {
+            ret = lfatfsReadReal(node, lbuf, 32, 1);
+            if (ret < 0)
+                return ret;
+            if (ret < 32) {
+                if (parentCluster == 0)
+                    return SCE_ERROR_ERRNO_DEVICE_NO_FREE_SPACE;
+                ret = lfatfsExtendChain(node, 1);
+                if (ret < 0)
+                    return ret;
+                continue;
+            }
+            if (lbuf[0] != 0xe5 && lbuf[0] != 0)
+                continue;
+            break;
+        }
+        node->position -= 32;
+        node->currentCluster = -1;
+        ret = lfatfsChainWalk(node, 1);
+        if (ret < 0)
+            return ret;
+        return lfatfsWriteData(node, entry, 32, 1);
+    }
+
+    if (kind == 3) {
+        /* resolve a "~<n>" short name that does not collide with the directory */
+        int tilde = 1;
+
+        for (;;) {
+            if (lfatfsMakeShortName(basename, entry, tilde, 0) == 0)
+                return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+            for (;;) {
+                ret = lfatfsReadReal(node, lbuf, 32, 1);
+                if (ret < 0)
+                    return ret;
+                if (ret < 32 || lbuf[0] == 0)
+                    goto unique;            /* reached the end: name is unique */
+                if (lbuf[0] == 0xe5 || (lbuf[11] & 0x08))
+                    continue;               /* deleted slot or volume label */
+                if (lfatfsNameMatch(entry, lbuf))
+                    break;                  /* collision: try the next number */
+            }
+            tilde++;
+        }
+    unique:
+        ;
+    }
+
+    /* kind 2 (or a resolved kind 3): write long-name fragments + the short entry */
+    node->currentCluster = (s32)node->startCluster;
+    node->clusterOff = 0;
+    node->position = 0;
+    chunks = ((int)strlen(basename) + 12) / 13;
+    need = chunks + 1;
+    run = 0;
+    for (;;) {
+        ret = lfatfsReadReal(node, lbuf, 32, 1);
+        if (ret < 0)
+            return ret;
+        if (ret < 32) {
+            if (parentCluster == 0)
+                return SCE_ERROR_ERRNO_DEVICE_NO_FREE_SPACE;
+            ret = lfatfsExtendChain(node, 1);
+            if (ret < 0)
+                return ret;
+            continue;
+        }
+        if (lbuf[0] != 0xe5 && lbuf[0] != 0) {
+            run = 0;
+            continue;
+        }
+        if (++run >= need)
+            break;
+    }
+    node->position -= (u32)need * 32;
+    node->currentCluster = -1;
+
+    bzero(lbuf, 32);
+    lbuf[11] = 0x0f;                            /* long-name attribute */
+    cksum = 0;
+    for (i = 0; i < 11; i++)
+        cksum = ((((cksum & 1) << 7) | (cksum >> 1)) + entry[i]) & 0xff;
+    lbuf[13] = (u8)cksum;
+    for (i = 0; i < chunks; i++) {
+        int seq = chunks - i;
+
+        lbuf[0] = (u8)((i == 0) ? (seq | 0x40) : seq);
+        lfatfsFillLfnName(lbuf, i, chunks, basename);
+        ret = lfatfsWriteData(node, lbuf, 32, 1);
+        if (ret < 0)
+            return ret;
+    }
+    ret = lfatfsChainWalk(node, 1);
+    if (ret < 0)
+        return ret;
+    return lfatfsWriteData(node, entry, 32, 1);
+}
+
+/*
+ * 0x6a74 : create a new directory entry for basename inside the directory whose
+ * first cluster is parentCluster (0 = root), seeded from the 32-byte template in
+ * entry. Opens a transient node on the parent directory, measures it (so the
+ * slot scan knows where it ends), writes the entry through lfatfsFindDirSlot and
+ * reports the on-disk location of the short entry that was written.
+ */
+static int lfatfsCreateDirEntry(LfatfsUnit *unit, u32 parentCluster, u8 *entry,
+                                u32 *outCluster, u32 *outOffset, const char *basename)
+{
+    LfatfsNode *node;
+    int ret;
+
+    node = lfatfsAllocNode(unit, parentCluster);
+    if (node == NULL)
+        return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+
+    if (node->startCluster == 0) {
+        node->fileSize = unit->rootEntCnt << 5;
+    } else if ((s32)((u32)node->startCluster | ~unit->fatType) < -10) {
+        int cl = (int)node->startCluster, clusters = 0;
+
+        do {
+            cl = lfatfsReadFatEntry(unit, cl);
+            clusters++;
+        } while ((s32)((u32)cl | ~unit->fatType) < -10);
+        node->fileSize = (u32)clusters * unit->clusterBytes;
+    } else {
+        node->fileSize = 0;
+    }
+
+    ret = lfatfsFindDirSlot(node, parentCluster, entry, basename);
+    if (ret >= 0) {
+        /* back up onto the short entry just written and report its location */
+        node->position -= 32;
+        if (parentCluster != 0)
+            node->clusterOff -= 32;
+        if (outCluster != NULL)
+            *outCluster = (parentCluster != 0) ? (u32)node->currentCluster : 0;
+        if (outOffset != NULL)
+            *outOffset = (parentCluster != 0) ? node->clusterOff : node->position;
+    }
+    lfatfsFreeNode(node);
+    return ret;
+}
+
+/*
+ * 0x6d90 : O_CREAT handler. Builds a fresh 32-byte directory entry (archive, and
+ * read-only when mode requests it; creation / access / write stamps from the
+ * clock), writes it into the parent directory through lfatfsCreateDirEntry, then
+ * opens a node on the new (empty) file and hands it back via iob->i_private.
+ */
+static int lfatfsCreateFile(SceIoIob *iob, const char *path, SceMode mode,
+                            LfatfsUnit *unit, u32 parentCluster)
+{
+    LfatfsNode *node;
+    const char *slash;
+    const char *base;
+    u8   entry[32];
+    u16  fatDate, fatTime;
+    u32  entryCluster = 0, entryOffset = 0;
+    int  ret;
+
+    ret = lfatfsCheckWritePerm(iob);
+    if (ret != 0)
+        return ret;
+
+    bzero(entry, 32);
+    slash = strrchr((char *)path, '/');
+    base = (slash != NULL) ? slash + 1 : path;
+    entry[0x0b] = (u8)((mode & 0x80) ? 0x21 : 0x20);   /* ARCHIVE (+ READ-ONLY) */
+
+    lfatfsFatNow(&fatDate, &fatTime);
+    entry[0x0d] = 0;                                   /* creation time, 10ms units */
+    entry[0x0e] = (u8)fatTime; entry[0x0f] = (u8)(fatTime >> 8);   /* creation time */
+    entry[0x10] = (u8)fatDate; entry[0x11] = (u8)(fatDate >> 8);   /* creation date */
+    entry[0x12] = (u8)fatDate; entry[0x13] = (u8)(fatDate >> 8);   /* last-access date */
+    entry[0x16] = (u8)fatTime; entry[0x17] = (u8)(fatTime >> 8);   /* write time */
+    entry[0x18] = (u8)fatDate; entry[0x19] = (u8)(fatDate >> 8);   /* write date */
+
+    ret = lfatfsCreateDirEntry(unit, parentCluster, entry,
+                               &entryCluster, &entryOffset, base);
+    if (ret < 0)
+        return ret;
+
+    node = lfatfsAllocNode(unit, 0);
+    if (node == NULL)
+        return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+
+    memcpy(node->dirEntry, entry, 32);
+    node->entryCluster = entryCluster;
+    node->entryOffset = entryOffset;
+    node->fileSize = 0;
+    iob->i_private = node;
+    return 0;
 }
 
 /*
