@@ -12,11 +12,8 @@
  * CONT_L0.IMG container images) and UMD_AUTH.DAT authentication are handled
  * here as well.
  *
- * Reverse engineered from the retail 6.60 module; reconstruction in progress.
- * Field offsets and call order are kept byte-accurate against the 6.60 layout;
- * functions not yet reversed are marked as such and will be filled in by
- * cluster (see NOTES-umd9660.md: C1 lifecycle and C2 driver-callback shells
- * done here; the ISO9660/sector-IO workers C3..C5 are pending).
+ * Reverse engineered from the retail 6.60 module. Field offsets and call order
+ * are kept byte-accurate against the 6.60 layout.
  */
 
 #include <common_imp.h>
@@ -391,8 +388,7 @@ static s32 umd9660CloseFile(SceIoIob *iob);           /* sub_4470 */
 
 /*
  * Workers reached from the lifecycle and driver-callback paths but belonging
- * to later clusters (ISO9660 mount / sector IO). Declared here and stubbed
- * below; they are replaced with their reversed bodies in clusters C3..C5.
+ * to the ISO9660-mount / sector-IO paths. Forward-declared here; defined below.
  */
 static void umd9660_sub_4204(void);
 static s32 umd9660_sub_4750(void);
@@ -410,7 +406,7 @@ static s32 umd9660_sub_5adc(const char *dev, s32 useDevctl);        /* @0x5adc: 
 static void umd9660_sub_5d40(s32 value);                            /* @0x5d40: set manager field 0x143c */
 static s32 umd9660_sub_59ec(void);
 static void umd9660_sub_6c2c(void);
-/* C3 read-ahead cache-directory and read-timing model (callees of sub_5d4c). */
+/* Read-ahead cache-directory and read-timing model (callees of sub_5d4c). */
 static s32 umd9660_sub_70b0(u32 start, u32 len, u32 *alignedStart, u32 *alignedEnd);
 static s32 umd9660_sub_70e8(u32 blockEnd, s32 ring);
 static int umd9660OpenFile(SceIoIob *iob, char *path, int flags, Umd9660Pool *unit);
@@ -421,7 +417,7 @@ static s32 umd9660ReadSectorsInner(Umd9660Pool *unit, void *buf, s32 bytes,
                                    Umd9660ReadCmd *cmd, s32 mode);                               /* sub_1ea0 */
 static s32 umd9660ReadWithCache(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660ReadCmd *cmd);   /* sub_1f4c */
 static s32 umd9660ReadExec(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode, s32 variant); /* sub_2124 */
-static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode);        /* ISO read engine, monster (C5b/C3) */
+static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode);        /* ISO read engine (@0x2184) */
 static s32 umd9660_sub_2c4c(void *buf, Umd9660ReadCmd *cmd, s32 result);   /* sub_2c4c: read-reassembly dispatcher */
 static s32 umd9660CacheIoThread(SceSize args, void *argp);                 /* sub_2fcc: SceUmd9660CacheIO worker */
 static s32 umd9660_sub_39b8(void);                                         /* sub_39b8: sample the read-head LBA */
@@ -567,9 +563,7 @@ static s32 umd9660CloseFile(SceIoIob *iob)
 }
 
 /* ------------------------------------------------------------------------- */
-/* TODO: reverse (clusters C3..C5). Placeholder bodies keep the lifecycle and */
-/* driver-callback call order intact while the ISO9660/sector-IO code is      */
-/* reconstructed.                                                             */
+/* ISO9660 mount / sector-IO workers, insert-eject callback and cache plumbing.*/
 /* ------------------------------------------------------------------------- */
 /*
  * sub_4b38: when the UMD cache driver is present (discChangeFlag latched to the
