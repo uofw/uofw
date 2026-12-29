@@ -73,7 +73,7 @@ static s32 vblankSetup(void);
 static s32 vblankSubIntrHandler(void);
 static s32 clearScreen(s32 mode, s32 arg1, s32 edramOffset, s32 color);
 static s32 displayInitCallback(void *data, s32 arg, void *opt);
-static void applyBacklightPwm(s32 level);
+static s32 applyBacklightPwm(s32 level);
 s32 sceDisplayEnd(void);
 s32 sceDisplay_driver_3E17FE8D(s32 slot, s32 topAddr, s32 bufferWidth, s32 pixelFormat, s32 sync);
 
@@ -718,10 +718,41 @@ static s32 displayInitCallback(void *data, s32 arg, void *opt)
     return SCE_ERROR_OK;
 }
 
-/* 0x000012A8 - push a brightness level to the backlight PWM. */
-static void applyBacklightPwm(s32 level)
+/*
+ * 0x000012A8
+ *
+ * Push a brightness level (0..100) to the backlight PWM. The duty is level/4
+ * (0..25), floored to 1 for any non-zero level, and inverted against 25 on
+ * panels whose PWM is active-low. The on/off transition is derived from the
+ * previously programmed level so the PWM channel is only started or stopped
+ * when the backlight actually turns on or off.
+ */
+static s32 applyBacklightPwm(s32 level)
 {
-    (void)level;
+    s32 duty;
+    s32 wasOn;
+
+    duty = level / 4;
+    if (duty == 0 && level != 0)
+        duty = 1;
+    if (g_display.hasPwmInfo != 0)
+        duty = 25 - duty;
+    duty &= 0xFFFF;
+
+    wasOn = g_display.lastBrightness;
+    g_display.lastBrightness = level;
+
+    if (wasOn == 0 && level != 0) {
+        scePwm_driver_94552DD4(0, g_display.pwmFreq, 25, duty);
+        g_display.pwmState = 2;
+    } else if (wasOn != 0 && level == 0) {
+        scePwm_driver_B99A9B50(1);
+        g_display.pwmState = 0;
+        scePwm_driver_B99A9B50(0);
+    } else {
+        scePwm_driver_14FB5CD9(0, 25, duty, duty);
+    }
+    return SCE_ERROR_OK;
 }
 
 /*
