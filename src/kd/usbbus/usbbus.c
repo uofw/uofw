@@ -51,6 +51,60 @@ struct UsbInterface {
 };
 
 /*
+ * Standard USB descriptors and the per-speed configuration block that a driver
+ * hands over. These match the pspsdk layout; like struct UsbInterface they
+ * belong in usbbus.h and are kept here until the header is completed. The bus
+ * driver validates them in sceUsbStart.
+ */
+struct DeviceDescriptor {
+    /* 0x00 */ u8  bLength;
+    /* 0x01 */ u8  bDescriptorType;
+    /* 0x02 */ u16 bcdUSB;
+    /* 0x04 */ u8  bDeviceClass;
+    /* 0x05 */ u8  bDeviceSubClass;
+    /* 0x06 */ u8  bDeviceProtocol;
+    /* 0x07 */ u8  bMaxPacketSize;
+    /* 0x08 */ u16 idVendor;
+    /* 0x0A */ u16 idProduct;
+    /* 0x0C */ u16 bcdDevice;
+    /* 0x0E */ u8  iManufacturer;
+    /* 0x0F */ u8  iProduct;
+    /* 0x10 */ u8  iSerialNumber;
+    /* 0x11 */ u8  bNumConfigurations;
+};
+
+struct ConfigDescriptor {
+    /* 0x00 */ u8  bLength;
+    /* 0x01 */ u8  bDescriptorType;
+    /* 0x02 */ u16 wTotalLength;
+    /* 0x04 */ u8  bNumInterfaces;
+    /* 0x05 */ u8  bConfigurationValue;
+    /* 0x06 */ u8  iConfiguration;
+    /* 0x07 */ u8  bmAttributes;
+    /* 0x08 */ u8  bMaxPower;
+};
+
+struct EndpointDescriptor {
+    /* 0x00 */ u8  bLength;
+    /* 0x01 */ u8  bDescriptorType;
+    /* 0x02 */ u8  bEndpointAddress;
+    /* 0x03 */ u8  bmAttributes;
+    /* 0x04 */ u16 wMaxPacketSize;
+    /* 0x06 */ u8  bInterval;
+};
+
+/* A driver's confp / confp_hi point to one of these (pspsdk UsbConfiguration).
+   The endpoint descriptors it points at are spaced 16 bytes apart. */
+struct UsbConfiguration {
+    /* 0x00 */ struct ConfigDescriptor *confDesc;
+    /* 0x04 */ struct UsbInterfaces *interfaces;
+    /* 0x08 */ struct InterfaceDescriptor *infp;
+    /* 0x0C */ struct EndpointDescriptor *endp;
+};
+
+#define USB_ENDPOINT_DESC_STRIDE  16
+
+/*
  * The USB bus driver's global control block. A single instance lives in the
  * module's .data/.bss. Fields are named as they are identified; offsets that
  * are not yet understood are kept as reserved padding so that every known
@@ -622,6 +676,195 @@ int sceUsbStop(const char *name, u32 size, void *args)
                     g_ctrl.totalEndpoints -= found->endpoints - 1;
                     g_ctrl.totalInterfaces -= found->intp->numInterfaces;
                     ret = 0;
+                }
+            }
+        }
+    }
+
+    sceKernelSignalSema(g_ctrl.sema, 1);
+    pspSetK1(oldK1);
+    return ret;
+}
+
+/*
+ * Range-check a single descriptor field value against the USB limits that
+ * apply to its type at the given speed (speed 2 selects the high-speed
+ * limits). Returns 0 when the value is acceptable and non-zero otherwise.
+ * The leading argument carries the endpoint address at the call sites but is
+ * not used here. (retail sub_8668)
+ *
+ *   type 0  device bMaxPacketSize   : HS  64          FS  8 / 16 / 32 / 64
+ *   type 1  (reserved sizes)        : HS  < 1025      FS  < 1024
+ *   type 2  bulk wMaxPacketSize     : HS  512         FS  8 / 16 / 32 / 64
+ *   type 3  wMaxPacketSize          : HS  < 1025      FS  < 65
+ */
+static int usbCheckDescValue(int endpoint __attribute__((unused)), int type,
+                             int value, int speed) __attribute__((noinline));
+static int usbCheckDescValue(int endpoint __attribute__((unused)), int type,
+                             int value, int speed)
+{
+    int highSpeed = (speed == 2);
+
+    switch (type) {
+    case 0:
+        if (highSpeed)
+            return (value == 64) ? 0 : -1;
+        break;
+    case 1:
+        return (value < (highSpeed ? 1025 : 1024)) ? 0 : -1;
+    case 2:
+        if (highSpeed)
+            return (value == 512) ? 0 : -1;
+        break;
+    case 3:
+        return (value < (highSpeed ? 1025 : 65)) ? 0 : -1;
+    default:
+        return -1;
+    }
+
+    /* type 0 or 2 at full speed */
+    if (value == 8 || value == 16 || value == 32 || value == 64)
+        return 0;
+    return -1;
+}
+
+/*
+ * Validate one speed's descriptor tree (device descriptor plus configuration:
+ * config descriptor, interface list, and the 16-byte-spaced endpoint
+ * descriptors). Returns 0 when the tree is consistent and -1 otherwise.
+ * Called once for full speed and once for high speed by the descriptor
+ * validator below.
+ */
+static int usbValidateDescTree(const struct DeviceDescriptor *dev,
+                               const struct UsbConfiguration *cfg, int speed)
+{
+    const struct EndpointDescriptor *ep;
+    int i;
+
+    if (dev == NULL || cfg == NULL)
+        return -1;
+    if (usbCheckDescValue(0, 0, dev->bMaxPacketSize, speed) != 0)
+        return -1;
+    if (cfg->confDesc == NULL || cfg->interfaces == NULL)
+        return -1;
+    for (i = 0; i < cfg->confDesc->bNumInterfaces; i++) {
+        if (cfg->interfaces[i].num >= 3)
+            return -1;
+    }
+    if (cfg->infp == NULL)
+        return -1;
+
+    ep = cfg->endp;
+    if (ep != NULL && ep->bLength != 0) {
+        for (;;) {
+            if (usbCheckDescValue(ep->bEndpointAddress & 0xf,
+                                  ep->bmAttributes & 0x3,
+                                  ep->wMaxPacketSize, speed) != 0)
+                return -1;
+            ep = (const struct EndpointDescriptor *)
+                     ((const u8 *)ep + USB_ENDPOINT_DESC_STRIDE);
+            if (ep->bLength == 0)
+                break;
+        }
+    }
+    return 0;
+}
+
+/*
+ * Validate a driver's full-speed descriptor tree and, when the full-speed
+ * device reports USB 2.0 or later and a high-speed tree is supplied, the
+ * high-speed tree too. Returns 0 when the driver's descriptors are acceptable
+ * and -1 otherwise. (retail sub_8440)
+ */
+static int usbValidateDescriptors(struct UsbDriver *drv) __attribute__((noinline));
+static int usbValidateDescriptors(struct UsbDriver *drv)
+{
+    if (usbValidateDescTree(drv->devp, drv->confp, 1) < 0)
+        return -1;
+
+    if (drv->devp_hi == NULL)
+        return (drv->confp_hi == NULL) ? 0 : -1;
+    if (drv->confp_hi == NULL)
+        return -1;
+    if (((const struct DeviceDescriptor *)drv->devp)->bcdUSB < 512)
+        return 0;
+
+    return usbValidateDescTree(drv->devp_hi, drv->confp_hi, 2);
+}
+
+// Subroutine sceUsbStart - Address 0x000078B4 - Export 0xAE5DE6AF
+int sceUsbStart(const char *name, u32 size, void *args)
+{
+    s32 oldK1;
+    struct UsbDriver *prev;
+    struct UsbDriver *found;
+    int ret;
+
+    if (name == NULL)
+        return SCE_ERROR_INVALID_POINTER;
+
+    oldK1 = pspShiftK1();
+    if (sceKernelIsIntrContext()) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_ILLEGAL_CONTEXT;
+    }
+    if (!pspK1PtrOk(name) || !pspK1PtrOk(name + strlen(name))
+        || !pspK1DynBufOk(args, size)) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_POINTER;
+    }
+
+    ret = sceKernelWaitSema(g_ctrl.sema, 1, NULL);
+    if (ret < 0) {
+        pspSetK1(oldK1);
+        return ret;
+    }
+
+    if (strncmp(name, "USBBusDriver", 12) == 0) {
+        if (g_ctrl.started == 1) {
+            ret = SCE_ERROR_USB_ALREADY_DONE;
+        } else {
+            ret = g_ctrl.busStartFunc(size, args);
+            if (ret >= 0) {
+                g_ctrl.started = 1;
+                ret = 0;
+            }
+        }
+    } else if (g_ctrl.started == 0) {
+        ret = SCE_ERROR_USB_BUS_DRIVER_NOT_STARTED;
+    } else if (g_ctrl.unkE8 == 512) {
+        ret = SCE_ERROR_USB_DRIVER_IS_SYSTEM;
+    } else {
+        const char *drvName = usbRemapGpsDebugName(name);
+
+        if (drvName == NULL) {
+            ret = 0;
+        } else {
+            found = usbFindDriverPrev(g_ctrl.driverList, &prev, drvName);
+            if (found == NULL) {
+                if (usbFindDriver(g_ctrl.sysDriverList, drvName) != NULL)
+                    ret = SCE_ERROR_USB_ALREADY_DONE;
+                else
+                    ret = SCE_ERROR_USB_DRIVER_NOT_FOUND;
+            } else {
+                ret = found->start_func(size, args);
+                if (ret >= 0) {
+                    if (usbValidateDescriptors(found) < 0) {
+                        found->stop_func(0, NULL);
+                        ret = SCE_ERROR_USB_INVALID_ARGUMENT;
+                    } else {
+                        if (prev == NULL)
+                            g_ctrl.driverList = found->link;
+                        else
+                            prev->link = found->link;
+                        if (usbAppendDriver(g_ctrl.sysDriverList, found) == NULL)
+                            g_ctrl.sysDriverList = found;
+                        if (found->intp->interfaceNumber < 0)
+                            found->intp->interfaceNumber = -1;
+                        g_ctrl.totalInterfaces += found->intp->numInterfaces;
+                        g_ctrl.totalEndpoints += found->endpoints - 1;
+                        ret = 0;
+                    }
                 }
             }
         }
