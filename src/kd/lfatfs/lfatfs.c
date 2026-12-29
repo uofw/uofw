@@ -2206,6 +2206,12 @@ static int lfatfsResolvePath(SceIoIob *iob, LfatfsNode **outNode, LfatfsUnit *un
 static int lfatfsCreateFile(SceIoIob *iob, const char *path, SceMode mode,
                             LfatfsUnit *unit, u32 parentCluster);
 
+/* 0x60ac : free a cluster chain (O_TRUNC), defined with the write path below. */
+static int lfatfsTruncate(LfatfsUnit *unit, int startCluster);
+
+/* 0x6fd4 : write a node's directory entry back, defined with the write path below. */
+static int lfatfsNodeFlush(LfatfsNode *node, int cluster);
+
 /*
  * 0x3ce4 : resolve path on the unit named by iob->i_unit and attach the node
  * to iob->i_private.  Honours the 8.3 attribute permission gates and rejects
@@ -2260,9 +2266,14 @@ static int lfatfsRealOpen(SceIoIob *iob, const char *path, int flags, SceMode mo
             return SCE_ERROR_ERRNO_READ_ONLY;
         }
         if (flags & 0x400 /*O_TRUNC*/) {
-            /* truncation (retail 0x60ac/0x6fd4) lands with the write path */
-            lfatfsFreeNode(node);
-            return SCE_ERROR_ERRNO_READ_ONLY;
+            /* release the whole chain and reset the entry to an empty file */
+            lfatfsTruncate(unit, (int)node->startCluster);
+            node->currentCluster = 0;
+            node->startCluster = 0;
+            node->fileSize = 0;
+            ret = lfatfsNodeFlush(node, 0);
+            if (ret < 0)
+                return ret;         /* retail leaves the node allocated here */
         }
         if (flags & 0x100 /*O_APPEND*/) {
             node->position = node->fileSize;
@@ -2270,9 +2281,14 @@ static int lfatfsRealOpen(SceIoIob *iob, const char *path, int flags, SceMode mo
         }
         ret = lfatfsFlushUnit(unit);
         if (ret < 0) { lfatfsFreeNode(node); return ret; }
-        /* a pending directory-entry write-back (unit->unk58) is committed here
-           by the write path (retail 0x2afc); it is never pending on a volume
-           that has only been read. */
+        if (unit->unk58 != 0) {
+            /* commit the pending directory-entry sector (retail 0x2afc) */
+            u32 info[2];
+
+            info[0] = (u32)unit->unk5c;
+            info[1] = unit->unk60;
+            lfatfsWriteRange(unit, (int)(unit->unk58 << unit->sectorShift) + 488, info, 8);
+        }
     }
 
     if (flags & 0x800 /*O_EXCL*/) {
@@ -2307,7 +2323,26 @@ static s32 lfatfsOpenWorker(void *argp)
 static int lfatfsRealClose(SceIoIob *iob)
 {
     LfatfsNode *node = (LfatfsNode *)iob->i_private;
+    LfatfsUnit *unit;
+    int ret;
 
+    if (node->reserved50 != 0) {        /* dirty: flush FAT and the directory entry */
+        unit = node->unit;
+        ret = lfatfsFlushUnit(unit);
+        if (ret < 0)
+            return ret;                 /* retail leaves the node allocated here */
+        if (unit->unk58 != 0) {
+            /* commit the pending directory-entry sector (retail 0x2afc) */
+            u32 info[2];
+
+            info[0] = (u32)unit->unk5c;
+            info[1] = unit->unk60;
+            lfatfsWriteRange(unit, (int)(unit->unk58 << unit->sectorShift) + 488, info, 8);
+        }
+        ret = lfatfsNodeFlush(node, -1);
+        if (ret < 0)
+            return ret;
+    }
     lfatfsFreeNode(node);
     return 0;
 }
@@ -2485,6 +2520,32 @@ static int lfatfsFreeCluster(LfatfsUnit *unit, int cluster)
     if (unit->unk5c != -1)
         unit->unk5c++;
     return ret;
+}
+
+/*
+ * 0x60ac : free a whole cluster chain, starting at startCluster. Walks the FAT
+ * links, clearing each entry to 0, and stops at the end-of-chain / bad-link
+ * marker. A start of 0 or an already-invalid cluster frees nothing. Returns 0,
+ * or the first failing lfatfsFreeCluster error.
+ */
+static int lfatfsTruncate(LfatfsUnit *unit, int startCluster)
+{
+    int cl = startCluster, next, ret;
+
+    if (startCluster == 0)
+        return 0;
+    if ((s32)((u32)startCluster | ~unit->fatType) >= -10)
+        return 0;                   /* not a valid data cluster */
+
+    for (;;) {
+        next = lfatfsReadFatEntry(unit, cl);
+        ret = lfatfsFreeCluster(unit, cl);
+        if (ret < 0)
+            return ret;
+        if ((s32)((u32)next | ~unit->fatType) >= -10)
+            return 0;               /* reached end-of-chain / bad link */
+        cl = next;
+    }
 }
 
 /*
