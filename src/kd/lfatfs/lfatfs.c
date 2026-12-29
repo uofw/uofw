@@ -3576,7 +3576,146 @@ static int lfatfsDrvGetstat(SceIoIob *iob, char *path, SceIoStat *stat)
     sceKernelPowerUnlockForUser(0);
     return ret;
 }
-static int lfatfsDrvChstat(SceIoIob *iob, char *path, SceIoStat *stat, u32 bits) { (void)iob; (void)path; (void)stat; (void)bits; return 0; }
+/*
+ * Pack a ScePspDateTime into the FAT date (always) and, when timeOut is given,
+ * the FAT time. Each field is range-checked first: an out-of-range day or month
+ * becomes 1 and an out-of-range year becomes 1980, while an out-of-range time
+ * part becomes 0. This is the inverse of lfatfsFatToDateTime.
+ */
+static void lfatfsDateTimeToFat(const ScePspDateTime *dt, u8 *dateOut, u8 *timeOut)
+{
+    u32 year  = ((u32)(dt->year - 1980) < 128) ? dt->year   : 1980;
+    u32 month = ((u32)(dt->month - 1) < 12)    ? dt->month  : 1;
+    u32 day   = ((u32)(dt->day - 1) < 31)      ? dt->day    : 1;
+    u32 hour  = (dt->hour < 24)                ? dt->hour   : 0;
+    u32 minute= (dt->minute < 60)              ? dt->minute : 0;
+    u32 second= (dt->second < 60)              ? dt->second : 0;
+    u32 date  = ((year - 1980) << 9) | ((month << 5) & 0x1e0) | (day & 0x1f);
+
+    dateOut[0] = (u8)date;
+    dateOut[1] = (u8)(date >> 8);
+    if (timeOut != NULL) {
+        u32 time = (hour << 11) | ((minute << 5) & 0x7f0) | ((second >> 1) & 0x1f);
+
+        timeOut[0] = (u8)time;
+        timeOut[1] = (u8)(time >> 8);
+    }
+}
+
+/* argument block for the Chstat request run on the extended kernel stack */
+typedef struct {
+    SceIoIob   *iob;        /* +0x00 */
+    const char *path;       /* +0x04 */
+    SceIoStat  *stat;       /* +0x08 */
+    u32         bits;       /* +0x0c */
+} LfatfsChstatArg;
+
+/*
+ * 0x50a0 : apply the requested stat changes to the on-disk directory entry. The
+ * selected members of *stat (bits: 1 mode, 2 attributes, 8 creation time,
+ * 0x10 access date, 0x20 write time) are merged into the entry, which is read,
+ * modified, and written back. A chstat on the volume root is a silent no-op.
+ */
+static int lfatfsRealChstat(SceIoIob *iob, const char *path, SceIoStat *stat, u32 bits)
+{
+    LfatfsFs   *fs = &g_lfatfsFs;
+    LfatfsUnit *unit;
+    LfatfsNode *node = NULL;
+    u8  entry[32];
+    int idx, ret, level;
+
+    if (stat == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    idx = iob->i_unit;
+    if (idx < 0 || idx >= fs->unitCount)
+        return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+    unit = &fs->units[idx];
+    if (!(unit->flags & 1))
+        return SCE_ERROR_KERNEL_NO_SUCH_DEVICE;
+
+    ret = lfatfsResolvePath(iob, &node, unit, path, NULL);
+    if (ret < 0)
+        return ret;
+
+    /* a chstat on the volume root directory is accepted but changes nothing */
+    if ((node->dirEntry[0x0b] & 0x10) && node->startCluster == 0) {
+        lfatfsFreeNode(node);
+        return 0;
+    }
+
+    ret = lfatfsReadData(unit, (int)node->entryCluster, (int)node->entryOffset, entry, 32);
+    if (ret < 0) {
+        lfatfsFreeNode(node);
+        return ret;
+    }
+
+    if (bits & 1) {                                 /* mode -> read-only attribute bit */
+        entry[0x0b] &= (u8)~1;
+        if (!(stat->st_mode & 0x80))
+            entry[0x0b] |= 1;
+    }
+    if (bits & 2) {                                 /* file attribute bits */
+        if (entry[0x0b] & 0x6) {                    /* system/hidden entry: privileged only */
+            level = sceIoGetIobUserLevel(iob);
+            if (level != 4 && level != 8)
+                return SCE_ERROR_ERRNO_NO_PERM;     /* node intentionally not freed (matches retail) */
+        }
+        entry[0x0b] = (u8)((entry[0x0b] & 0xd8) | ((u8)stat->st_attr & 0x27));
+    }
+    if (bits & 8) {                                 /* creation time */
+        lfatfsDateTimeToFat(&stat->st_ctime, &entry[16], &entry[14]);
+        entry[13] = (stat->st_ctime.microsecond <= 999999)
+                  ? (u8)(stat->st_ctime.microsecond / 10000) : 0;
+    }
+    if (bits & 0x10)                                /* access date */
+        lfatfsDateTimeToFat(&stat->st_atime, &entry[18], NULL);
+    if (bits & 0x20)                                /* write date and time */
+        lfatfsDateTimeToFat(&stat->st_mtime, &entry[24], &entry[22]);
+
+    ret = lfatfsWriteDataInner(unit, (int)node->entryCluster, (int)node->entryOffset, entry, 32);
+    if (ret < 0) {
+        lfatfsFreeNode(node);
+        return ret;
+    }
+    lfatfsFreeNode(node);
+    return 0;
+}
+
+/* 0x34dc : unpack the Chstat request and run it on the extended kernel stack */
+static s32 lfatfsChstatWorker(void *argp)
+{
+    LfatfsChstatArg *arg = (LfatfsChstatArg *)argp;
+
+    return lfatfsRealChstat(arg->iob, arg->path, arg->stat, arg->bits);
+}
+
+/*
+ * 0x2428 : the chstat device op. Checks the caller's write permission, then
+ * takes the power lock and driver mutex and applies the change on an extended
+ * kernel stack.
+ */
+static int lfatfsDrvChstat(SceIoIob *iob, char *path, SceIoStat *stat, u32 bits)
+{
+    LfatfsChstatArg arg;
+    int ret;
+
+    ret = lfatfsCheckWritePerm(iob);
+    if (ret != 0)
+        return ret;
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    arg.iob = iob;
+    arg.path = path;
+    arg.stat = stat;
+    arg.bits = bits;
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsChstatWorker, &arg);
+    lfatfsFlush();
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
 /* 0x2518 : rename is not supported by the flashfat filesystem. */
 static int lfatfsDrvRename(SceIoIob *iob, const char *oldName, const char *newName) { (void)iob; (void)oldName; (void)newName; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
 /* 0x2524 : chdir is not supported by the flashfat filesystem. */
