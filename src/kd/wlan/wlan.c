@@ -20,6 +20,7 @@
 #include <common_imp.h>
 #include <threadman_kernel.h>
 #include <idstorage.h>
+#include <interruptman.h>
 #include <sysmem_sysclib.h>
 #include <net/psp_net_error.h>
 
@@ -43,6 +44,7 @@ SCE_SDK_VERSION(SDK_VERSION);
 #define SCE_WLAN_ERROR_NO_ETHER_ADDR            0x80410D0E  /* cached MAC not valid yet */
 #define SCE_WLAN_ERROR_NOT_IN_GAMEMODE          0x80410D14  /* not in the GameMode-active state */
 #define SCE_WLAN_ERROR_IN_GAMEMODE              0x80410D82  /* op needs the non-GameMode state */
+#define SCE_WLAN_ERROR_INVALID_PARAM            0x80410003  /* null out-ptr / out-of-range value */
 
 /*
  * Wi-Fi device context. Field offsets are verified against the 6.60 retail
@@ -676,21 +678,144 @@ s32 sceWlanDrv_driver_EDD207B1(s32 arg0)
     return 0;
 }
 
-s32 sceWlanDrv_driver_2519EAA7(s32 arg0)
+/*
+ * GameMode discover/send throttle state. sceWlanDrv_driver_2519EAA7 draws from a
+ * GFSR(521,32) pool and gates on wall-clock seconds so a caller is granted a
+ * "send now" token only occasionally and then held open for a base window. The
+ * pool and the count/base parameters are seeded elsewhere; while count is 0 (not
+ * seeded) the generator is inert and always denies.
+ */
+static u32 g_gpThrottleCount;       /* module data +0x150: GFSR range / modulus  */
+static u32 g_gpThrottleBase;        /* module data +0x154: window length (seconds) */
+static u32 g_gpThrottleUntilA;      /* module data +0x15C: open-token deadline    */
+static u32 g_gpThrottleNextB;       /* module data +0x160: earliest next draw      */
+static u32 g_gpThrottleOpen;        /* module data +0x164: a token is currently open */
+static u32 g_gpPool[521];           /* module data +0x168: GFSR state              */
+static u32 g_gpPoolIdx;             /* module data +0x98C: GFSR read cursor         */
+static u32 g_gpSeeded;              /* module data +0x158: pool-seeded-once flag    */
+
+/*
+ * Seed the GFSR(521,32) pool: build 17 words bit-by-bit from the top bit of an
+ * LCG (x = x*0x5D588B65 + 1), expand to 521 words with the twist recurrence
+ * table[i] = (table[i-17]<<23) ^ (table[i-16]>>9) ^ table[i-1], then warm up with
+ * three full scramble passes. Leaves the read cursor at the last slot.
+ */
+static void gpPoolSeed(u32 seed)
 {
-    (void)arg0;
+    u32 word = 0;
+    s32 i, j;
+
+    for (i = 0; i < 17; i++) {
+        for (j = 0; j < 32; j++) {
+            seed = seed * 0x5D588B65u + 1;
+            word = (word >> 1) | (seed & 0x80000000u);
+        }
+        g_gpPool[i] = word;
+    }
+
+    g_gpPool[16] = (g_gpPool[16] << 23) ^ (g_gpPool[0] >> 9) ^ g_gpPool[15];
+    for (i = 17; i < 521; i++)
+        g_gpPool[i] = (g_gpPool[i - 17] << 23) ^ (g_gpPool[i - 16] >> 9) ^ g_gpPool[i - 1];
+
+    for (j = 0; j < 3; j++) {
+        for (i = 0; i < 32; i++)
+            g_gpPool[i] ^= g_gpPool[i + 489];
+        for (i = 0; i < 489; i++)
+            g_gpPool[i + 32] ^= g_gpPool[i];
+    }
+
+    g_gpPoolIdx = 520;
+}
+
+s32 sceWlanDrv_driver_2519EAA7(void)
+{
+    u32 sec, flags, idx, rnd;
+    s32 granted = 0;
+
+    if (g_gpThrottleCount == 0)
+        return 0;
+
+    /* wall-clock seconds = systime_us * 0x431BDE83 >> 32 >> 18 */
+    sec = (u32)(((u64)sceKernelGetSystemTimeLow() * 0x431BDE83u) >> 32) >> 18;
+    flags = sceKernelCpuSuspendIntr();
+
+    if (g_gpThrottleOpen == 1) {
+        if (sec < g_gpThrottleUntilA) {
+            granted = 1;
+            goto out;
+        }
+        g_gpThrottleUntilA = 0;
+        g_gpThrottleOpen = 0;
+    }
+
+    if (sec >= g_gpThrottleNextB) {
+        idx = g_gpPoolIdx + 1;
+        g_gpPoolIdx = idx;
+        if (idx >= 521) {
+            s32 i;
+
+            for (i = 0; i < 32; i++)
+                g_gpPool[i] ^= g_gpPool[i + 489];
+            for (i = 0; i < 489; i++)
+                g_gpPool[i + 32] ^= g_gpPool[i];
+            g_gpPoolIdx = 0;
+        }
+
+        idx = g_gpPoolIdx;
+        rnd = (u32)(((u64)g_gpPool[idx] * 0xC7FFFFFDu) >> 32) >> 25;
+        if (rnd < g_gpThrottleCount) {
+            g_gpThrottleOpen = 1;
+            g_gpThrottleUntilA = sec + g_gpThrottleBase;
+            granted = 1;
+        }
+        g_gpThrottleNextB = sec + g_gpThrottleBase;
+    }
+
+out:
+    sceKernelCpuResumeIntr(flags);
+    return granted;
+}
+
+/*
+ * Read back the GameMode send-throttle parameters configured by 325F7172.
+ * Kernel-only (no K1 guard). Rejects null out-pointers.
+ */
+s32 sceWlanDrv_driver_B6A9700D(u32 *outCount, u32 *outBase)
+{
+    if (outCount == NULL || outBase == NULL)
+        return SCE_WLAN_ERROR_INVALID_PARAM;
+
+    *outCount = g_gpThrottleCount;
+    *outBase = g_gpThrottleBase;
     return 0;
 }
 
-s32 sceWlanDrv_driver_B6A9700D(s32 arg0)
+/*
+ * Configure the GameMode send-throttle: a modulus (count, must be < 101) and a
+ * window length in seconds (base). The GFSR pool is lazily seeded from the system
+ * clock on the first call. The live parameter swap and the deadline reset run
+ * with interrupts disabled. Kernel-only.
+ */
+s32 sceWlanDrv_driver_325F7172(u32 count, u32 base)
 {
-    (void)arg0;
-    return 0;
-}
+    s32 flags;
 
-s32 sceWlanDrv_driver_325F7172(s32 arg0)
-{
-    (void)arg0;
+    if (count >= 101)
+        return SCE_WLAN_ERROR_INVALID_PARAM;
+
+    if (g_gpSeeded == 0) {
+        g_gpSeeded = 1;
+        gpPoolSeed(sceKernelGetSystemTimeLow());
+    }
+
+    flags = sceKernelCpuSuspendIntr();
+    g_gpThrottleCount = count;
+    g_gpThrottleBase = base;
+    g_gpThrottleUntilA = 0;
+    g_gpThrottleNextB = 0;
+    sceKernelCpuResumeIntr(flags);
+    g_gpThrottleOpen = 0;
+
     return 0;
 }
 
