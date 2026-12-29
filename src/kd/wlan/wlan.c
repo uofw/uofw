@@ -372,10 +372,57 @@ s32 sceWlanGPSend(s32 chan, void *data, u32 size)
     return ret;
 }
 
-s32 sceWlanGPRecv(s32 arg0, s32 arg1, s32 arg2, s32 arg3)
+s32 sceWlanDrv_driver_2519EAA7(void);
+
+/*
+ * Worker behind sceWlanGPRecv. In the GameMode-active state, and only when the
+ * channel is below hwDev->maxChan (0x54A) and the buffer fits hwDev->maxLen
+ * (0x54C), consult the send-throttle generator: while a token is open the call
+ * is skipped (returns 0, nothing received), otherwise the device receive method
+ * at hwDev+0xD8 is invoked as method(hwDev, chan, buf, size, outLen). The method
+ * takes its fifth argument in $t0 and its result is discarded.
+ */
+static s32 wlanGPRecvLocked(WlanContext *ctx, s32 chan, void *buf, u32 size, void *outLen)
 {
-    (void)arg0; (void)arg1; (void)arg2; (void)arg3;
-    return 0;
+    u8 *hw;
+    s32 ret;
+
+    wlanLock(ctx);
+    hw = (u8 *)ctx->hwDev;
+
+    if ((ctx->flags & 0x3800) != 0x800) {
+        ret = SCE_WLAN_ERROR_NOT_IN_GAMEMODE;
+    } else if ((u32)chan >= (u32)(s32)*(const s16 *)(hw + 0x54A)
+               || (u32)(s32)*(const s16 *)(hw + 0x54C) < size) {
+        ret = SCE_NET_WLAN_ERROR_INVALID_ARG;
+    } else if (sceWlanDrv_driver_2519EAA7() > 0) {
+        ret = 0;
+    } else {
+        s32 (*method)(void *, s32, void *, u32, void *) =
+            *(s32 (**)(void *, s32, void *, u32, void *))(hw + 0xD8);
+
+        ret = 0;
+        if (method != NULL)
+            method(hw, chan, buf, size, outLen);
+    }
+
+    wlanUnlock(ctx);
+    return ret;
+}
+
+s32 sceWlanGPRecv(s32 chan, void *buf, u32 size, void *outLen)
+{
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+    s32 ret;
+
+    if (!pspK1DynBufOk(buf, size) || !pspK1PtrOk(outLen))
+        ret = SCE_NET_WLAN_ERROR_INVALID_ARG;
+    else
+        ret = wlanGPRecvLocked(ctx, chan, buf, size, outLen);
+
+    pspSetK1(oldK1);
+    return ret;
 }
 
 s32 sceWlanGPRegisterCallback(SceUID cbId)
@@ -837,7 +884,7 @@ s32 sceWlanDrv_driver_7C0EC2A9(void) __attribute__((alias("sceWlanDevIsGameMode"
 s32 sceWlanDrv_driver_ED79DCD4(void *) __attribute__((alias("sceWlanGPPrevEstablishActive")));
 s32 sceWlanDrv_driver_60A078E9(void *, void *) __attribute__((alias("sceWlanDrv_lib_6D5C839E")));
 s32 sceWlanDrv_driver_EEC2F8AB(s32, void *, u32) __attribute__((alias("sceWlanGPSend")));
-s32 sceWlanDrv_driver_04DBA413(s32, s32, s32, s32) __attribute__((alias("sceWlanGPRecv")));
+s32 sceWlanDrv_driver_04DBA413(s32, void *, u32, void *) __attribute__((alias("sceWlanGPRecv")));
 s32 sceWlanDrv_driver_02E66C38(SceUID) __attribute__((alias("sceWlanGPRegisterCallback")));
 s32 sceWlanDrv_driver_54764A18(void) __attribute__((alias("sceWlanGPUnRegisterCallback")));
 s32 sceWlanDrv_driver_5E3A5AD3(const void *) __attribute__((alias("sceWlanDrv_lib_81579D36")));
