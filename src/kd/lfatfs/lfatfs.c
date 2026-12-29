@@ -2466,18 +2466,18 @@ static int lfatfsWriteFatEntry(LfatfsUnit *unit, int cluster, int value)
 }
 
 /*
- * 0x6020 : set the FAT entry for cluster to value and keep the free-cluster
- * accounting in step - lower the allocation cursor to a just-touched cluster
- * and bump the cached free count. Used by the chain-free and
- * allocation-rollback paths.
+ * 0x6020 : free a cluster - clear its FAT entry to 0 - and keep the free-cluster
+ * accounting in step: lower the allocation cursor to the just-freed cluster and
+ * bump the cached free count. Used by the chain-free and allocation-rollback
+ * paths. (The retail routine hard-wires the written value to 0.)
  */
-static int lfatfsSetFatTracked(LfatfsUnit *unit, int cluster, int value)
+static int lfatfsFreeCluster(LfatfsUnit *unit, int cluster)
 {
     int ret;
 
     if (cluster < 2 || cluster >= (int)unit->maxCluster)
         return SCE_ERROR_ERRNO_IO_ERROR;
-    ret = lfatfsWriteFatEntry(unit, cluster, value);
+    ret = lfatfsWriteFatEntry(unit, cluster, 0);
     if (ret < 0)
         return ret;
     if ((u32)cluster < unit->unk60)
@@ -2615,13 +2615,13 @@ static int lfatfsExtendChain(LfatfsNode *node, int dirFlag)
     if (dirFlag) {
         ret = lfatfsWriteDataInner(unit, newCluster, 0, NULL, (int)unit->clusterBytes);
         if (ret < 0) {
-            lfatfsSetFatTracked(unit, newCluster, 0);
+            lfatfsFreeCluster(unit, newCluster);
             return ret;
         }
     }
     ret = lfatfsWriteFatEntry(unit, node->currentCluster, newCluster);
     if (ret < 0) {
-        lfatfsSetFatTracked(unit, newCluster, newCluster);
+        lfatfsFreeCluster(unit, newCluster);
         return ret;
     }
     if (dirFlag)
