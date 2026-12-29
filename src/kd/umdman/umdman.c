@@ -23,6 +23,8 @@
 #include <syscon.h>
 #include <clockgen.h>
 #include <lowio_gpio.h>
+#include <lowio_ddr.h>
+#include <sysmem_utils_kernel.h>
 #include <ata.h>
 #include <umdman.h>
 
@@ -42,6 +44,11 @@ static SceUID g_umdManMutex;            /* v0xA594 - driver mutex, lock count 1 
 static s32    g_queuedTasks;            /* v0xA580 - bitmap of queued task types */
 static s32   *g_umdDev;                 /* v0xA4A0 - device object pointer */
 static s32    g_cmdTimerExpired;        /* v0xA3A4 - command-timeout alarm fired flag */
+static s32    g_dmaAlarmFired;          /* v0xA3A0 - DMA transfer-timeout alarm fired flag */
+static SceUID g_dmaEvf;                  /* v0x00C0 - DMA handshake event flag id */
+static s32    g_dmaSel;                  /* v0x00E0 - current DMA operation selector */
+static s32    g_dmaSel9CtxA;             /* v0x01C0 - DMA sel-9 (alloc) context A (TODO) */
+static s32    g_dmaSel9CtxB;             /* v0x824C - DMA sel-9 (alloc) context B (TODO) */
 static s32    g_bootFrom;               /* v0xA25C - BootFrom media kind (from init) */
 static s32    g_errorStatus;            /* v0x91C8 - last error status word */
 
@@ -107,6 +114,12 @@ extern s32 sceAtaGetErrorCodeFromReqSense(void);   /* 0x61368F99 */
 extern s32 sceAtaGetByteLimitCount(s32 count);                       /* 0x137694B8 */
 extern s32 sceAtaWaitBusBusyIE(void);                                 /* 0x2F7BE141 */
 extern s32 sceAtaDoSoftResetBit(void);                                /* 0xEE230A74 */
+extern s32 sceAtaGetIntrFlag(void);                                   /* 0x24AD2A7A */
+extern s32 sceAtaAhbEnableIntr(s32 arg);                              /* 0xBE6261DA */
+
+/* Forward declaration: exported below (0x2CE918B1), used by the DMA engine. */
+s32 sceUmdManGetCommandTimerFlag(void);
+s32 sceUmdManGetReadyFlag(void);
 
 /* sceSysreg_driver: the ATA bus clock is gated around each command. */
 extern s32 sceSysregAtaBusClockEnable(void);                          /* 0x16909002 */
@@ -400,7 +413,9 @@ s32 sceUmdManGetFmtVersion(void)
 }
 
 // 0x2478  0xfb74b6e9  TODO: reverse
-s32 sceUmdManSPKGetMKI(void)
+/* noinline: umdManBuildReadDesc() (mode 8) consumes the returned MKI buffer
+ * pointer dynamically; keep the call until the body is reconstructed. */
+s32 __attribute__((noinline)) sceUmdManSPKGetMKI(void)
 {
     return 0;
 }
@@ -714,10 +729,641 @@ s32 sceUmdExecInquiryCmd(void *drive, void *cdb, void *buf)
     return ret;
 }
 
-// 0x58d0  0xe3716915  TODO: reverse
-s32 sceUmdExecRead10Cmd(void)
+/* ======================================================================
+ * UMD DMA / MediaEngine "read engine" (retail DMA controller @ 0xBDF00000).
+ * WIP (reversed bottom-up): the pure MMIO leaves and the DMA transfer-timer
+ * alarm cluster are in place; the descriptor builder, state machines, op
+ * dispatcher and Read10/ReadMKI entries are still being added. Do NOT build
+ * with -Werror until the subtree is complete (callers of these statics land
+ * with Read10), see NOTES-umdman.md "ATOMIC Read10 COMMIT" for the plan.
+ * ====================================================================== */
+
+/* 0x9a78 - alarm handler for the DMA transfer timer: flags that it fired. */
+static SceUInt umdManDmaAlarmHandler(void *common)
 {
+    (void)common;
+    g_dmaAlarmFired = 1;
     return 0;
+}
+
+/* 0x97d0 - arm the DMA transfer-timeout alarm, clearing the "fired" flag. */
+static SceUID umdManDmaSetAlarm(SceUInt usec)
+{
+    g_dmaAlarmFired = 0;
+    return sceKernelSetAlarm(usec, umdManDmaAlarmHandler, NULL);
+}
+
+/* 0x9768 - cancel the DMA transfer-timeout alarm, clearing the "fired" flag. */
+static s32 umdManDmaCancelAlarm(SceUID alarmId)
+{
+    g_dmaAlarmFired = 0;
+    return sceKernelCancelAlarm(alarmId);
+}
+
+/* 0x97fc - read the DMA transfer-timeout "fired" flag. */
+static __attribute__((noinline)) s32 umdManDmaGetAlarmFlag(void)
+{
+    return g_dmaAlarmFired;
+}
+
+/* 0x0918 - snapshot the DMA descriptor-engine state register (0xBDF00020). */
+static __attribute__((noinline)) void umdManDmaSnapshotState(u32 *out)
+{
+    pspSync();
+    *out = *(volatile u32 *)0xBDF00020;
+    pspSync();
+}
+
+/* 0x2708 - set/clear the DMA run-enable bit (0xBDF00094). */
+static __attribute__((noinline)) void umdManDmaSetRun(s32 enable)
+{
+    pspSync();
+    *(volatile u32 *)0xBDF00094 = enable & 1;
+    pspSync();
+}
+
+/* 0x1ed0 - OR bits into the DMA control register (0xBDF00028). */
+static __attribute__((noinline)) void umdManDmaOrCtrl(u32 bits)
+{
+    pspSync();
+    *(volatile u32 *)0xBDF00028 |= bits;
+    pspSync();
+}
+
+/* 0x05dc - is the DMA channel still busy? (bit 0 of 0xBDF0001C) */
+static __attribute__((noinline)) s32 umdManDmaBusy(void)
+{
+    u32 v;
+    pspSync();
+    v = *(volatile u32 *)0xBDF0001C;
+    pspSync();
+    return v & 1;
+}
+
+/* 0x0318 - read the DMA completion status (0xBDF00030) into *out and map the
+ * status code to a driver error (0 = success / idle). */
+static __attribute__((noinline)) s32 umdManDmaCheckStatus(u32 *out)
+{
+    u32 status;
+
+    if (out == NULL)
+        return 0x80010016;
+
+    pspSync();
+    status = *(volatile u32 *)0xBDF00030;
+    *out = status;
+
+    if (status == 0)
+        return 0;
+    if (status == 1)
+        return 0x80211023;
+    if ((status >= 2 && status <= 8) || status == 0xA)
+        return 0x80211021;
+    if (status == 9 || status == 0xB)
+        return 0xC0212006;
+    if (status == 12 || status == 13)
+        return 0x80211022;
+    return 0;
+}
+
+/* 0x0b88 - program the four scatter/gather descriptors into the DMA
+ * controller (0xBDF00040..0x5C, address fields masked to the 29-bit physical
+ * range) and trigger a transfer of 'len' bytes (0xBDF00090). The descriptor
+ * block holds four addresses at +0..+12 and four sizes at +16..+28. */
+static __attribute__((noinline)) s32 umdManDmaProgram(s32 len, const u32 *desc)
+{
+    u32 addr0 = desc[0], addr1 = desc[1], addr2 = desc[2], addr3 = desc[3];
+    u32 size0 = desc[4], size1 = desc[5], size2 = desc[6], size3 = desc[7];
+
+    pspSync();
+    *(volatile u32 *)0xBDF00040 = addr0 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00044 = size0;
+    *(volatile u32 *)0xBDF00048 = addr1 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF0004C = size1;
+    *(volatile u32 *)0xBDF00050 = addr2 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00054 = size2;
+    *(volatile u32 *)0xBDF00058 = addr3 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF0005C = size3;
+    pspSync();
+    pspSync();
+    *(volatile u32 *)0xBDF00090 = len;
+    pspSync();
+    return 0;
+}
+
+/* 0x04cc - re-enable the ATA bus clock and, when the engine is running with
+ * the relevant status bits set, drain the busy latch (0xBDF00014 bit 0) before
+ * releasing it. Returns 0x80211016 if the engine is already busy. */
+static __attribute__((noinline)) s32 umdManDmaReset(void)
+{
+    u32 reg14, reg1c, reg10;
+
+    sceSysregAtaBusClockEnable();
+    pspSync();
+    reg14 = *(volatile u32 *)0xBDF00014;
+    reg1c = *(volatile u32 *)0xBDF0001C;
+    reg10 = *(volatile u32 *)0xBDF00010;
+    if ((reg1c & 1) != 0 && (reg10 & 0xA) != 0) {
+        if (reg14 != 0) {
+            pspSync();
+            return 0x80211016;
+        }
+        for (;;) {
+            *(volatile u32 *)0xBDF00014 |= 1;
+            if (*(volatile u32 *)0xBDF00014 == 0)
+                break;
+            sceKernelDelayThread(100);
+        }
+        sceAta_driver_A52D77C0(0);
+    }
+    pspSync();
+    return 0;
+}
+
+/* 0x03a8 - issue the DMA operation 'sel': enable the interrupt sources, arm
+ * the transfer-timeout alarm, then spin until the channel is no longer busy
+ * (polling the command-timer flag to bail out on timeout). On success latch
+ * the selector into 0xBDF00010 (with the 0x100 start bit). */
+static __attribute__((noinline)) s32 umdManDmaIssue(s32 sel)
+{
+    SceUID alarmId;
+
+    sel &= 0xF;
+    if (sel == 0 || sel >= 13)
+        return 0x80211006;
+    if ((sceAtaGetIntrFlag() & 2) != 0 && sel == 10)
+        return 0x80211006;
+
+    umdManDmaOrCtrl(0xE0073);
+    alarmId = umdManDmaSetAlarm(0x7270E00);
+    while (umdManDmaBusy() == 1) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            sceKernelClearEventFlag(g_dmaEvf, 0xFFFFF80F);
+            umdManDmaCancelAlarm(alarmId);
+            return 0x80211007;
+        }
+        sceKernelDelayThread(80);
+    }
+    umdManDmaCancelAlarm(alarmId);
+    sceKernelClearEventFlag(g_dmaEvf, 0xFFFFF80F);
+    pspSync();
+    g_dmaSel = sel;
+    *(volatile u32 *)0xBDF00010 = sel | 0x100;
+    pspSync();
+    return 0;
+}
+
+/* 0x2a70 - wait for the DMA operation 'sel' to complete. Selector picks a
+ * strategy (jump table): a blocking event-flag wait, a fixed 3s-timeout wait,
+ * or (sel 8/10, the bulk transfers) a transfer-length-scaled overall timeout
+ * with a 1s inner poll loop that also watches the hard-timeout alarm and the
+ * drive-door bit. Returns the mapped completion status, or an error. */
+static s32 umdManDmaStateWait(s32 sel, s32 arg)
+{
+    u32 state;
+    u32 outBits;
+    SceUInt timeout;
+    u32 status;
+    SceUID alarmId;
+    u32 len;
+    SceUInt alarmUsec;
+    s32 ret;
+
+    (void)arg;
+    umdManDmaSnapshotState(&state);
+    if ((u32)sel >= 13)
+        return 0;
+
+    switch (sel) {
+    case 1:
+        sceKernelWaitEventFlag(g_dmaEvf, 1072, 1, &outBits, NULL);
+        break;
+
+    case 8:
+    case 10:
+        if (sel == 8) {
+            alarmUsec = 30000000;
+        } else {
+            len = *(volatile u32 *)0xBDF00090;
+            if (len < 8192)
+                alarmUsec = 30000000;
+            else if (len <= 0xFFFF)
+                alarmUsec = 60000000;
+            else if (len <= 0x1FFFF)
+                alarmUsec = 90000000;
+            else if (len <= 0x3FFFF)
+                alarmUsec = 120000000;
+            else if (len <= 0x7FFFF)
+                alarmUsec = 150000000;
+            else
+                alarmUsec = 180000000;
+        }
+        alarmId = umdManDmaSetAlarm(alarmUsec);
+        for (;;) {
+            timeout = 1000000;
+            if (umdManDmaGetAlarmFlag() == 1) {
+                umdManDmaReset();
+                return 0x80010074;
+            }
+            ret = sceKernelWaitEventFlag(g_dmaEvf, 1072, 1, &outBits, &timeout);
+            if ((outBits & 0x420) != 0) {
+                umdManDmaCancelAlarm(alarmId);
+                return 0x80211020;
+            }
+            if (ret == 0) {
+                umdManDmaCancelAlarm(alarmId);
+                break;
+            }
+            if (ret != (s32)0x800201A8)
+                continue;
+            if ((*(volatile u8 *)0xBD70000E & 1) == 0)
+                continue;
+            umdManDmaCancelAlarm(alarmId);
+            return 0x8021100F;
+        }
+        break;
+
+    case 0:
+    case 11:
+        return 0;
+
+    default:   /* 2,3,4,5,6,7,9,12 */
+        timeout = 3000000;
+        if (sceKernelWaitEventFlag(g_dmaEvf, 1072, 1, &outBits, &timeout) != 0)
+            return 0x802110B1;
+        break;
+    }
+
+    return umdManDmaCheckStatus(&status);
+}
+
+/* 0x0578 - run the DMA wait for 'sel' into *out, then re-enable the AHB
+ * interrupt sources. On success the final controller status is read back
+ * into *out; on error the raw wait result is returned. */
+static s32 umdManDmaWait(s32 sel, u32 *out, s32 arg)
+{
+    s32 r;
+
+    *out = 0;
+    r = umdManDmaStateWait(sel, arg);
+    if (r != 0) {
+        sceAtaAhbEnableIntr(0x1330000);
+        return r;
+    }
+    umdManDmaCheckStatus(out);
+    sceAtaAhbEnableIntr(0x1330000);
+    return 0;
+}
+
+/* 0x06c8 - program descriptor bank 2 (0xBDF00060..0x8C): six (address, size)
+ * pairs, addresses masked to the 29-bit physical range. */
+static __attribute__((noinline)) s32
+umdManDmaProgramBank2(u32 a0, u32 sz0, u32 a1, u32 sz1, u32 a2, u32 sz2,
+                      u32 a3, u32 sz3, u32 a4, u32 sz4, u32 a5, u32 sz5)
+{
+    pspSync();
+    *(volatile u32 *)0xBDF00060 = a0 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00064 = sz0;
+    *(volatile u32 *)0xBDF00068 = a1 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF0006C = sz1;
+    *(volatile u32 *)0xBDF00070 = a2 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00074 = sz2;
+    *(volatile u32 *)0xBDF00078 = a3 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF0007C = sz3;
+    *(volatile u32 *)0xBDF00080 = a4 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00084 = sz4;
+    *(volatile u32 *)0xBDF00088 = a5 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF0008C = sz5;
+    pspSync();
+    return 0;
+}
+
+/* 0x17bc / 0x17c4 / 0x17cc - DMA dispatch hooks for the control selectors.
+ * Retail leaves these as no-ops (placeholders); kept as distinct calls. */
+static __attribute__((noinline)) s32 umdManDmaHook0(void) { return 0; }
+static __attribute__((noinline)) s32 umdManDmaHook1(const void *desc) { (void)desc; return 0; }
+static __attribute__((noinline)) s32 umdManDmaHook2(s32 len, const void *desc) { (void)len; (void)desc; return 0; }
+
+/* 0x0a78 - selector 1 mover: program descriptor bank 2 from the first six
+ * (address, size) pairs, then descriptor bank 1 (0xBDF00040..0x5C) from the
+ * next four pairs. 'd' is the 20-word descriptor block (addresses at word
+ * indices 0-5 & 12-15, sizes at 6-11 & 16-19). */
+static __attribute__((noinline)) s32 umdManDmaMoveSel1(const u32 *d)
+{
+    umdManDmaProgramBank2(d[0], d[6], d[1], d[7], d[2], d[8],
+                          d[3], d[9], d[4], d[10], d[5], d[11]);
+    pspSync();
+    *(volatile u32 *)0xBDF00040 = d[12] & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00044 = d[16];
+    *(volatile u32 *)0xBDF00048 = d[13] & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF0004C = d[17];
+    *(volatile u32 *)0xBDF00050 = d[14] & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00054 = d[18];
+    *(volatile u32 *)0xBDF00058 = d[15] & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF0005C = d[19];
+    pspSync();
+    return 0;
+}
+
+/* 0x0c5c - selector 9 mover tail: program descriptor bank 2 only. */
+static __attribute__((noinline)) s32 umdManDmaMoveSel9(const u32 *d)
+{
+    umdManDmaProgramBank2(d[0], d[6], d[1], d[7], d[2], d[8],
+                          d[3], d[9], d[4], d[10], d[5], d[11]);
+    return 0;
+}
+
+/* 0x0cbc - selector 8 mover: program descriptor bank 1 and trigger a transfer
+ * of 'len' bytes (identical to the selector-10 programmer). */
+static __attribute__((noinline)) s32 umdManDmaProgram8(s32 len, const u32 *desc)
+{
+    u32 addr0 = desc[0], addr1 = desc[1], addr2 = desc[2], addr3 = desc[3];
+    u32 size0 = desc[4], size1 = desc[5], size2 = desc[6], size3 = desc[7];
+
+    pspSync();
+    *(volatile u32 *)0xBDF00040 = addr0 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00044 = size0;
+    *(volatile u32 *)0xBDF00048 = addr1 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF0004C = size1;
+    *(volatile u32 *)0xBDF00050 = addr2 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00054 = size2;
+    *(volatile u32 *)0xBDF00058 = addr3 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF0005C = size3;
+    pspSync();
+    pspSync();
+    *(volatile u32 *)0xBDF00090 = len;
+    pspSync();
+    return 0;
+}
+
+/* 0x0d90 - selectors 4/5 mover: program descriptor bank 1 without triggering. */
+static __attribute__((noinline)) s32 umdManDmaMoveSel45(const u32 *desc)
+{
+    u32 addr0 = desc[0], addr1 = desc[1], addr2 = desc[2], addr3 = desc[3];
+    u32 size0 = desc[4], size1 = desc[5], size2 = desc[6], size3 = desc[7];
+
+    pspSync();
+    *(volatile u32 *)0xBDF00040 = addr0 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00044 = size0;
+    *(volatile u32 *)0xBDF00048 = addr1 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF0004C = size1;
+    *(volatile u32 *)0xBDF00050 = addr2 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00054 = size2;
+    *(volatile u32 *)0xBDF00058 = addr3 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF0005C = size3;
+    pspSync();
+    return 0;
+}
+
+/* 0x0e48 - selector 9 (media-allocation DMA path). TODO: reverse; this pulls
+ * in the allocation subsystem (sub_2478/sub_a724/...) that is still stubbed.
+ * Kept as a stub so the selector-9 dispatch structure matches retail. */
+static __attribute__((noinline)) s32
+umdManDmaSel9Prepare(void *ctxA, void *ctxB, const u32 *desc)
+{
+    (void)ctxA;
+    (void)ctxB;
+    (void)desc;
+    return 0;
+}
+
+/* 0x0938 - DMA operation dispatcher: route selector 'sel' to its descriptor
+ * programmer / mover. 'len' feeds the triggering selectors, 'desc' is the
+ * descriptor block. Selector 10 (Read) programs bank 1 and triggers. */
+static s32 umdManDmaDispatch(s32 sel, s32 len, const u32 *desc)
+{
+    s32 r = 0;
+
+    if ((sceAtaGetIntrFlag() & 2) != 0 && sel == 10)
+        return 0x80211006;
+
+    if ((u32)sel < 13) {
+        switch (sel) {
+        case 1:
+            return umdManDmaMoveSel1(desc);
+        case 4:
+        case 5:
+            return umdManDmaMoveSel45(desc);
+        case 8:
+            return umdManDmaProgram8(len, desc);
+        case 9:
+            r = umdManDmaSel9Prepare(&g_dmaSel9CtxA, &g_dmaSel9CtxB, desc);
+            if (r != 0)
+                return r;
+            return umdManDmaMoveSel9(desc);
+        case 10:
+            return umdManDmaProgram(len, desc);
+        case 2:
+        case 3:
+        case 6:
+        case 7:
+        case 11:
+        case 12:
+            return 0;
+        default:   /* selector 0 */
+            break;
+        }
+    }
+
+    /* selector 0, or out of range: run the (no-op) dispatch hooks */
+    umdManDmaHook0();
+    umdManDmaHook1(desc);
+    umdManDmaHook2(len, desc);
+    return 0;
+}
+
+/* 0x734c - build the eight-word DMA scatter-gather descriptor at 'desc'.
+ * mode 8 points the descriptor at the MKI buffer (write-back/invalidated for
+ * DMA); mode 10 (the sector read path) selects one of eight scatter layouts by
+ * 'layout', arranging the caller's three buffer bases and 'len'. Layout 0 and
+ * any layout >= 8 leave the descriptor untouched. */
+static __attribute__((noinline)) void
+umdManBuildReadDesc(s32 mode, u32 *desc, u32 base0, u32 len,
+                    u32 base1, u32 base2, s32 layout)
+{
+    u32 mki;
+
+    if (mode == 10) {
+        switch ((u32)layout) {
+        case 1:
+            desc[0] = base0; desc[1] = base0 + 4; desc[2] = base0 + 8; desc[3] = base0 + 12;
+            desc[4] = 2048;  desc[5] = 0;         desc[6] = 0;          desc[7] = 0;
+            break;
+        case 2:
+            desc[0] = base1; desc[1] = base1 + 4; desc[2] = base1 + 8; desc[3] = base1 + 12;
+            desc[4] = len;   desc[5] = 0;         desc[6] = 0;          desc[7] = 0;
+            break;
+        case 3:
+            desc[0] = base0; desc[1] = base1;     desc[2] = base1 + 4;  desc[3] = base1 + 8;
+            desc[4] = 2048;  desc[5] = len;       desc[6] = 0;          desc[7] = 0;
+            break;
+        case 4:
+            desc[0] = base2; desc[1] = base2 + 4; desc[2] = base2 + 8; desc[3] = base2 + 12;
+            desc[4] = 2048;  desc[5] = 0;         desc[6] = 0;          desc[7] = 0;
+            break;
+        case 5:
+            desc[0] = base0; desc[1] = base2;     desc[2] = base2 + 4;  desc[3] = base2 + 8;
+            desc[4] = 2048;  desc[5] = 2048;      desc[6] = 0;          desc[7] = 0;
+            break;
+        case 6:
+            desc[0] = base1;                      desc[2] = base2;      desc[3] = base2 + 4;
+            desc[4] = len;   desc[5] = 2048;      desc[6] = 0;          desc[7] = 0;
+            break;
+        case 7:
+            desc[0] = base0; desc[1] = base1;     desc[2] = base2;      desc[3] = base2 + 4;
+            desc[4] = 2048;  desc[5] = len;       desc[6] = 2048;       desc[7] = 0;
+            break;
+        default:   /* layout 0, or out of range: leave the descriptor as-is */
+            break;
+        }
+    } else if (mode == 8) {
+        mki = (u32)sceUmdManSPKGetMKI();
+        sceKernelDcacheWritebackInvalidateRange((const void *)mki, len);
+        desc[0] = mki; desc[1] = mki + 4; desc[2] = mki + 8; desc[3] = mki + 12;
+        desc[4] = len; desc[5] = 0;       desc[6] = 0;       desc[7] = 0;
+    }
+}
+
+/*
+ * 0x58d0  0xE3716915 - issue an ATAPI READ (opcode 0x28) and move the sectors
+ * off the disc through the UMD DMA engine. 'cdb' is the caller's command block
+ * (its sector count lives at +0x08); 'buf0'/'buf1'/'buf2' and 'scatterLen'
+ * describe the scatter-gather target, arranged by 'layout'. The read length per
+ * sector depends on the drive signature (UMD sectors are 2064 bytes, CD sectors
+ * 2048). On any engine failure the drive is reset or the door/media-change state
+ * is probed, and a specific UMD error code is returned.
+ */
+s32 sceUmdExecRead10Cmd(void *drive, void *cdb, u32 buf0, u32 scatterLen,
+                        u32 buf1, u32 buf2, s32 layout)
+{
+    SceAtaCtx *ata;
+    SceAtaCmdDesc cmdDesc;
+    u32 dmaDesc[8];
+    u32 waitOut;
+    s32 secCnt;
+    u32 sec2048;
+    u32 len;
+    s32 door;
+    s32 ret;
+
+    if (drive == NULL || *(void **)drive == NULL || cdb == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(40, drive);
+    if (ret != 0)
+        goto end;
+
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (ata == NULL) {
+        ret = 0x80010016;
+        goto end;
+    }
+
+    ata->desc2 = &cmdDesc;
+    *(u32 *)cmdDesc.taskFile = 40;
+    cmdDesc.buf = (void *)buf0;
+    ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 40, (s32)cdb);
+    if (ret != 0) {
+        if ((u32)ret == 0x8021100F) {
+            door = *(volatile u8 *)0xBD700001;
+            if ((door & 0xF0) == 0xF0 && sceUmdManGetReadyFlag() != 0)
+                goto doorfail;
+            goto end;
+        }
+        goto classify74;
+    }
+
+    /* data phase: build the DMA descriptor and size the transfer */
+    secCnt = *(u16 *)((u8 *)cdb + 8);
+    umdManBuildReadDesc(10, dmaDesc, buf0, scatterLen, buf1, buf2, layout);
+    ata = (SceAtaCtx *)(*(void **)drive);
+    sec2048 = (u32)secCnt << 11;
+    if (*(s32 *)((u8 *)ata + 8) == 0xB0)
+        len = sec2048 + ((u32)secCnt << 4);   /* UMD sector = 2064 bytes */
+    else if (*(s32 *)((u8 *)ata + 8) == 0xC0)
+        len = sec2048;                         /* CD sector = 2048 bytes */
+    else {
+        ret = 0x80211005;
+        goto end;
+    }
+
+    ret = sceAtaCheckXferReady((s8)ata->device, 2, 8);
+    if (ret != 0) {
+        if ((u32)ret == 0x8021100F)
+            goto doorxfer;
+        goto classify74;
+    }
+
+    sceAta_driver_A06499E5();
+    sceAta_driver_A52D77C0(1);
+    umdManDmaSetRun(1);
+
+    ret = umdManDmaDispatch(10, (s32)len, dmaDesc);
+    if (ret != 0) {
+        if ((u32)ret == 0x8021100F)
+            goto doorrecovery;
+        goto classify74;
+    }
+
+    ret = umdManDmaIssue(10);
+    if (ret != 0) {
+        umdManDmaReset();
+        if ((u32)ret == 0x8021100F)
+            goto doorrecovery;
+        goto classify74;
+    }
+
+    ret = umdManDmaWait(10, &waitOut, layout);
+    if (ret != 0) {
+        umdManDmaReset();
+        if ((u32)ret == 0x8021100F)
+            goto doorrecovery;
+        if ((u32)ret == 0x80010074)
+            goto doorfail;
+        sceAtaDoSoftResetBit();
+        goto end;
+    }
+
+    ret = sceAtaCheckPacketCmdComplete(ata, (s32)sec2048);
+    if (ret == 0)
+        goto end;
+    umdManDmaReset();
+    if ((u32)ret == 0x8021100F)
+        goto doorxfer;
+    if ((u32)ret == 0x80010074)
+        ret = 0x802110D0;
+    goto end;
+
+doorxfer:
+    door = *(volatile u8 *)0xBD700001;
+    if ((door & 0xF0) == 0xF0)
+        goto doorfail;
+    goto end;
+
+doorrecovery:
+    door = *(volatile u8 *)0xBD700001;
+    (void)*(volatile u8 *)0xBD700007;
+    if ((door & 0xF0) == 0xF0)
+        ret = 0x802110D0;
+    goto end;
+
+classify74:
+    if ((u32)ret != 0x80010074)
+        goto end;
+doorfail:
+    ret = 0x802110D0;
+
+end:
+    umdManAtaEnd(drive, ret);
+    if (ret >= 0)
+        sceDdrFlush(1);
+    else
+        sceKernelDelayThread(100);
+    return ret;
 }
 
 // 0x5c34  0x6d17fd57  TODO: reverse
