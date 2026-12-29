@@ -229,13 +229,16 @@ typedef struct LfatfsUnit {
     u32    secPerClus;      /* +0x048 : BPB sectors per cluster (1..128, power of two) */
     u32    clusterBytes;    /* +0x04c : bytes per cluster (secPerClus << sectorShift) */
     u32    unk50;           /* +0x050 : FAT-copy index used by the single-copy flush path */
-    u8     reserved54[8];   /* +0x054 : TBD (file/dir ops) */
+    u32    rootCluster;     /* +0x054 : root-directory pseudo-cluster (entry cluster 0 maps here) */
+    u32    unk58;           /* +0x058 : pending dir-entry write-back sector base (0 = none) */
     s32    unk5c;           /* +0x05c : -1 at mount */
     u32    unk60;           /* +0x060 : 2 at mount */
     s32    fatCacheSector;  /* +0x064 : FAT-relative sector held in fatCache, -1 = none */
     u8     fatCache[0x200]; /* +0x068 : 512-byte cache of the first FAT sector */
-    u32    state;           /* +0x268 : 2 while the unit is being set up */
-    u8     reserved26c[8];  /* +0x26c..0x273 */
+    u32    nameMode;        /* +0x268 : name/charset match mode (1 = 8.3-only, 2 = single-byte
+                                         charset [default, set at mount], other = wide) */
+    s32  (*charConv)(u16);  /* +0x26c : wide->compare-charset converter (set by the charset path) */
+    u32    reserved270;     /* +0x270 */
 } LfatfsUnit;
 
 /*
@@ -243,15 +246,20 @@ typedef struct LfatfsUnit {
  * "-node=" of these onto a singly-linked free list through the +0x00 field.
  */
 typedef struct LfatfsNode {
-    struct LfatfsNode *next;    /* +0x00 : free-list link */
-    u32 reserved04;             /* +0x04 : TBD (set by open) */
+    struct LfatfsNode *next;    /* +0x00 : free-list link; active-list link toward head */
+    struct LfatfsNode *prev;    /* +0x04 : active-list link toward tail */
     LfatfsUnit *unit;           /* +0x08 : owning mounted unit */
     u32 startCluster;           /* +0x0c : first cluster of the file (0 = empty/root) */
     u32 fileSize;               /* +0x10 : size in bytes */
     u32 position;               /* +0x14 : absolute byte position */
     u32 clusterOff;             /* +0x18 : byte offset within currentCluster */
     s32 currentCluster;         /* +0x1c : current cluster (<= 0 : not yet positioned) */
-    u8  reserved20[0x34];       /* +0x20..0x53 : TBD (name/attr/dir context, set by open) */
+    u32 dirIndex;               /* +0x20 : running directory-entry index (dir reads) */
+    u8  dirEntry[0x20];         /* +0x24 : copy of the 32-byte FAT directory entry */
+    u32 entryCluster;           /* +0x44 : cluster of the dir holding this entry (write-back) */
+    u32 entryOffset;            /* +0x48 : byte offset of the entry within that dir */
+    u32 entryIndex;             /* +0x4c : raw entry index within the dir */
+    u32 reserved50;             /* +0x50 : TBD */
 } LfatfsNode;
 
 /*
@@ -277,8 +285,8 @@ typedef struct {
     LfatfsUnit *units;          /* +0x00 (0x310) : per-volume unit array */
     int         unitCount;      /* +0x04 (0x314) : number of unit records */
     LfatfsUnit *unitScan;       /* +0x08 (0x318) : same base; mount/close cursor */
-    u32         unk0c;          /* +0x0c (0x31c) : TBD */
-    u32         unk10;          /* +0x10 (0x320) : TBD */
+    LfatfsNode *activeTail;     /* +0x0c (0x31c) : oldest open node (active list tail) */
+    LfatfsNode *activeHead;     /* +0x10 (0x320) : newest open node (active list head) */
     LfatfsNode *freeNodes;      /* +0x14 (0x324) : head of the free node list */
     LfatfsBuf  *bufList;        /* +0x18 (0x328) : buffer list head */
     LfatfsBuf  *bufListTail;    /* +0x1c (0x32c) : buffer list tail */
@@ -1225,7 +1233,7 @@ static s32 lfatfsMountWorker(void *argp)
         return SCE_ERROR_ERRNO_DEVICE_BUSY;
 
     bzero(unit, sizeof(*unit));
-    unit->state = 2;
+    unit->nameMode = 2;
 
     openFlags = 0x04000000 | ((arg->mode & 1) ? 1 : 3);
     writable  = (openFlags & 2) != 0;
@@ -1529,9 +1537,14 @@ static int lfatfsReadData(LfatfsUnit *unit, int cluster, int offset, void *dst, 
 
 /*
  * 0x147c : copy size bytes from the current file position into dst, crossing
- * cluster boundaries as needed, and advance the handle. Directory reads
- * (dirFlag != 0) additionally synthesise "."/".." entries; that path is
- * reversed together with the Dread op.
+ * cluster boundaries as needed, and advance the handle.
+ *
+ * Directory reads (dirFlag != 0) of the root directory are special: the root
+ * (startCluster == rootCluster, i.e. 0) has no on-disk "."/".." entries, so
+ * this function presents a 64-byte synthetic pair ahead of its real entries.
+ * The root's real entries, which live in the fixed root-directory region
+ * rather than the cluster-addressed data area, are read by absolute logical
+ * offset (lfatfsReadData cluster 0) instead of by walking a FAT chain.
  */
 static int lfatfsReadReal(LfatfsNode *node, void *dst, int size, int dirFlag)
 {
@@ -1543,13 +1556,66 @@ static int lfatfsReadReal(LfatfsNode *node, void *dst, int size, int dirFlag)
     unit = node->unit;
 
     while (size > 0) {
-        avail = (int)node->fileSize - (int)node->position;
+        if (dirFlag && node->startCluster == unit->rootCluster)
+            avail = (int)node->fileSize + 64 - (int)node->position;  /* +"."/".." */
+        else
+            avail = (int)node->fileSize - (int)node->position;
         n = size;
         if (avail < n) {
             if (avail <= 0)
                 break;
             n = avail;
         }
+
+        if (dirFlag && node->startCluster == unit->rootCluster) {
+            /* the root directory is read one 32-byte entry at a time */
+            if (n != 32)
+                break;
+
+            if ((int)node->position < 64) {
+                /* synthesise the root's "." (position 0) and ".." (32) */
+                u8 *d = (u8 *)dst;
+                int clusters;
+                u32 bytes;
+
+                bzero(d, 32);
+                memset(d, ' ', 11);
+                d[11] = 0x10;                       /* ATTR_DIRECTORY */
+                if (node->startCluster == 0) {
+                    bytes = unit->rootEntCnt << 5;
+                } else {
+                    int cl = (int)node->startCluster;
+
+                    clusters = 0;
+                    while ((s32)((u32)cl | ~unit->fatType) < -10) {
+                        cl = lfatfsReadFatEntry(unit, cl);
+                        clusters++;
+                    }
+                    bytes = (u32)clusters * unit->clusterBytes;
+                }
+                node->fileSize = bytes;
+                d[28] = (u8)bytes;
+                d[29] = (u8)(bytes >> 8);
+                d[30] = (u8)(bytes >> 16);
+                d[31] = (u8)(bytes >> 24);
+                d[0] = '.';
+                if ((int)node->position > 0)
+                    d[1] = '.';
+                node->position += 32;
+                return 32;
+            }
+
+            /* real root entries, addressed from logical offset 64 upward */
+            ret = lfatfsReadData(unit, 0, (int)node->position, dst, n);
+            if (ret < 0)
+                return ret;
+            node->position += (u32)n;
+            total += n;
+            dst = (u8 *)dst + n;
+            size -= n;
+            continue;
+        }
+
         ret = lfatfsChainWalk(node, dirFlag);
         if (ret < 0)
             return ret;
@@ -1598,11 +1664,696 @@ static s32 lfatfsReadWorker(void *argp)
     return lfatfsReadReal((LfatfsNode *)arg->iob->i_private, arg->data, arg->size, 0);
 }
 
+/*
+ * flashfat path resolution (retail 0x0090..0x0550, 0x67dc, 0x3ce4) and its leaf
+ * helpers.  A mounted volume's directory tree is walked from a path, a node
+ * (84-byte LfatfsNode) is claimed for the located file, and the 32-byte FAT
+ * directory entry plus its on-disk location are copied into it.
+ *
+ * Names are matched in one of two modes (unit->nameMode): mode 1 compares
+ * generated 8.3 short names; the default mode 2 reassembles VFAT long-file-name
+ * (LFN) entries and compares them in a single-byte compare charset.
+ */
+
+/* retail .data+0x33c : scratch for one reassembled LFN wide name. */
+static u8 g_lfnScratch[256];
+
+/*
+ * 0x16c0 : claim a node from the free list for an open file on a unit, seed its
+ * current/start cluster and link it at the head of the manager's active list.
+ */
+static LfatfsNode *lfatfsAllocNode(LfatfsUnit *unit, u32 cluster)
+{
+    LfatfsFs   *fs = &g_lfatfsFs;
+    LfatfsNode *node = fs->freeNodes;
+    LfatfsNode *oldHead;
+
+    if (node == NULL)
+        return NULL;
+    fs->freeNodes = node->next;
+    bzero(node, sizeof(*node));
+    oldHead = fs->activeHead;
+    node->unit = unit;
+    unit->openCount++;
+    node->prev = oldHead;
+    node->startCluster = cluster;
+    node->currentCluster = (s32)cluster;
+    if (oldHead == NULL)
+        fs->activeTail = node;
+    else
+        oldHead->next = node;
+    fs->activeHead = node;
+    node->next = NULL;
+    return node;
+}
+
+/*
+ * 0x175c : unlink a node from the active list, drop the unit's open count and
+ * return the node to the free list.
+ */
+static void lfatfsFreeNode(LfatfsNode *node)
+{
+    LfatfsFs   *fs = &g_lfatfsFs;
+    LfatfsNode *next;
+
+    if (node == NULL)
+        return;
+    next = node->next;
+    node->unit->openCount--;
+    if (next != NULL)
+        next->prev = node->prev;
+    else
+        fs->activeHead = node->prev;
+    if (node->prev != NULL)
+        node->prev->next = next;
+    else
+        fs->activeTail = next;
+    node->next = fs->freeNodes;
+    fs->freeNodes = node;
+}
+
+/*
+ * 0x3040 : copy up to countBytes of a UTF-16LE source into out[] as a run of
+ * 16-bit compare characters.  Returns -1 when the unit is in 8.3-only mode, or
+ * (mode 2) when a source character will not fit a single byte; 0 when a NUL
+ * terminator was copied; otherwise the number of bytes consumed.
+ */
+static int lfatfsConvChars(LfatfsUnit *unit, u8 *out, const u8 *src, int countBytes)
+{
+    int i;
+
+    if (unit->nameMode == 1)
+        return -1;
+    for (i = 0; i < countBytes; i += 2) {
+        u32 c = src[0] | ((u32)src[1] << 8);
+
+        if (unit->nameMode == 2 && (c & 0xff00) != 0)
+            return -1;
+        out[1] = (u8)(c >> 8);
+        out[0] = (u8)c;
+        src += 2;
+        if ((c & 0xff) == 0)
+            return 0;
+        out += 2;
+    }
+    return countBytes;
+}
+
+/*
+ * 0x18a4 : reassemble one VFAT long-file-name entry into the wide-name scratch.
+ * The 13 UTF-16 characters live at entry offsets 1 (5), 14 (6) and 28 (2); the
+ * sequence number (entry[0] & 0x3f) places them at scratch + 26*(seq-1).  The
+ * name checksum at entry[13] is adopted on the last entry (bit 0x40) and must
+ * match on the others.  Returns the checksum, or -1 on a malformed entry.
+ */
+static int lfatfsLfnReassemble(LfatfsUnit *unit, u8 *scratch, const u8 *entry, int cksum)
+{
+    int seq = entry[0] & 0x3f;
+    int off;
+    int n;
+
+    if (seq < 1 || seq >= 10)
+        return -1;
+    if (entry[0] & 0x40)
+        cksum = entry[13];
+    else if (entry[13] != cksum)
+        return -1;
+
+    off = 26 * (seq - 1);
+    n = lfatfsConvChars(unit, scratch + off, entry + 1, 10);
+    if (n < 0)
+        return -1;
+    off += n;
+    if (n == 0)
+        return cksum;
+    n = lfatfsConvChars(unit, scratch + off, entry + 14, 12);
+    if (n < 0)
+        return -1;
+    off += n;
+    if (n == 0)
+        return cksum;
+    n = lfatfsConvChars(unit, scratch + off, entry + 28, 4);
+    if (n < 0)
+        return -1;
+    return cksum;
+}
+
+/*
+ * 0x17c4 : convert the reassembled wide name in the scratch buffer, in place,
+ * into the single-byte compare string used to match a path component.  Mode 2
+ * keeps the low byte (or '?' for a wide character); other non-8.3 modes run
+ * each character through the unit's charset converter.
+ */
+static void lfatfsNameBuild(LfatfsUnit *unit, u8 *scratch)
+{
+    u8       *dst = scratch;
+    const u8 *src = scratch;
+
+    if (unit->nameMode == 1) {
+        scratch[0] = 0;
+        return;
+    }
+    for (;;) {
+        u32 c = src[0] | ((u32)src[1] << 8);
+
+        if (c == 0)
+            break;
+        if (unit->nameMode == 2) {
+            *dst++ = (c & 0xff00) ? (u8)'?' : (u8)c;
+        } else {
+            int conv = unit->charConv((u16)c);
+
+            if (conv & 0xff00)
+                *dst++ = (u8)(conv >> 8);
+            *dst++ = (u8)conv;
+        }
+        src += 2;
+    }
+    *dst = 0;
+}
+
+/*
+ * 0x19d0 : compare a built compare-name against one path component (delimited
+ * by '/' or NUL).  Returns the pointer to that delimiter on an exact match, or
+ * NULL otherwise.
+ */
+static const char *lfatfsNameCompare(const char *built, const char *path)
+{
+    while (*built != '\0') {
+        if (*path == '\0' || *path == '/' || *built != *path)
+            return NULL;
+        built++;
+        path++;
+    }
+    if (*path == '/' || *path == '\0')
+        return path;
+    return NULL;
+}
+
+/*
+ * 0x1410 : compare an 11-byte generated 8.3 name (8 name + 3 extension) against
+ * a directory entry's raw name field.  Returns 1 on a match, 0 otherwise.
+ */
+static int lfatfsNameMatch(const u8 *shortName, const u8 *entryName)
+{
+    int i;
+
+    for (i = 0; i < 8; i++)
+        if (shortName[i] != entryName[i])
+            return 0;
+    for (i = 8; i < 11; i++)
+        if (shortName[i] != entryName[i])
+            return 0;
+    return 1;
+}
+
+/*
+ * 0x0f24 : classify one path component and build its 11-byte 8.3 short name.
+ * Returns 0 for "." / ".." / an all-dots-or-spaces component (or, with a
+ * non-zero tildeNum, a generated numeric-tail name); 1 when the component is
+ * already a plain 8.3 name; 2 when it is a valid 8.3 name but a letter had to
+ * be upper-cased; 3 when it holds a character no 8.3 name can represent.  When
+ * flag is zero dst is NUL-terminated at dst[11].
+ */
+static int lfatfsShortChar(u8 c, int *special)
+{
+    if (c >= 'a' && c <= 'z') { *special = 2; return (u8)(c - 'a' + 'A'); }
+    if (c < 0x20 || c == '"' || c == '*' || c == '+' || c == ',' ||
+        c == '.' || c == '/' || c == ':' || c == ';' || c == '<' ||
+        c == '=' || c == '>' || c == '?' || c == '[' || c == '\\' ||
+        c == ']' || c == '|') {
+        *special = 1;
+        return c;
+    }
+    *special = 0;
+    return c;
+}
+
+static int lfatfsMakeShortName(const char *src, u8 *dst, int tildeNum, int flag)
+{
+    int len, i, dotPos = -1, kind = 1, k;
+
+    memset(dst, ' ', 11);
+    if (flag == 0)
+        dst[11] = 0;
+
+    for (len = 0; src[len] != '\0' && src[len] != '/'; len++)
+        ;
+    if (len == 1 && src[0] == '.') { dst[0] = '.'; return 0; }
+    if (len == 2 && src[0] == '.' && src[1] == '.') { dst[0] = dst[1] = '.'; return 0; }
+    for (i = 0; i < len && (src[i] == '.' || src[i] == ' '); i++)
+        ;
+    if (i == len)
+        return 0;
+
+    for (i = 0; i < len; i++)
+        if (src[i] == '.')
+            dotPos = i;
+
+    k = 0;
+    for (i = 0; i < (dotPos < 0 ? len : dotPos); i++) {
+        int special;
+        u8 m;
+
+        if (src[i] == ' ')
+            continue;
+        if (k >= 8) { kind = 3; break; }
+        m = (u8)lfatfsShortChar((u8)src[i], &special);
+        if (special == 1)
+            kind = 3;
+        else if (special == 2 && kind != 3)
+            kind = 2;
+        dst[k++] = m;
+    }
+    if (dotPos >= 0) {
+        k = 0;
+        for (i = dotPos + 1; i < len; i++) {
+            int special;
+            u8 m;
+
+            if (src[i] == ' ')
+                continue;
+            if (k >= 3) { kind = 3; break; }
+            m = (u8)lfatfsShortChar((u8)src[i], &special);
+            if (special == 1)
+                kind = 3;
+            else if (special == 2 && kind != 3)
+                kind = 2;
+            dst[8 + k++] = m;
+        }
+    }
+    if (dst[0] == 0xe5)
+        dst[0] = 0x05;
+    if (dst[0] == ' ')
+        dst[0] = '_';
+
+    if (kind != 3)
+        return (tildeNum < 2) ? kind : 0;
+    if (tildeNum == 0)
+        return 3;
+    /* build a "~<tildeNum>" disambiguation tail (used only by the create path) */
+    {
+        char tail[8];
+        int t = 0, n = tildeNum, j, base;
+
+        do { tail[t++] = (char)('0' + n % 10); n /= 10; } while (n);
+        base = 8 - (t + 1);
+        for (j = base; j < 8; j++)
+            if (dst[j] == ' ') { base = j; break; }
+        dst[base] = '~';
+        for (j = 0; j < t; j++)
+            dst[base + 1 + j] = (u8)tail[t - 1 - j];
+        return 0;
+    }
+}
+
+/*
+ * 0x0090 : walk a path through the directory tree starting at dirCluster,
+ * component by component, returning the located 32-byte FAT entry.  On success
+ * returns >= 0 with the entry copied to outEntry and its on-disk location in
+ * *outCluster / *outOffset / *outIndex; otherwise a negative SCE error.  When
+ * the final component is absent, *outIndex receives the containing directory's
+ * cluster (so a create can target it) and FILE_NOT_FOUND is returned.
+ *
+ * Names are matched either as generated 8.3 short names (unit->nameMode == 1)
+ * or, by default, by reassembling VFAT long names and comparing them; the LFN
+ * pass falls through to an 8.3 pass for files that carry only a short name.
+ */
+static int lfatfsWalkDir(SceIoIob *iob, u8 *outEntry, LfatfsUnit *unit,
+                         const char *path, u32 dirCluster,
+                         u32 *outCluster, u32 *outOffset, u32 *outIndex)
+{
+    LfatfsNode *node;
+    u8   entry[32];
+    u8   shortName[11];
+    int  ret, lfnCksum = -1, level;
+
+    node = lfatfsAllocNode(unit, dirCluster);
+    if (node == NULL)
+        return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+
+    /* directory byte length drives the end-of-scan test in lfatfsReadReal */
+    if (node->startCluster == 0) {
+        node->fileSize = unit->rootEntCnt << 5;
+    } else if ((s32)((u32)node->startCluster | ~unit->fatType) < -10) {
+        int cl = (int)node->startCluster;
+        int clusters = 0;
+
+        do {
+            cl = lfatfsReadFatEntry(unit, cl);
+            clusters++;
+        } while ((s32)((u32)cl | ~unit->fatType) < -10);
+        node->fileSize = (u32)clusters * unit->clusterBytes;
+    } else {
+        node->fileSize = 0;
+    }
+
+    if (unit->nameMode != 1) {
+        /* VFAT long-name pass */
+        for (;;) {
+            ret = lfatfsReadReal(node, entry, 32, 1);
+            if (ret < 32 || entry[0] == 0)
+                break;
+            if (entry[0] == 0xe5) { lfnCksum = -1; continue; }
+            if (entry[11] == 0x0f) {                /* long-name fragment */
+                if (lfnCksum == -1)
+                    bzero(g_lfnScratch, 256);
+                lfnCksum = lfatfsLfnReassemble(unit, g_lfnScratch, entry, lfnCksum);
+                continue;
+            }
+            if (entry[11] & 0x08) { lfnCksum = -1; continue; }   /* volume label */
+            {
+                int i, cs = 0;
+
+                for (i = 0; i < 11; i++)
+                    cs = ((((cs & 1) << 7) | (cs >> 1)) + entry[i]) & 0xff;
+                if (cs != lfnCksum) { lfnCksum = -1; continue; }
+            }
+            lfatfsNameBuild(unit, g_lfnScratch);
+            {
+                const char *end = lfatfsNameCompare((const char *)g_lfnScratch, path);
+
+                if (end == NULL) { lfnCksum = -1; continue; }
+                path = end;
+                goto found;
+            }
+        }
+        /* rewind the handle for the 8.3 pass */
+        node->clusterOff = 0;
+        node->currentCluster = (s32)node->startCluster;
+        node->position = 0;
+    }
+
+    /* 8.3 short-name pass */
+    ret = lfatfsMakeShortName(path, shortName, 0, 1);
+    while (*path != '\0' && *path != '/')
+        path++;
+    if (ret == 0) {
+        ret = SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        goto out;
+    }
+    if (ret == 3) {
+        if (outIndex != NULL)
+            *outIndex = (*path == '\0') ? dirCluster : (u32)-1;
+        ret = SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+        goto out;
+    }
+    for (;;) {
+        ret = lfatfsReadReal(node, entry, 32, 1);
+        if (ret < 0)
+            goto out;
+        if (ret < 32 || entry[0] == 0) {
+            if (outIndex != NULL)
+                *outIndex = (*path == '\0') ? dirCluster : (u32)-1;
+            ret = SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+            goto out;
+        }
+        if (entry[0] == 0xe5)
+            continue;
+        if (entry[11] & 0x08)
+            continue;
+        if (lfatfsNameMatch(shortName, entry))
+            goto found;
+    }
+
+found:
+    if (entry[11] & 0x06) {                 /* system / hidden: VSH or kernel only */
+        level = sceIoGetIobUserLevel(iob);
+        if (level != 4 && level != 8) {
+            ret = SCE_ERROR_ERRNO_NO_PERM;
+            goto out;
+        }
+    }
+    if (*path == '\0' || (*path == '/' && path[1] == '\0')) {
+        /* terminal component (a trailing slash is still terminal) */
+        memcpy(outEntry, entry, 32);
+        if (outCluster != NULL)
+            *outCluster = (dirCluster != 0) ? (u32)node->currentCluster : 0;
+        if (outOffset != NULL)
+            *outOffset = ((dirCluster != 0) ? node->clusterOff : node->position) - 32;
+        if (outIndex != NULL)
+            *outIndex = node->dirIndex;
+        ret = 0;
+        goto out;
+    }
+    path++;                                 /* step over the '/' */
+    if (entry[11] & 0x10) {                 /* descend into the subdirectory */
+        u32 sub = (((u32)entry[20] | ((u32)entry[21] << 8)) << 16)
+                | ((u32)entry[26] | ((u32)entry[27] << 8));
+
+        if (sub == 0)
+            sub = unit->rootCluster;
+        lfatfsFreeNode(node);
+        return lfatfsWalkDir(iob, outEntry, unit, path, sub,
+                             outCluster, outOffset, outIndex);
+    }
+    ret = 0;                                /* a file with a path tail: stop here */
+
+out:
+    lfatfsFreeNode(node);
+    return ret;
+}
+
+/*
+ * 0x67dc : resolve a path to a persistent open node.  The path must be
+ * absolute; "/" resolves straight to the root directory.  On success *outNode
+ * holds a claimed node carrying the file's directory entry and its on-disk
+ * location, *parentCluster receives the cluster of the containing directory,
+ * and 0 is returned.
+ */
+static int lfatfsResolvePath(SceIoIob *iob, LfatfsNode **outNode, LfatfsUnit *unit,
+                             const char *path, u32 *parentCluster)
+{
+    LfatfsNode *node;
+    u8   entry[32];
+    u32  cluster = 0, offset = 0, index = 0;
+    int  ret, rootOnly, attr;
+
+    rootOnly = (strcmp("/", path) == 0);
+    if (!rootOnly) {
+        if (path[0] != '/')
+            return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        do { path++; } while (*path == '/');
+        ret = lfatfsWalkDir(iob, entry, unit, path, unit->rootCluster,
+                            &cluster, &offset, &index);
+        if (ret < 0) {
+            if (parentCluster != NULL)
+                *parentCluster = cluster;
+            return ret;
+        }
+    }
+
+    {
+        u32 start;
+
+        if (rootOnly) {
+            start = unit->rootCluster;
+        } else {
+            start = (((u32)entry[20] | ((u32)entry[21] << 8)) << 16)
+                  | ((u32)entry[26] | ((u32)entry[27] << 8));
+            if (start == 0)
+                start = unit->rootCluster;
+        }
+        node = lfatfsAllocNode(unit, start);
+        if (node == NULL)
+            return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+        if (parentCluster != NULL)
+            *parentCluster = cluster;
+        node->entryCluster = cluster;
+        node->entryOffset = offset;
+        node->entryIndex = index;
+    }
+
+    if (rootOnly) {
+        /* synthesise a "." directory entry for the root node */
+        memset(node->dirEntry, ' ', 11);
+        node->dirEntry[0x0b] = 0x10;                /* ATTR_DIRECTORY */
+        attr = 0x10;
+    } else {
+        memcpy(node->dirEntry, entry, 32);
+        attr = node->dirEntry[0x0b];
+    }
+
+    if (attr & 0x10) {
+        if (node->startCluster == 0) {
+            node->fileSize = unit->rootEntCnt << 5;
+        } else if ((s32)((u32)node->startCluster | ~unit->fatType) < -10) {
+            int cl = (int)node->startCluster;
+            int clusters = 0;
+
+            do {
+                cl = lfatfsReadFatEntry(unit, cl);
+                clusters++;
+            } while ((s32)((u32)cl | ~unit->fatType) < -10);
+            node->fileSize = (u32)clusters * unit->clusterBytes;
+        } else {
+            node->fileSize = 0;
+        }
+    } else {
+        node->fileSize = (u32)entry[28] | ((u32)entry[29] << 8)
+                       | ((u32)entry[30] << 16) | ((u32)entry[31] << 24);
+    }
+    *outNode = node;
+    return 0;
+}
+
+/*
+ * 0x3ce4 : resolve path on the unit named by iob->i_unit and attach the node
+ * to iob->i_private.  Honours the 8.3 attribute permission gates and rejects
+ * opening a directory as a file.  The write-side branches (create, truncate,
+ * and the pending directory-entry write-back) are reversed with the write path.
+ */
+static int lfatfsRealOpen(SceIoIob *iob, const char *path, int flags, SceMode mode)
+{
+    LfatfsFs   *fs = &g_lfatfsFs;
+    LfatfsUnit *unit;
+    LfatfsNode *node = NULL;
+    u32  parentCluster = 0;
+    int  idx, ret, attr, level;
+
+    (void)mode;
+    idx = iob->i_unit;
+    if (idx < 0 || idx >= fs->unitCount)
+        return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+    unit = &fs->units[idx];
+    if (!(unit->flags & 1))
+        return SCE_ERROR_KERNEL_NO_SUCH_DEVICE;
+
+    ret = lfatfsResolvePath(iob, &node, unit, path, &parentCluster);
+    if (ret < 0) {
+        if (ret != (int)SCE_ERROR_ERRNO_FILE_NOT_FOUND)
+            return ret;
+        if (!(flags & 0x200 /*O_CREAT*/) || (s32)parentCluster < 0)
+            return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+        /* O_CREAT: file creation (retail 0x6d90) lands with the write path */
+        return SCE_ERROR_ERRNO_FILE_NOT_FOUND;
+    }
+
+    attr = node->dirEntry[0x0b];
+    if (attr & 0x04) {                      /* SYSTEM */
+        level = sceIoGetIobUserLevel(iob);
+        if (level != 4 && level != 8) { lfatfsFreeNode(node); return SCE_ERROR_ERRNO_NO_PERM; }
+    }
+    if (attr & 0x02) {                      /* HIDDEN */
+        level = sceIoGetIobUserLevel(iob);
+        if (level != 4 && level != 8) { lfatfsFreeNode(node); return SCE_ERROR_ERRNO_NO_PERM; }
+    }
+    if (attr & 0x10) {                      /* a directory is not an openable file */
+        lfatfsFreeNode(node);
+        return SCE_ERROR_ERRNO_IS_DIRECTORY;
+    }
+
+    if (flags & 0x02 /*write*/) {
+        if (attr & 0x01) {                  /* file is marked read-only */
+            lfatfsFreeNode(node);
+            return SCE_ERROR_KERNEL_ILLEGAL_ACCESS_CODE;
+        }
+        if (unit->flags & 0x02) {           /* volume mounted read-only */
+            lfatfsFreeNode(node);
+            return SCE_ERROR_ERRNO_READ_ONLY;
+        }
+        if (flags & 0x400 /*O_TRUNC*/) {
+            /* truncation (retail 0x60ac/0x6fd4) lands with the write path */
+            lfatfsFreeNode(node);
+            return SCE_ERROR_ERRNO_READ_ONLY;
+        }
+        if (flags & 0x100 /*O_APPEND*/) {
+            node->position = node->fileSize;
+            node->currentCluster = -1;
+        }
+        ret = lfatfsFlushUnit(unit);
+        if (ret < 0) { lfatfsFreeNode(node); return ret; }
+        /* a pending directory-entry write-back (unit->unk58) is committed here
+           by the write path (retail 0x2afc); it is never pending on a volume
+           that has only been read. */
+    }
+
+    if (flags & 0x800 /*O_EXCL*/) {
+        lfatfsFreeNode(node);
+        return SCE_ERROR_ERRNO_FILE_ALREADY_EXISTS;
+    }
+    iob->i_private = node;
+    return 0;
+}
+
+/* arguments handed to the open worker through sceKernelExtendKernelStack */
+typedef struct {
+    SceIoIob   *iob;        /* +0x00 */
+    const char *path;       /* +0x04 */
+    int         flags;      /* +0x08 */
+    SceMode     mode;       /* +0x0c */
+} LfatfsOpenArg;
+
+/* 0x333c : unpack the open request and run it on the extended kernel stack */
+static s32 lfatfsOpenWorker(void *argp)
+{
+    LfatfsOpenArg *arg = (LfatfsOpenArg *)argp;
+
+    return lfatfsRealOpen(arg->iob, arg->path, arg->flags, arg->mode);
+}
+
+/*
+ * 0x3fdc : release an open node.  A node is only ever marked dirty
+ * (reserved50) by the write path, which flushes its FAT and directory entry
+ * here before freeing it; a read-only handle is never dirty.
+ */
+static int lfatfsRealClose(SceIoIob *iob)
+{
+    LfatfsNode *node = (LfatfsNode *)iob->i_private;
+
+    lfatfsFreeNode(node);
+    return 0;
+}
+
+/* 0x3368 : run the close on the extended kernel stack */
+static s32 lfatfsCloseWorker(void *argp)
+{
+    return lfatfsRealClose((SceIoIob *)argp);
+}
+
 /* --- flashfat ops (0x1a60..0x293c) --- */
 static int lfatfsDrvInit(SceIoDeviceEntry *dev) { (void)dev; return 0; }
 static int lfatfsDrvExit(SceIoDeviceEntry *dev) { (void)dev; return 0; }
-static int lfatfsDrvOpen(SceIoIob *iob, char *path, int flags, SceMode mode) { (void)iob; (void)path; (void)flags; (void)mode; return 0; }
-static int lfatfsDrvClose(SceIoIob *iob) { (void)iob; return 0; }
+/*
+ * 0x1ae0 : open a flashfat file. Takes the power lock and driver mutex,
+ * flushes, then resolves and attaches the node on an extended kernel stack.
+ */
+static int lfatfsDrvOpen(SceIoIob *iob, char *path, int flags, SceMode mode)
+{
+    LfatfsOpenArg arg;
+    int ret;
+
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    arg.iob   = iob;
+    arg.path  = path;
+    arg.flags = flags;
+    arg.mode  = mode;
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsOpenWorker, &arg);
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
+/*
+ * 0x1bc0 : close a flashfat file. Takes the power lock and driver mutex,
+ * flushes, then releases the node on an extended kernel stack.
+ */
+static int lfatfsDrvClose(SceIoIob *iob)
+{
+    int ret;
+
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsCloseWorker, iob);
+    lfatfsFlush();
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
 /*
  * 0x1c3c : read from an open flashfat file. Takes the power lock and driver
  * mutex, flushes, then runs the read on an extended kernel stack.
