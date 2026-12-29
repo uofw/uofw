@@ -3208,7 +3208,88 @@ s32 sceUmd9660_driver_65B9585C(SceIoDeviceEntry *entry)
 
     return 0;
 }
-s32 sceUmd9660_driver_3821FA94(void) { return 0; }                              /* @0x3728 */
+/*
+ * sub_1d10: scan the open-handle table for entries still in use. An entry
+ * counts as in use when it still owns an iob or a drive-pool unit. For every
+ * such entry the zero-based slot index is appended to outIndices, outCount is
+ * updated with the running total, and the function remembers that at least one
+ * handle was open (0x80010016). Returns 0 when the table is clean.
+ */
+static s32 umd9660_sub_1d10(s32 *outIndices, s32 *outCount)
+{
+    Umd9660File *entry = &g_umd9660.files[0];
+    s32 count = g_umd9660.ctx.unk10;
+    s32 found = 0;
+    s32 ret = 0;
+    s32 i;
+
+    for (i = 0; i < count; i++, entry++) {
+        if (entry->iob != NULL || entry->unit != NULL) {
+            found++;
+            *outIndices++ = i;
+            *outCount = found;
+            ret = (s32)0x80010016;
+        }
+    }
+    return ret;
+}
+
+/*
+ * sub_1c88: with interrupts disabled, enumerate the still-open handles and
+ * force each of them back to the free state. Returns 0x80010016 when any
+ * handle was open (so the caller can refuse to tear the driver down), 0 when
+ * the table was already clean. Retail passes the enumerator result - not the
+ * saved interrupt level - to sceKernelCpuResumeIntr; reproduced verbatim.
+ */
+static s32 umd9660_sub_1c88(void)
+{
+    s32 indices[UMD9660_MAX_FILES];
+    s32 count = 0;
+    s32 ret;
+    s32 k;
+
+    sceKernelCpuSuspendIntr();
+    ret = umd9660_sub_1d10(indices, &count);
+    if (ret != 0 && count > 0) {
+        for (k = 0; k < count; k++) {
+            Umd9660File *file = &g_umd9660.files[indices[k]];
+            file->unit = NULL;
+            file->state = 1;
+            file->iob = NULL;
+        }
+    }
+    sceKernelCpuResumeIntr(ret);
+    return ret;
+}
+
+/*
+ * sub_3728 (export 3821FA94): tear the driver's file layer down - the inverse
+ * of the initialiser 65B9585C. Refuse while any handle is still open; then
+ * delete the eight per-handle semaphores, clear the two drive pools' transient
+ * state, delete the file heap and reset the open-handle count.
+ */
+s32 sceUmd9660_driver_3821FA94(void)                                            /* @0x3728 */
+{
+    s32 ret;
+    s32 i;
+
+    ret = umd9660_sub_1c88();
+    if (ret != 0)
+        return ret;
+
+    for (i = 0; i < UMD9660_MAX_FILES; i++)
+        sceKernelDeleteSema(g_umd9660.files[i].sema);
+
+    for (i = 0; i < 2; i++) {
+        g_umd9660.pool[i].unk2c = 0;
+        g_umd9660.pool[i].unk30 = 0;
+        g_umd9660.pool[i].unk34 = 0;
+    }
+
+    sceKernelDeleteHeap(g_umd9660.ctx.heapId);
+    g_umd9660.ctx.unk10 = 0;
+    return 0;
+}
 
 /* The following exports are simple accessors to the disc-layout fields of the
    manager, populated while mounting the UMD. Names are the raw Sony NIDs as
