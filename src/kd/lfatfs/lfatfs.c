@@ -3236,9 +3236,7 @@ static SceOff lfatfsDrvLseek(SceIoIob *iob, SceOff offset, int whence)
     sceKernelUnlockMutex(g_mutex, 1);
     sceKernelPowerUnlockForUser(0);
     return (SceOff)ret;
-}
-static int lfatfsDrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen) { (void)iob; (void)cmd; (void)indata; (void)inlen; (void)outdata; (void)outlen; return 0; }
-/*
+}/*
  * 0x6bd0 : mark a file's directory entry (and the long-name entries that
  * precede it) as deleted. The short entry's first byte is overwritten with
  * 0xe5, then the scan walks backwards deleting each 0x0f long-name entry whose
@@ -4435,6 +4433,212 @@ static int lfatfsDrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceS
     sceKernelPowerUnlockForUser(0);
     return ret;
 }
+/*
+ * 0x72f8 : permission gate for the privileged ioctl 0x208082. It is allowed on
+ * unit 2 (the IPL/kernel partition), or on unit 3 of a retail console (one whose
+ * Tachyon version is above the development-board range).
+ */
+static int lfatfsIoctlAuth(SceIoIob *iob)
+{
+    if (iob->i_unit == 2)
+        return 0;
+    if (sceSysregGetTachyonVersion() > 0x004FFFFF && iob->i_unit == 3)
+        return 0;
+    return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+}
+
+/*
+ * 0x70f8 : ioctl commands that act on the unit backing an open file - the
+ * free-space query (0x3d014 / 0x3d814) and the filename-matching selectors
+ * (0x55465400..0x55465403). argp is the caller's argument/output buffer.
+ */
+static int lfatfsIoctlQuery(SceIoIob *iob, int cmd, void *argp)
+{
+    LfatfsUnit *unit = ((LfatfsNode *)iob->i_private)->unit;
+
+    switch (cmd) {
+    case 0x3d014:               /* query free clusters / root entries */
+    case 0x3d814:
+        if (argp == NULL)
+            return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        lfatfsFillFsInfo(unit, (u32 *)argp);
+        return 0;
+
+    case 0x208003:              /* accepted no-ops */
+    case 0x208006:
+    case 0x208007:
+    case 0x208008:
+    case 0x208009:
+    case 0x208020:
+        return 0;
+
+    case 0x208013:              /* privileged, retail unit 3 only */
+    case 0x208082:
+        if (sceSysregGetTachyonVersion() > 0x004FFFFF && iob->i_unit == 3)
+            return 0;
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    case 0x55465400:            /* match 8.3 short names only */
+        unit->nameMode = 1;
+        unit->charConv = NULL;
+        unit->reserved270 = 0;
+        return 0;
+
+    case 0x55465401:            /* match using the single-byte charset */
+        unit->nameMode = 2;
+        unit->charConv = NULL;
+        unit->reserved270 = 0;
+        return 0;
+
+    case 0x55465402:            /* match wide names through a caller-supplied converter */
+        if (argp == NULL)
+            return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        unit->nameMode  = 3;
+        unit->charConv  = (s32 (*)(u16))argp;
+        return 0;
+
+    case 0x55465403:
+        if (argp == NULL)
+            return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        unit->nameMode = 3;
+        return 0;
+
+    default:
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    }
+}
+
+/*
+ * 0x432c : the ioctl back-end, run under the driver mutex. Besides the per-file
+ * queries forwarded to lfatfsIoctlQuery it exposes device-wide controls: flush a
+ * unit (0x5001), wake and release blocked callers (0xb803), and explicitly take
+ * (0xb804) or drop (0xb805) the driver lock. Only the command and the output
+ * buffer (bufp/buflen) are used; the input argument pair is ignored.
+ */
+static int lfatfsRealIoctl(SceIoIob *iob, int cmd, void *argp, int arglen,
+                           void *bufp, int buflen)
+{
+    LfatfsFs   *fs = &g_lfatfsFs;
+    LfatfsUnit *unit;
+    int idx;
+    int ret;
+
+    (void)argp;
+    (void)arglen;
+
+    switch (cmd) {
+    case 0x3d014:               /* free-space query; output buffer must hold 20 bytes */
+        if ((u32)buflen < 20)
+            return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+        return lfatfsIoctlQuery(iob, cmd, bufp);
+
+    case 0x3d814:
+    case 0x55465400:
+    case 0x55465401:
+    case 0x55465402:
+    case 0x55465403:
+        return lfatfsIoctlQuery(iob, cmd, bufp);
+
+    case 0x208082:
+        return lfatfsIoctlAuth(iob);
+
+    case 0x208003:              /* accepted no-ops */
+    case 0x208006:
+    case 0x208007:
+    case 0x208008:
+    case 0x208009:
+    case 0x208020:
+        return 0;
+
+    case 0x208013:              /* privileged, retail unit 3 only */
+        if (sceSysregGetTachyonVersion() > 0x004FFFFF && iob->i_unit == 3)
+            return 0;
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+
+    case 0x5001:                /* flush the unit named by iob->i_unit */
+        idx = iob->i_unit;
+        if (idx < 0 || idx >= fs->unitCount)
+            return SCE_ERROR_ERRNO_TOO_MANY_OPEN_SYSTEM_FILES;
+        unit = &fs->unitScan[idx];
+        if (!(unit->flags & 1))
+            return SCE_ERROR_KERNEL_NO_SUCH_DEVICE;
+        ret = lfatfsFlushUnit(unit);
+        if (ret < 0)
+            return ret;
+        lfatfsFlush();
+        return 0;
+
+    case 0xb803: {              /* wake the NAND and release anything blocked on the lock */
+        s32 waiters = 0;
+        lfatfsWakeNand();
+        sceKernelCancelMutex(g_mutex, 1, &waiters);
+        if (waiters > 0)
+            sceKernelPowerUnlockForUser(0);
+        return 0;
+    }
+
+    case 0xb804:                /* take the driver lock */
+        sceKernelPowerLockForUser(0);
+        if (sceKernelLockMutex(g_mutex, 1, NULL) != 0)
+            sceKernelPowerUnlockForUser(0);
+        return 0;
+
+    case 0xb805:                /* drop the driver lock */
+        sceKernelUnlockMutex(g_mutex, 1);
+        sceKernelPowerUnlockForUser(0);
+        return 0;
+
+    default:
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    }
+}
+
+typedef struct {
+    SceIoIob *iob;              /* +0x00 */
+    int       cmd;              /* +0x04 */
+    void     *argp;             /* +0x08 */
+    int       arglen;           /* +0x0c */
+    void     *bufp;             /* +0x10 */
+    int       buflen;           /* +0x14 */
+} LfatfsIoctlArg;
+
+/* 0x33d8 : trampoline run on the extended kernel stack. */
+static s32 lfatfsIoctlWorker(void *argp)
+{
+    LfatfsIoctlArg *a = (LfatfsIoctlArg *)argp;
+    return lfatfsRealIoctl(a->iob, a->cmd, a->argp, a->arglen, a->bufp, a->buflen);
+}
+
+/*
+ * 0x1e84 : ioctl entry. Checks write permission, takes the power lock and driver
+ * mutex, flushes, then runs the back-end on an extended kernel stack.
+ */
+static int lfatfsDrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, void *outdata, SceSize outlen)
+{
+    LfatfsIoctlArg arg;
+    int ret;
+
+    ret = lfatfsCheckWritePerm(iob);
+    if (ret != 0)
+        return ret;
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    arg.iob    = iob;
+    arg.cmd    = cmd;
+    arg.argp   = indata;
+    arg.arglen = (int)inlen;
+    arg.bufp   = outdata;
+    arg.buflen = (int)outlen;
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsIoctlWorker, &arg);
+    lfatfsFlush();
+
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
+
 /* 0x293c : cancel is not supported by the flashfat filesystem. */
 static int lfatfsDrvCancel(SceIoIob *iob) { (void)iob; return SCE_ERROR_ERRNO_NOT_SUPPORTED; }
 
