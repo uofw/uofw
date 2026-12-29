@@ -2965,10 +2965,125 @@ s32 sceUmdManChangePowerMode(void *drive, s32 mode)
     return ret;
 }
 
-// 0x87c0  0xbe985da1  TODO: reverse
-s32 sceUmdMan_driver_BE985DA1(void)
+/*
+ * 0x8afc - fill the vendor setup mode page held in 'buf' ahead of the MODE
+ * SELECT phase of sceUmdMan_driver_BE985DA1. The common word0 is stored as a
+ * big-endian 32-bit value at byte 12 (with the page length byte 11 set to 2);
+ * the remaining parameters depend on the drive signature: a UMD drive (0xB0)
+ * takes two big-endian words at bytes 20 and 24, a CD drive (0xC0) a single
+ * word at byte 16. Any other signature is rejected with 0x80010016.
+ */
+static int umdManFillSetupModePage(u32 sig, u32 word0, u32 umdWord1,
+                                   u32 umdWord2, u32 cdWord, u8 *buf)
+    __attribute__((noinline));
+static int umdManFillSetupModePage(u32 sig, u32 word0, u32 umdWord1,
+                                   u32 umdWord2, u32 cdWord, u8 *buf)
 {
-    return 0;
+    buf[11] = 2;
+    buf[12] = (u8)(word0 >> 24);
+    buf[13] = (u8)(word0 >> 16);
+    buf[14] = (u8)(word0 >> 8);
+    buf[15] = (u8)word0;
+
+    if (sig == 0xB0) {
+        buf[20] = (u8)(umdWord1 >> 24);
+        buf[21] = (u8)(umdWord1 >> 16);
+        buf[22] = (u8)(umdWord1 >> 8);
+        buf[23] = (u8)umdWord1;
+        buf[24] = (u8)(umdWord2 >> 24);
+        buf[25] = (u8)(umdWord2 >> 16);
+        buf[26] = (u8)(umdWord2 >> 8);
+        buf[27] = (u8)umdWord2;
+        return 0;
+    }
+    if (sig == 0xC0) {
+        buf[16] = (u8)(cdWord >> 24);
+        buf[17] = (u8)(cdWord >> 16);
+        buf[18] = (u8)(cdWord >> 8);
+        buf[19] = (u8)cdWord;
+        return 0;
+    }
+    return 0x80010016;
+}
+
+/*
+ * 0x87c0  0xBE985DA1 - vendor setup MODE SENSE / MODE SELECT round trip. The
+ * drive's vendor setup page (page byte 26, transfer length 28 on a UMD drive
+ * or 20 otherwise) is first read with a MODE SENSE (opcode 0x5A), then the
+ * parameter words are written into it (umdManFillSetupModePage) and the page is
+ * written back with a MODE SELECT (opcode 0x55) whose command byte 0 carries
+ * 'modeFlag' bit 0 under 0x10. Each phase retries under a five-second command
+ * alarm: a fired command timer soft-resets the ATA bus and re-arms a one-second
+ * alarm, a busy status (0x8021100F) issues a REQUEST SENSE into the drive
+ * context scratch (drive + 40), and 0x80211020 fails out as 0x80210001. The
+ * MODE SELECT phase waits a millisecond between attempts; the MODE SENSE phase
+ * spins without delay.
+ */
+s32 sceUmdMan_driver_BE985DA1(void *drive, u32 word0, u32 umdWord1,
+                              u32 umdWord2, u32 cdWord, s32 modeFlag)
+{
+    u8 cdb[16];
+    u8 buf[32];
+    SceUID alarmId;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+
+    /* phase 1: MODE SENSE the vendor setup page into buf */
+    cdb[0] = 8;
+    cdb[1] = 26;
+    *(u16 *)(cdb + 4) =
+        (UMDMAN_ATA_SIGNATURE((SceAtaCtx *)(*(void **)drive)) == 0xB0) ? 28 : 20;
+
+    alarmId = sceUmdManSetAlarm(5000000);
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            sceAtaDoSoftResetBit();
+            alarmId = sceUmdManSetAlarm(1000000);
+        }
+        ret = sceUmdExecModSenseCmd(drive, cdb, buf);
+        if (ret == 0)
+            break;
+        if ((u32)ret == 0x8021100F) {
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        } else if ((u32)ret == 0x80211020) {
+            sceUmdManCancelAlarm(alarmId);
+            return 0x80210001;
+        }
+    }
+    sceUmdManCancelAlarm(alarmId);
+
+    ret = umdManFillSetupModePage(
+        UMDMAN_ATA_SIGNATURE((SceAtaCtx *)(*(void **)drive)),
+        word0, umdWord1, umdWord2, cdWord, buf);
+    if (ret != 0)
+        return ret;
+
+    /* phase 2: MODE SELECT the modified page back */
+    cdb[0] = (u8)((modeFlag & 1) | 0x10);
+    *(u16 *)(cdb + 4) =
+        (UMDMAN_ATA_SIGNATURE((SceAtaCtx *)(*(void **)drive)) == 0xB0) ? 28 : 20;
+
+    alarmId = sceUmdManSetAlarm(5000000);
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            sceAtaDoSoftResetBit();
+            alarmId = sceUmdManSetAlarm(1000000);
+        }
+        ret = sceUmdExecModSelectCmd(drive, cdb, buf);
+        if (ret == 0) {
+            sceUmdManCancelAlarm(alarmId);
+            return 0;
+        }
+        if ((u32)ret == 0x8021100F) {
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        } else if ((u32)ret == 0x80211020) {
+            sceUmdManCancelAlarm(alarmId);
+            return 0x80210001;
+        }
+        sceKernelDelayThread(1000);
+    }
 }
 
 /* 0x9278  0x3C8C523D - register an insert/eject UMD callback */
