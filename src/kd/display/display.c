@@ -71,7 +71,9 @@ static s32 suspendFrameClock(void);
 static s32 programFrameBufToHw(s32 topAddr, s32 width, s32 height, s32 sync, s32 pixelFormat);
 static s32 vblankSetup(void);
 static s32 vblankSubIntrHandler(void);
-static s32 clearScreen(s32 mode, s32 arg1, s32 edramOffset, s32 color);
+static s32 clearScreen(s32 mode, s32 bufferWidth, s32 framesLeft, s32 fadeStep);
+static s32 geBuildClearList(s32 texAddr, s32 fbAddr, s32 bufferWidth, s32 mode,
+                            s32 width, s32 height, s32 color);
 static s32 displayInitCallback(void *data, s32 arg, void *opt);
 static s32 applyBacklightPwm(s32 level);
 s32 sceDisplayEnd(void);
@@ -94,6 +96,45 @@ SceSysEventHandler g_displaySysEvent = {
 /* .bss */
 static SceDisplay g_display;
 static SceDisplayVblank g_vblank;
+static SceDisplayGeClear g_geClear;
+
+/* Pack a GE command word: command byte in the top 8 bits, 24-bit argument. */
+#define GE_CMD(cmd, arg) (((u32)(cmd) << 24) | ((u32)(arg) & 0x00FFFFFF))
+
+/*
+ * GE display-list template for the screen clear. clearScreen() copies these 24
+ * command words into the EDRAM list buffer, then geBuildClearList() patches the
+ * framebuffer/texture addresses, pixel format and screen size into the slots
+ * marked below before appending the sprite vertices. The list textures the old
+ * screen onto a scratch buffer as eight sprites, so the fade keeps the picture
+ * while dimming it.
+ */
+static const u32 g_geClearTemplate[24] = {
+    GE_CMD(SCE_GE_CMD_FBP, 0),           /* 0x00 patched: dst framebuffer low  */
+    GE_CMD(SCE_GE_CMD_FBW, 0),           /* 0x04 patched: dst stride + addr hi  */
+    GE_CMD(SCE_GE_CMD_FPF, 3),           /* 0x08 patched: framebuffer pixel fmt */
+    GE_CMD(SCE_GE_CMD_SCISSOR1, 0),      /* 0x0C scissor top-left (0,0)         */
+    GE_CMD(SCE_GE_CMD_SCISSOR2, 0),      /* 0x10 patched: scissor bottom-right  */
+    GE_CMD(SCE_GE_CMD_REGION1, 0),       /* 0x14 drawing region top-left        */
+    GE_CMD(SCE_GE_CMD_REGION2, 0),       /* 0x18 patched: drawing region size   */
+    GE_CMD(SCE_GE_CMD_OFFSETX, 0),       /* 0x1C offset x = 0                   */
+    GE_CMD(SCE_GE_CMD_OFFSETY, 0),       /* 0x20 offset y = 0                   */
+    GE_CMD(SCE_GE_CMD_TMODE, 0),         /* 0x24 texture mode                   */
+    GE_CMD(SCE_GE_CMD_TBP0, 0),          /* 0x28 patched: texture address low   */
+    GE_CMD(SCE_GE_CMD_TBW0, 0),          /* 0x2C patched: texture stride + hi   */
+    GE_CMD(SCE_GE_CMD_TSIZE0, 0x0909),   /* 0x30 texture size 512x512           */
+    GE_CMD(SCE_GE_CMD_TPF, 3),           /* 0x34 patched: texture pixel format  */
+    GE_CMD(SCE_GE_CMD_TWRAP, 0x0101),    /* 0x38 texture wrap = clamp/clamp     */
+    GE_CMD(SCE_GE_CMD_TFUNC, 0),         /* 0x3C texture function = modulate    */
+    GE_CMD(SCE_GE_CMD_TME, 1),           /* 0x40 texture mapping enable         */
+    GE_CMD(SCE_GE_CMD_OFFSET, 0),        /* 0x44 vertex-address offset base     */
+    GE_CMD(SCE_GE_CMD_VTYPE, 0x80011E),  /* 0x48 vertex type: tex u16+c8888+xyz */
+    GE_CMD(SCE_GE_CMD_BASE, 0),          /* 0x4C patched: vertex address base   */
+    GE_CMD(SCE_GE_CMD_VADR, 0),          /* 0x50 patched: vertex address low    */
+    GE_CMD(SCE_GE_CMD_PRIM, 0x060010),   /* 0x54 draw 16 sprite vertices        */
+    GE_CMD(SCE_GE_CMD_FINISH, 0),        /* 0x58 finish                         */
+    GE_CMD(SCE_GE_CMD_END, 0)            /* 0x5C end                            */
+};
 
 /* ------------------------------------------------------------------------- */
 /* Module entry points                                                       */
@@ -681,10 +722,10 @@ s32 sceDisplayInit(void)
 
 /* ------------------------------------------------------------------------- */
 /* Init closure - stubbed callees, fleshed out in the following commits. The  */
-/* three stubs called for their (ignored) side effects - vblankSetup,         */
-/* clearScreen, applyBacklightPwm - are optimised away here because they do    */
-/* nothing yet; their sceDisplayInit call sites become verifiable once each    */
-/* real body lands. The address-taken stubs are emitted as-is.                */
+/* stubs called for their (ignored) side effects - vblankSetup - are optimised */
+/* away here because they do nothing yet; their sceDisplayInit call sites      */
+/* become verifiable once each real body lands. The address-taken stubs are    */
+/* emitted as-is.                                                             */
 /* ------------------------------------------------------------------------- */
 
 /* 0x000025AC */
@@ -699,13 +740,109 @@ static s32 vblankSubIntrHandler(void)
     return SCE_ERROR_OK;
 }
 
-/* 0x00002BCC */
-static s32 clearScreen(s32 mode, s32 arg1, s32 edramOffset, s32 color)
+/*
+ * 0x00002E1C
+ *
+ * Build one screen-clear GE display list in the EDRAM list buffer and queue it.
+ * The static command template is copied in, then the destination framebuffer
+ * (fbAddr), the source texture (texAddr, the picture being faded) and the
+ * screen geometry are patched into their command slots. Eight textured sprites
+ * tile the 480x272 screen in 64-pixel columns. Returns the GE queue id.
+ */
+static s32 geBuildClearList(s32 texAddr, s32 fbAddr, s32 bufferWidth, s32 mode,
+                            s32 width, s32 height, s32 color)
 {
-    (void)mode;
-    (void)arg1;
-    (void)edramOffset;
-    (void)color;
+    u32 *list = (u32 *)g_geClear.listBuf;
+    s32 vtxAddr = g_geClear.listBuf + 0x60;
+    SceDisplayClearVertex *vtx = (SceDisplayClearVertex *)vtxAddr;
+    s32 i;
+
+    for (i = 0; i < 24; i++)
+        list[i] = g_geClearTemplate[i];
+
+    /* Destination framebuffer: low 24 bits of the address, then stride plus
+     * the high nibble of the address. */
+    list[0] = GE_CMD(SCE_GE_CMD_FBP, (u32)fbAddr);
+    list[1] = GE_CMD(SCE_GE_CMD_FBW, ((((u32)fbAddr >> 24) & 0xF) << 16) | (u32)bufferWidth);
+    list[2] = GE_CMD(SCE_GE_CMD_FPF, mode);
+    /* Scissor and drawing region cover the whole (width x height) screen. */
+    list[4] = GE_CMD(SCE_GE_CMD_SCISSOR2, ((u32)(height - 1) << 10) | (u32)(width - 1));
+    list[6] = GE_CMD(SCE_GE_CMD_REGION2, ((u32)(height - 1) << 10) | (u32)(width - 1));
+    /* Source texture: the picture being faded. */
+    list[10] = GE_CMD(SCE_GE_CMD_TBP0, (u32)texAddr);
+    list[11] = GE_CMD(SCE_GE_CMD_TBW0, ((((u32)texAddr >> 24) & 0xF) << 16) | (u32)bufferWidth);
+    list[13] = GE_CMD(SCE_GE_CMD_TPF, mode);
+    /* Vertex array address (high nibble in BASE, low 24 bits in VADR). */
+    list[19] = GE_CMD(SCE_GE_CMD_BASE, (((u32)vtxAddr >> 24) & 0xF) << 16);
+    list[20] = GE_CMD(SCE_GE_CMD_VADR, (u32)vtxAddr);
+
+    for (i = 0; i < 8; i++) {
+        s32 x1 = i * 64;
+        s32 x2 = x1 + 64;
+        vtx[0].u = (u16)x1;
+        vtx[0].v = 0;
+        vtx[0].color = (u32)color;
+        vtx[0].x = (u16)x1;
+        vtx[0].y = 0;
+        vtx[0].z = 0;
+        vtx[1].u = (u16)x2;
+        vtx[1].v = (u16)height;
+        vtx[1].color = (u32)color;
+        vtx[1].x = (u16)x2;
+        vtx[1].y = (u16)height;
+        vtx[1].z = 0;
+        vtx += 2;
+    }
+
+    sceKernelDcacheWritebackRange((void *)g_geClear.listBuf, 352);
+    return sceGeListEnQueue((void *)g_geClear.listBuf, NULL, -1, NULL);
+}
+
+/*
+ * 0x00002BCC
+ *
+ * Start a fade-to-black screen clear. The current picture is captured as a
+ * texture and re-drawn into two scratch framebuffers at full intensity; the
+ * VBLANK worker then lowers the intensity by fadeStep each frame, for up to
+ * framesLeft frames. mode selects the pixel format (0..2 are 16bpp, 3 is
+ * 32bpp), which sets how far past the visible framebuffer the two scratch
+ * buffers sit.
+ */
+static s32 clearScreen(s32 mode, s32 bufferWidth, s32 framesLeft, s32 fadeStep)
+{
+    s32 edramAddr;
+    s32 listId;
+
+    edramAddr = sceGeEdramGetAddr();
+    g_geClear.framesLeft = framesLeft;
+    g_geClear.fadeStep = fadeStep;
+    g_geClear.intensity = 255;
+    g_geClear.mode = mode;
+    g_geClear.bufferWidth = bufferWidth;
+    g_geClear.bufIndex = 0;
+
+    if (mode >= 0) {
+        s32 frameSize = bufferWidth * 17; /* bytesPerPixel * 272, factored */
+
+        if (mode < 3) {
+            /* 16bpp: one and two frames past the visible buffer. */
+            g_geClear.fb0 = edramAddr + (frameSize << 5);
+            g_geClear.fb1 = edramAddr + (frameSize << 6);
+        } else if (mode == 3) {
+            /* 32bpp: twice the stride. */
+            g_geClear.fb0 = edramAddr + (frameSize << 6);
+            g_geClear.fb1 = edramAddr + (frameSize << 7);
+        }
+    }
+
+    g_geClear.listBuf = edramAddr + bufferWidth * 3264;
+
+    listId = geBuildClearList(sceGeEdramGetAddr(), g_geClear.fb0,
+                              bufferWidth, mode, 480, 272, 0x00FFFFFF);
+    sceGeListSync(listId, 0);
+    listId = geBuildClearList(listId, g_geClear.fb1,
+                              bufferWidth, mode, 480, 272, 0x00FFFFFF);
+    sceGeListSync(listId, 0);
     return SCE_ERROR_OK;
 }
 

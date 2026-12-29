@@ -108,6 +108,40 @@ typedef struct {
     SceUID eventFlagId; // 0x38
 } SceDisplayVblank;
 
+/*
+ * One textured sprite made of two vertices (top-left, bottom-right), in the
+ * GE "texture u16 + colour 8888 + position u16" vertex format. Eight of these
+ * tile the 480x272 screen in 64-pixel columns; clearScreen() draws them with a
+ * colour that the VBLANK worker fades down to black. 16 bytes per vertex.
+ */
+typedef struct {
+    u16 u; // 0x00 texture u coordinate
+    u16 v; // 0x02 texture v coordinate
+    u32 color; // 0x04
+    u16 x; // 0x08 screen x
+    u16 y; // 0x0A screen y
+    u16 z; // 0x0C
+    u16 reserved0x0E; // 0x0E
+} SceDisplayClearVertex;
+
+/*
+ * Work area for the GE screen-clear/fade. clearScreen() fills it in, builds two
+ * GE display lists (one per scratch framebuffer) into the EDRAM list buffer and
+ * kicks them off; the VBLANK worker then steps the fade one frame at a time by
+ * lowering intensity and re-drawing. 36 bytes, a single static instance.
+ */
+typedef struct {
+    s32 mode; // 0x00 pixel-format / command mode
+    s32 bufferWidth; // 0x04 line stride in pixels
+    s32 framesLeft; // 0x08 remaining fade frames
+    s32 fadeStep; // 0x0C intensity decrement per frame
+    s32 intensity; // 0x10 current fade intensity (starts at 255)
+    s32 bufIndex; // 0x14 which scratch framebuffer is next (0/1)
+    s32 fb0; // 0x18 first scratch framebuffer (EDRAM address)
+    s32 fb1; // 0x1C second scratch framebuffer (EDRAM address)
+    s32 listBuf; // 0x20 GE display-list buffer (EDRAM address)
+} SceDisplayGeClear;
+
 /* ----- Display-controller MMIO registers (accessed through HW()). ----- */
 
 /*
