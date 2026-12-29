@@ -47,8 +47,12 @@ static s32    g_cmdTimerExpired;        /* v0xA3A4 - command-timeout alarm fired
 static s32    g_dmaAlarmFired;          /* v0xA3A0 - DMA transfer-timeout alarm fired flag */
 static SceUID g_dmaEvf;                  /* v0x00C0 - DMA handshake event flag id */
 static s32    g_dmaSel;                  /* v0x00E0 - current DMA operation selector */
-static s32    g_dmaSel9CtxA;             /* v0x01C0 - DMA sel-9 (alloc) context A (TODO) */
+static s32    g_dmaSel9CtxA;             /* v0x01C0 - DMA sel-9 (alloc) context A (TODO);
+                                          * its word also holds the SPK format-version bits
+                                          * read by GetFmtVersion / SPKCheckAuth */
 static s32    g_dmaSel9CtxB;             /* v0x824C - DMA sel-9 (alloc) context B (TODO) */
+static s32    g_spkFwRev;                /* v0x0194 - SPK firmware revision word, stored
+                                          * with a +0x30000 bias (see F31D8208 / setter) */
 static s32    g_bootFrom;               /* v0xA25C - BootFrom media kind (from init) */
 static s32    g_errorStatus;            /* v0x91C8 - last error status word */
 
@@ -431,10 +435,18 @@ s32 module_reboot_before(SceSize argc, const void *argp)
 
 /* ---- remaining exports (stubs) ---- */
 
-// 0x2148  0xf5b8ed7b  TODO: reverse
+// 0x2148  0xf5b8ed7b
+/* Decode the SPK format-version word into a small version code: bit 16 set
+ * (0x10000) means version 1; otherwise bit 8 or bit 16 within the 0x10100
+ * mask means version 2; neither means 0. The word is read through the same
+ * accessor the sel-9 path uses (inlined here to a direct load). */
 s32 sceUmdManGetFmtVersion(void)
 {
-    return 0;
+    s32 fmt = g_dmaSel9CtxA;
+
+    if ((fmt & 0x10000) != 0)
+        return 1;
+    return (fmt & 0x10100) != 0 ? 2 : 0;
 }
 
 // 0x2478  0xfb74b6e9  TODO: reverse
@@ -445,16 +457,19 @@ s32 __attribute__((noinline)) sceUmdManSPKGetMKI(void)
     return 0;
 }
 
-// 0x2944  0xaef07041  TODO: reverse
+// 0x2944  0xaef07041
+/* Authentication is considered satisfied while the SPK format-version word is
+ * at or below 0x10001 (a signed comparison in retail). */
 s32 sceUmdManSPKCheckAuth(void)
 {
-    return 0;
+    return g_dmaSel9CtxA <= 0x10001 ? 1 : 0;
 }
 
-// 0x2970  0xf31d8208  TODO: reverse
+// 0x2970  0xf31d8208
+/* Return the stored SPK firmware revision with its +0x30000 bias removed. */
 s32 sceUmdMan_driver_F31D8208(void)
 {
-    return 0;
+    return g_spkFwRev - 0x30000;
 }
 
 // 0x2f68  0xda67b566  TODO: reverse
