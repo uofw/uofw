@@ -393,3 +393,137 @@ int sceUsbbdUnregister(struct UsbDriver *drv)
     sceKernelSignalSema(g_ctrl.sema, 1);
     return ret;
 }
+
+/*
+ * One entry of the list sceUsbGetDrvList fills in. The caller sets .size to
+ * sizeof(struct UsbDriverName) on every entry; the bus driver rejects the
+ * call otherwise. .flags marks where the driver came from (built-in vs
+ * registered).
+ */
+struct UsbDriverName {
+    /* 0x00 */ s32 size;          /* caller sets this to sizeof(struct UsbDriverName) */
+    /* 0x04 */ char name[32];
+    /* 0x24 */ u32 flags;         /* 1 = built-in driver, 2 = registered driver */
+    /* 0x28 */ u32 reserved[2];
+};
+
+#define USB_DRV_STATE_ACTIVE      1   /* bus started, or a built-in driver */
+#define USB_DRV_STATE_REGISTERED  2   /* bus stopped, or a registered driver */
+
+// Subroutine sceUsbGetDrvState - Address 0x00007FE4 - Export 0x112CC951
+int sceUsbGetDrvState(const char *name)
+{
+    s32 oldK1;
+    int ret;
+
+    if (name == NULL)
+        return SCE_ERROR_INVALID_POINTER;
+
+    oldK1 = pspShiftK1();
+    if (sceKernelIsIntrContext()) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_ILLEGAL_CONTEXT;
+    }
+    if (!pspK1PtrOk(name) || !pspK1PtrOk(name + strlen(name))) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_POINTER;
+    }
+
+    ret = sceKernelWaitSema(g_ctrl.sema, 1, NULL);
+    if (ret < 0) {
+        pspSetK1(oldK1);
+        return ret;
+    }
+
+    if (strncmp(name, "USBBusDriver", 12) == 0)
+        ret = (g_ctrl.started == 1) ? USB_DRV_STATE_ACTIVE : USB_DRV_STATE_REGISTERED;
+    else if (usbFindDriver(g_ctrl.sysDriverList, name) != NULL)
+        ret = USB_DRV_STATE_ACTIVE;
+    else if (usbFindDriver(g_ctrl.driverList, name) != NULL)
+        ret = USB_DRV_STATE_REGISTERED;
+    else
+        ret = SCE_ERROR_USB_DRIVER_NOT_FOUND;
+
+    sceKernelSignalSema(g_ctrl.sema, 1);
+    pspSetK1(oldK1);
+    return ret;
+}
+
+/* Copy a driver name into one output entry, truncated to 31 chars + NUL. */
+static void usbFillDrvName(struct UsbDriverName *out, const char *name, u32 flags)
+{
+    u32 n = strlen(name);
+
+    if (n >= sizeof(out->name))
+        n = sizeof(out->name) - 1;
+    strncpy(out->name, name, n);
+    out->name[n] = '\0';
+    out->flags = flags;
+}
+
+// Subroutine sceUsbGetDrvList - Address 0x00007D80 - Export 0x4E537366
+int sceUsbGetDrvList(u32 flags, struct UsbDriverName *list, int size)
+{
+    s32 oldK1;
+    s32 count;
+    s32 i;
+    int ret;
+    struct UsbDriver *drv;
+    struct UsbDriverName *out;
+
+    if (size > 0 && list == NULL)
+        return SCE_ERROR_INVALID_POINTER;
+    if ((flags & 3) == 0)
+        return SCE_ERROR_INVALID_FLAG;
+
+    oldK1 = pspShiftK1();
+    if (sceKernelIsIntrContext()) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_ILLEGAL_CONTEXT;
+    }
+    if (!pspK1DynBufOk(list, size * (int)sizeof(struct UsbDriverName))) {
+        pspSetK1(oldK1);
+        return SCE_ERROR_INVALID_VALUE;
+    }
+
+    for (i = 0; i < size; i++) {
+        if (list[i].size != (int)sizeof(struct UsbDriverName)) {
+            pspSetK1(oldK1);
+            return SCE_ERROR_INVALID_VALUE;
+        }
+    }
+
+    ret = sceKernelWaitSema(g_ctrl.sema, 1, NULL);
+    if (ret < 0) {
+        pspSetK1(oldK1);
+        return ret;
+    }
+
+    count = 0;
+    out = list;
+    if (flags & 1) {
+        for (drv = g_ctrl.sysDriverList; drv != NULL; drv = drv->link) {
+            if (count < size)
+                usbFillDrvName(out++, drv->name, 1);
+            count++;
+        }
+    }
+    if (flags & 2) {
+        for (drv = g_ctrl.driverList; drv != NULL; drv = drv->link) {
+            if (count < size)
+                usbFillDrvName(out++, drv->name, 2);
+            count++;
+        }
+    }
+
+    /* Clear the entries past the ones that were filled (count stays the total). */
+    for (i = count; i < size; i++) {
+        out->name[0] = '\0';
+        out->flags = 0;
+        out++;
+    }
+
+    sceKernelSignalSema(g_ctrl.sema, 1);
+    pspSetK1(oldK1);
+    return count;
+}
