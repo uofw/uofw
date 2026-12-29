@@ -625,13 +625,59 @@ static int lfatfsStartAssignThread(int argc)
     return 0;
 }
 
-/* 0x355c : assign flashN: + flashfatN: onto the lflash partitions. */
+/*
+ * 0x355c : the "SceLfatfsAssign" thread body. It assigns the user-visible
+ * "flashN:" mount points (with their "flashfatN:" FAT filesystem) onto the
+ * "lflash0:0,N" block-device partitions. flash0: and flash1: are always
+ * assigned; flash2: is assigned for the VSH, a game or an application, and
+ * flash3: only on later hardware and only for the VSH (an application re-reads
+ * the boot source instead). On any error the thread records -1 in
+ * g_assignThreadId and exits. The thread never returns normally.
+ */
 static s32 lfatfsAssignThread(SceSize args, void *argp)
 {
+    int ret;
+    int type;
+
     (void)args;
     (void)argp;
-    /* TODO: reverse full assign sequence from 0x355c. */
-    return 0;
+
+    ret = sceIoAssign("flash0:", "lflash0:0,0", "flashfat0:", 1, NULL, 0);
+    if (ret < 0) {
+        g_assignThreadId = -1;
+        sceKernelExitDeleteThread(ret);
+    }
+
+    ret = sceIoAssign("flash1:", "lflash0:0,1", "flashfat1:", 0, NULL, 0);
+    if (ret < 0) {
+        g_assignThreadId = -1;
+        sceKernelExitDeleteThread(ret);
+    }
+
+    type = sceKernelApplicationType();
+    if (type == SCE_INIT_APPLICATION_VSH || type == SCE_INIT_APPLICATION_GAME
+            || type == SCE_INIT_APPLICATION_APP) {
+        ret = sceIoAssign("flash2:", "lflash0:0,2", "flashfat2:", 0, NULL, 0);
+        if (ret < 0) {
+            g_assignThreadId = -1;
+            sceKernelExitDeleteThread(ret);
+        }
+    }
+
+    if (sceSysregGetTachyonVersion() > 0x004FFFFF) {
+        type = sceKernelApplicationType();
+        if (type == SCE_INIT_APPLICATION_VSH) {
+            ret = sceIoAssign("flash3:", "lflash0:0,3", "flashfat3:", 1, NULL, 0);
+            if (ret < 0)
+                pspBreak(0);        /* fatal: flash3: must assign here */
+        } else if (type == SCE_INIT_APPLICATION_APP) {
+            sceKernelBootFrom();
+        }
+    }
+
+    g_assignThreadId = -1;
+    sceKernelExitDeleteThread(0);
+    return 0;   /* not reached */
 }
 
 /*
