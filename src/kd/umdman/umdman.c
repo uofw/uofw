@@ -2894,10 +2894,10 @@ s32 sceUmdMan_driver_17F40D76(void)
     return 0;
 }
 
-// 0xc8c8  0x1fe34641  TODO: reverse
+/* 0xc8c8  0x1fe34641 - issue an ATA soft reset to the drive */
 s32 sceUmdManSoftReset(void)
 {
-    return 0;
+    return sceAtaDoSoftResetBit();
 }
 
 /* 0xc8e4  0x3A05AC3C - query whether the drive is a UMD drive (via ATA) */
