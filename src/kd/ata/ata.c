@@ -869,7 +869,47 @@ s32 sceAtaGetByteLimitCount(u32 count)
         return 32768;
     return 16384;
 }
-s32 sceAtaCheckPacketCmdCompleteIE(void) { return 0; }
+/*
+ * Interrupt-enabled companion to sceAtaCheckPacketCmdComplete: the same
+ * completion poll but with a 50 ms timeout and without the UMD drive service
+ * or inter-poll delay. Only null-checks ctx. Returns 0 on completion.
+ */
+s32 sceAtaCheckPacketCmdCompleteIE(SceAtaCtx *ctx)
+{
+    SceUID to;
+    s32 r;
+
+    if (ctx == NULL)
+        return 0x80010016;
+
+    sceKernelDelayThread(27);
+    to = ataStartTimeout(0xC350);               /* 50 ms */
+    if (to < 0)
+        return to;
+
+    r = 0;
+    for (;;) {
+        u8 intReason = ATA_HW8(ATA_REG_INT_REASON);
+        u8 altStatus = ATA_HW8(ATA_REG_ALT_STATUS);
+
+        if (altStatus & ATA_STATUS_ERR) {
+            r = 0x8021100F;
+            break;
+        }
+        if (ataTimedOut())
+            return SCE_ERROR_ERRNO_ETIMEDOUT;   /* retail leaves the alarm armed */
+
+        if (!(intReason & ATA_INT_REASON_IO))   continue;
+        if (!(intReason & ATA_INT_REASON_CD))   continue;
+        if (intReason & ATA_INT_REASON_REL)     continue;
+        if ((s8)altStatus < 0)                  continue;   /* BSY still set */
+        if (altStatus & ATA_STATUS_DRQ)         continue;
+        break;                                  /* complete */
+    }
+
+    ataStopTimeout(to);
+    return r;
+}
 /**
  * Wait, under an interrupt-enabled 50 ms timeout, for the drive's BSY bit to
  * clear. Unlike sceAtaWaitBusBusy1 this polls cooperatively (sleeping 100 us
@@ -1010,7 +1050,61 @@ s32 sceAtaCheckXferReady(s32 device, s32 waitMode, s32 xferKind)
     ataStopTimeout(0);
     return 0;
 }
-s32 sceAtaCheckPacketCmdComplete(SceAtaCtx *ctx) { (void)ctx; return 0; }
+/*
+ * Poll the ATAPI interrupt-reason and alternate-status registers until the
+ * packet command has run to completion (command phase done, no data pending)
+ * or fails. Uses a 60-second command timeout and services the UMD drive on
+ * each pass. Returns 0 on completion.
+ */
+s32 sceAtaCheckPacketCmdComplete(SceAtaCtx *ctx)
+{
+    SceUID to;
+    s32 r;
+    s32 iter;
+
+    if (ctx == NULL)
+        return 0x80010016;
+
+    sceKernelDelayThread(27);
+    to = ataStartTimeout(0x3938700);            /* 60 s */
+    if (to < 0)
+        return to;
+
+    r = 0;
+    for (iter = 0; ; ) {
+        u8 intReason = ATA_HW8(ATA_REG_INT_REASON);
+        u8 altStatus = ATA_HW8(ATA_REG_ALT_STATUS);
+
+        if (altStatus & ATA_STATUS_ERR) {
+            r = 0x8021100F;
+            break;
+        }
+        if (altStatus == 0 && intReason == 0) {
+            r = 0x80211017;
+            break;
+        }
+        if (ataTimedOut())
+            return 0xC0212004;                  /* retail leaves the alarm armed */
+
+        r = ataServiceDrive((s8)ctx->device);
+        if (r != 0)
+            break;
+
+        if (iter != 0)
+            sceKernelDelayThread(50);
+        iter++;
+
+        if (!(intReason & ATA_INT_REASON_IO))   continue;
+        if (!(intReason & ATA_INT_REASON_CD))   continue;
+        if (intReason & ATA_INT_REASON_REL)     continue;
+        if ((s8)altStatus < 0)                  continue;   /* BSY still set */
+        if (altStatus & ATA_STATUS_DRQ)         continue;
+        break;                                  /* complete: r == 0 */
+    }
+
+    ataStopTimeout(to);
+    return r;
+}
 
 s32 sceAtaExecPacketCmdIE(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
     s32 secCount, s32 arg6, s32 arg7)
@@ -1020,7 +1114,23 @@ s32 sceAtaExecPacketCmdIE(SceAtaCtx *ctx, s32 devCtl, s32 lenBytes, s32 feature,
     return 0;
 }
 
-s32 sceAtaCheckDeviceReady(void) { return 0; }
+/*
+ * Report whether the drive described by @p ctx is ready. State byte 2 means
+ * ready (returns 1); otherwise the bus is rescanned, the device reselected,
+ * and a not-ready status is returned.
+ */
+s32 sceAtaCheckDeviceReady(SceAtaCtx *ctx)
+{
+    if (ctx == NULL)
+        return 0x80010016;
+
+    if ((s8)ctx->reserved01[0] == 2)
+        return 1;
+
+    sceAtaScanDevice();
+    sceAtaSelectDevice((s8)ctx->device);
+    return 0x80210001;
+}
 
 s32 sceAtaExecSetFeaturesCmd(SceAtaCtx *ctx, s32 feature, s32 arg3, s32 arg4,
     s32 arg5)
