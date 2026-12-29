@@ -82,6 +82,8 @@ extern s32 sceUmdMan_driver_C8D137FA(const void *senseBuf); /* map SCSI sense da
 extern s32 sceUmdMan_driver_77E81350(void *drive, const void *scsiCmd); /* execute a short SCSI command */
 extern u32 sceUmdMan_driver_F31D8208(void);                 /* base LBA offset for the current medium */
 extern void *sceUmdMan_driver_D1478023(void);               /* return the current drive context */
+extern s32 sceUmdMan_driver_3A05AC3C(void);                 /* a cached disc-info snapshot is available */
+extern s32 sceUmdMan_driver_78287331(SceUmdDiscInfo *info); /* fill a UMD disc-info buffer from the drive */
 
 /*
  * sceUmdCache_driver entry points used by the read path (no public header). The
@@ -324,12 +326,13 @@ static int umd9660DrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, Sce
 /* Internal helpers (named by retail address until behaviour is finalised). */
 static Umd9660Ctx *umd9660GetCtx(void);               /* sub_1c50 */
 static Umd9660Pool *umd9660GetPool(s32 index);        /* sub_1c5c */
-static s32 umd9660_sub_61ac(void);                    /* getter: manager field 0x1420 */
+static s32 umd9660_sub_61ac(void) __attribute__((noinline)); /* getter: manager field 0x1420 (retail keeps it a standalone fn @0x61ac) */
 static u8  umd9660_sub_61c4(void);                    /* getter: manager field 0x1418 */
 static u8  umd9660_sub_61d0(void);                    /* getter: manager field 0x141a */
 static u8  umd9660_sub_61dc(void);                    /* getter: manager field 0x1419 */
 static u8  umd9660_sub_61e8(void);                    /* getter: manager field 0x141b */
 static s32 umd9660InsertEjectCb(void);                /* retail callback @0x14c8 */
+static s32 umd9660GetUmdInfoCb(SceUmdDiscInfo *info);  /* GetUMDInfo callback @0x3e04 */
 
 /* Fully-reversed leaves used by the driver callbacks. */
 static s32 umd9660CheckOpenFlags(s32 flags);          /* sub_0d58 */
@@ -492,8 +495,51 @@ static void umd9660_sub_4204(void)
     g_umd9660.unk1398 = gate;
     g_umd9660.unk139C = (gate && g_umd9660.cacheSig != 0) ? 1 : 0;
 }
-static s32 umd9660_sub_4750(void) { return 0; }
-static s32 umd9660_sub_4778(void) { return 0; }
+/*
+ * sub_3e04: GetUMDInfo callback registered with sceUmd. Runs under the umdman
+ * lock. When a cached disc-info snapshot is available it is copied into the
+ * caller's buffer by umdman; otherwise, for a DVD drive, the media type is
+ * filled from the manager's own disc-layout field. Returns 0 on success and
+ * -1 when no information can be supplied.
+ */
+static s32 umd9660GetUmdInfoCb(SceUmdDiscInfo *info)
+{
+    s32 ret;
+
+    sceUmdMan_driver_0DC8D26D();
+    if (sceUmdMan_driver_3A05AC3C() != 0) {
+        ret = sceUmdMan_driver_78287331(info);
+    } else {
+        /*
+         * present is forced to 0/1 so ret = present - 1 yields 0 (DVD media
+         * present) or -1 (no information). Written as arithmetic rather than
+         * two constant stores: at -O1 the compiler otherwise keeps the drive
+         * handle in the return register across the present branch.
+         */
+        s32 present = (sceUmdMan_driver_65E2B3E0() != 0);
+        if (present != 0)
+            info->uiMediaType = (u32)umd9660_sub_61ac();
+        ret = present - 1;
+    }
+    sceUmdMan_driver_B0A43DA7();
+    return ret;
+}
+
+/*
+ * sub_4750: register the GetUMDInfo callback, pointing it at the manager's own
+ * 8-byte disc-info buffer (manager+0x20).
+ */
+static s32 umd9660_sub_4750(void)
+{
+    return (s32)sceUmdRegisterGetUMDInfoCallBack(umd9660GetUmdInfoCb,
+                                                 (SceUmdDiscInfo *)&g_umd9660.unk0020);
+}
+
+/* sub_4778: unregister the GetUMDInfo callback. */
+static s32 umd9660_sub_4778(void)
+{
+    return (s32)sceUmdUnRegisterGetUMDInfoCallBack();
+}
 /*
  * sub_4c10: the body of umd9660CloseFile, run with interrupts disabled. Find
  * the open handle that belongs to this iob and release it back to the free
