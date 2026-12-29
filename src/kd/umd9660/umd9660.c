@@ -2510,9 +2510,10 @@ static s32 umd9660_sub_6d48(u32 start, s32 len, s32 unused, s32 ring)
  * serves a hit from the two sector buffers or issues the command through
  * sceUmdExecRead10Cmd, and drives a large SCSI-sense error-recovery loop.
  *
- * The retail routine is a single irreducible function with many back-edges
- * (the cache-extent classifier and the retry loop re-enter mid-body), so it is
- * transcribed with address-named goto labels to mirror that control flow.
+ * The read-ahead cache-extent classifier is expressed as an explicit decision
+ * on the request's relation to the cached window, and the SCSI error recovery
+ * as a bounded read-retry loop with a sense dispatch, rather than as the retail
+ * routine's address-labelled basic blocks.
  */
 static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s32 mode)
 {
@@ -2531,9 +2532,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
     s32 disp = 0;               /* s6: cache-extent disposition code */
     s32 errFlag;                /* s6 (reused in the read loop) */
     s32 hit = 0;                /* s1 */
-    s32 vFlag = 0;              /* v1 at the 0x22c0 join */
     u32 reqLbn;
-    s32 result = 0;
 
     if (cmd == NULL || unit->drive == NULL || buf == NULL || (u32)mode >= 8)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
@@ -2563,250 +2562,111 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
     }
 
     reqLbn = sc.lbnLo;
-    if (reqLbn == (u32)g_umd9660.cachedBaseLba)
-        goto L_2b94;
-    goto L_22a0;
 
-L_22a0:
-    disp = g_umd9660.cachedBaseLba;
-L_22a4:
-    if (reqLbn == (u32)(disp + 1))
-        goto L_2b3c;
-L_22b8:
-    if (reqLbn == (u32)g_umd9660.cachedBaseLba)
-        goto L_2b2c;
-    vFlag = 0;
-L_22c0:
-    if (vFlag && mode == 5 && sc.sectors == 2)
-        goto L_2b08;
-L_22e8:
-    g_umd9660.cachedEndLba = (s32)(reqLbn + sc.sectors - 1);
-    disp = 0;
-    g_umd9660.engineState = 32;
-    g_umd9660.cachedBaseLba = (s32)reqLbn;
+    /*
+     * Cache-extent classifier: relate the request to the cached window and pick
+     * a disposition (disp): 1/2 extend a single-sector mode-1/4 window forward,
+     * 3 extends a two-sector mode-5 window, 0 opens a fresh window. C is the
+     * current window base.
+     */
+    {
+        s32 C = g_umd9660.cachedBaseLba;
+        s32 m14 = (mode == 1 || mode == 4);
+        s32 hi0 = (sc.lbnHi == 0);
 
-L_230c:
+        if (reqLbn == (u32)C && hi0 && m14 && sc.sectors == 1 &&
+            g_umd9660.cacheState != 2) {
+            disp = 1;
+            g_umd9660.cachedEndLba = (s32)reqLbn;
+        } else if (reqLbn == (u32)(C + 1) && hi0 && m14 && sc.sectors == 1 &&
+                   g_umd9660.cacheState == 5) {
+            disp = 2;
+            g_umd9660.cachedEndLba = (s32)reqLbn;
+        } else if (reqLbn == (u32)C && hi0 && mode == 5 && sc.sectors == 2 &&
+                   g_umd9660.cacheState == 5) {
+            disp = 3;
+            g_umd9660.cachedEndLba = (s32)(reqLbn + 1);
+        } else {
+            disp = 0;
+            g_umd9660.cachedEndLba = (s32)(reqLbn + sc.sectors - 1);
+            g_umd9660.engineState = 32;
+            g_umd9660.cachedBaseLba = (s32)reqLbn;
+        }
+    }
+
     umd9660CacheSigWatchdog(g_umd9660.cachedBaseLba, sc.sectors);
-    if (g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED)
-        goto L_2ad0;
-    goto L_232c;
+    if (g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED && !(cmd->flags & 0xf0)) {
+        if (sceUmdCache_driver_FD44548C(sc.lbnLo, sc.lbnHi) == 0)
+            hit = (sc.flags & 8) ? 0 : 1;
+    }
 
-L_2ad0:
-    if (cmd->flags & 0xf0)
-        goto L_232c;
-    hit = 0;
-    if (sceUmdCache_driver_FD44548C(sc.lbnLo, sc.lbnHi) != 0)
-        goto L_232c;
-    hit = (sc.flags & 8) ? 0 : 1;
-
-L_232c:
-    if (!(g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED && hit))
-        goto L_2ab4;
-    ioRet = sceUmdCache_driver_BAF33C55(sc.lbnLo, sc.sectors, cmd->bytes, buf, cmd->unk18,
-                                        (cmd->flags & 1) ? 9 : mode);
-    if (ioRet < 0)
-        goto L_23a4;
-    g_umd9660.engineState = 32;
-    g_umd9660.cacheState = 0;
-    sceKernelDelayThread(500);
-    result = 1;
-    goto done;
-
-L_2ab4:
-    {
+    if (g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED && hit) {
+        /* Serve straight from the cache working set. */
+        ioRet = sceUmdCache_driver_BAF33C55(sc.lbnLo, sc.sectors, cmd->bytes, buf, cmd->unk18,
+                                            (cmd->flags & 1) ? 9 : mode);
+        if (ioRet >= 0) {
+            g_umd9660.engineState = 32;
+            g_umd9660.cacheState = 0;
+            sceKernelDelayThread(500);
+            return 1;
+        }
+        /* Cache serve failed: spin the drive up and reserve a slot. */
+        if (sceUmdMan_driver_9F106F73() < 0) {
+            s32 w = sceUmdMan_driver_0DC8D26D();
+            if (w < 0) {
+                g_umd9660.cacheState = 0;
+                return w;
+            }
+            ioRet = w;
+            ioRet = sceUmdCache_driver_BAF33C55(sc.lbnLo, sc.sectors, cmd->bytes, buf,
+                                                cmd->unk18, mode);
+            if (ioRet >= 0) {
+                g_umd9660.engineState = 32;
+                sceUmdMan_driver_B0A43DA7();
+                g_umd9660.cacheState = 0;
+                return 1;
+            }
+            /* fall through to reserve a cache slot */
+        }
+        hit = 0;
+        cacheEntry = sceUmdCache_driver_3AD8E403(sc.lbnLo, sc.sectors, &foundLba,
+                                                 &cacheBaseOut, &ioRet);
+        if (cacheEntry != NULL) {
+            hit = 1;
+            sc.sectors = (u16)foundLba;
+            modeFlag = 2;
+            umd9660InvalidateCache(cacheEntry, (s32)(foundLba << 11));
+        }
+    } else {
+        /* Fresh read: spin up and invalidate the caller's buffer. */
         s32 w = sceUmdMan_driver_0DC8D26D();
-        if (w < 0) { result = w; goto L_2a0c; }
+        if (w < 0) {
+            g_umd9660.cacheState = 0;
+            return w;
+        }
         ioRet = w;
+        umd9660InvalidateCache(buf, cmd->bytes);
     }
-    umd9660InvalidateCache(buf, cmd->bytes);
-    goto L_2400;
 
-L_23a4:
-    if (sceUmdMan_driver_9F106F73() < 0)
-        goto L_2a3c;
-L_23b4:
-    hit = 0;
-    cacheEntry = sceUmdCache_driver_3AD8E403(sc.lbnLo, sc.sectors, &foundLba, &cacheBaseOut, &ioRet);
-    if (cacheEntry != NULL) {
-        hit = 1;
-        sc.sectors = (u16)foundLba;
-        modeFlag = 2;
-        umd9660InvalidateCache(cacheEntry, (s32)(foundLba << 11));
+    if (disp == 0) {
+        sceKernelDcacheInvalidateRange(g_umd9660.sectorBuf0, 2048);
+        sceKernelDcacheInvalidateRange(g_umd9660.sectorBuf1, 2048);
     }
-L_2400:
-    if (disp == 0)
-        goto L_2a18;
-    goto L_2408;
 
-L_2a18:
-    sceKernelDcacheInvalidateRange(g_umd9660.sectorBuf0, 2048);
-    sceKernelDcacheInvalidateRange(g_umd9660.sectorBuf1, 2048);
-
-L_2408:
-    if (sceUmdGetDriveStatus() & 8)
-        goto L_29ec;
-    if (disp != 0 && g_umd9660.engineState == 16)
-        goto L_28cc;
-L_243c:
-    g_umd9660.engineState = 32;
-    if (sceUmdMan_driver_65E2B3E0() != 0 && g_umd9660.unk1398 == 0) {
-        umd9660StampReadTime();   /* 0x28bc */
+    if (sceUmdGetDriveStatus() & 8) {
+        /* Tray open: give up. */
+        sceKernelDelayThread(1000);
+        g_umd9660.engineState = 32;
+        sceUmdMan_driver_B0A43DA7();
+        g_umd9660.cacheState = 0;
+        return (s32)0xc0210004;
     }
-    alarm = sceUmdMan_driver_6519F8D1(0x3938700);
 
-    /* 0x246c: error-recovery loop context. */
-    errCtx = (mode == 3 || mode == 7);
-    errFlag = (hit != 0);
-    senseBuf = (u8 *)unit->drive + 0x28;
-
-L_24a0:
-    if (g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED && errFlag) {
-        ioRet = sceUmdMan_driver_E3716915(unit->drive, &sc, g_umd9660.sectorBuf1,
-                                          (u32)(foundLba << 11), cacheEntry,
-                                          g_umd9660.sectorBuf0, modeFlag);
-        if (ioRet == 0)
-            goto L_2814;
-        goto L_24ec;
-    }
-    /* 0x2878: alternate read variant. */
-    sceKernelGetSystemTimeLow();
-    ioRet = sceUmdMan_driver_E3716915(unit->drive, &sc, g_umd9660.sectorBuf1,
-                                      (u32)cmd->bytesDup, (u8 *)buf + cmd->unk18,
-                                      g_umd9660.sectorBuf0, mode);
-    if (ioRet != 0)
-        goto L_24ec;
-    goto L_2634;
-
-L_24ec:
-    if (sceUmdMan_driver_4FB913A3() & 0xf)
-        goto L_27f4;
-    {
-        s32 code = ioRet;
-        if ((u32)(code + 0x7fdeeff8) < 2)
-            goto L_2804;
-        if (code == (s32)0x802110d0)
-            goto L_2700;
-        if (code == (s32)0x80211017 || code == (s32)0x80010074)
-            goto L_24a0;
-        if (code == (s32)0xc0212004)
-            goto L_24a0;
-        if (code == (s32)0x80010001 || code == (s32)0x80210003)
-            goto L_2634;
-        if (code == (s32)0x80211020)
-            goto L_27f4;
-    }
-    sceUmdMan_driver_2CBE959B(unit->drive, senseBuf, 18);
-    {
-        s32 sense = sceUmdMan_driver_C8D137FA(senseBuf);
-        if (sense == (s32)0x802110b2)
-            goto L_27d0;
-        ioRet = sense;
-        if (sense == (s32)0x80211006)
-            goto L_27b8;
-        if (sense == (s32)0x80210002 || sense == (s32)0xc0210004)
-            goto L_2634;
-        if (sense == (s32)0xc0210005)
-            goto L_279c;
-        if (sense == (s32)0x802110a0)
-            goto L_2788;
-        if (sense == (s32)0x802110a1)
-            goto L_2774;
-        if (sense == (s32)0x802110b1)
-            goto L_2720;
-        if (sense == (s32)0x802110d0)
-            goto L_2700;
-    }
-    /* 0x2614: default — fall into the shared command-timer / give-up block. */
-    goto L_2618;
-
-L_2700:
-    rc.op = 2;
-    rc.unk10 = 0;
-    rc.unk14 = 0;
-    umd9660_sub_3cac(unit, &rc);
-    goto L_24a0;
-
-L_2720:
-    if (sceUmdMan_driver_1F9AFFF4(0) != 0 && retryCnt >= 6) {
-        rc.op = 2;
-        retryCnt = 0;
-        rc.unk10 = 0;
-        rc.unk14 = 0;
-        sceUmdMan_driver_17F40D76();
-        umd9660_sub_3cac(unit, &rc);
-    }
-    retryCnt++;
-    goto L_2618;
-
-L_2774:
-    *((s32 *)((u8 *)unit->drive + 0x10)) = 32;
-    *((s32 *)((u8 *)unit->drive + 0x0c)) = 32;
-    ioRet = (s32)0x80210003;
-    goto L_2634;
-
-L_2788:
-    *((s32 *)((u8 *)unit->drive + 0x10)) = 32;
-    *((s32 *)((u8 *)unit->drive + 0x0c)) = 16;
-    ioRet = (s32)0x80210003;
-    goto L_2634;
-
-L_279c:
-    {
-        s32 old = retryCnt;
-        retryCnt = old + 1;
-        if (old < 4)
-            goto L_2618;
-    }
-    goto L_2634;
-
-L_27b8:
-    sceKernelDelayThread(1000);
-    sceUmdMan_driver_1FE34641();
-    goto L_24a0;
-
-L_27d0:
-    rc.op = 1;
-    rc.unk10 = 0;
-    rc.unk14 = 0;
-    umd9660_sub_3cac(unit, &rc);
-    goto L_24a0;
-
-L_27f4:
-    ioRet = (s32)0x80210001;
-    goto L_2634;
-
-L_2804:
-    sceKernelDelayThread(1000);
-    goto L_24a0;
-
-L_2618:
-    if (sceUmdMan_driver_2CE918B1() != 1)
-        goto L_24a0;
-    sceUmdMan_driver_1FE34641();
-    ioRet = (s32)0x80010074;
-    goto L_2634;
-
-L_2814:
-    {
-        s32 off;
-        if (errCtx != 0)
-            off = (cmd->unk18 < 4) ? 0 : (cmd->unk18 & ~3);
-        else
-            off = cmd->unk18;
-        sceUmdCache_driver_867AD031(cmd->bytes, cmd->unk18, cmd->bytesDup,
-                                    g_umd9660.sectorBuf1, (u8 *)buf + off,
-                                    g_umd9660.sectorBuf0, cacheEntry, mode);
-    }
-    ioRet = sceUmdCache_driver_95E528B6(cacheBaseOut);
-    goto L_2634;
-
-L_28cc:
-    {
-        void *dst, *src;
-        s32 len;
+    if (disp != 0 && g_umd9660.engineState == 16) {
+        /* Serve the window directly from the latched sector buffers. */
         if (mode == 1 || mode == 4) {
             s32 cs = g_umd9660.cacheState;
-            void *b;
+            void *b = NULL;
             if (cs == 1)
                 b = g_umd9660.sectorBuf1;
             else if (cs == 4)
@@ -2815,126 +2675,181 @@ L_28cc:
                 b = g_umd9660.sectorBuf1;
             else if (cs == 5 && disp == 2)
                 b = g_umd9660.sectorBuf0;
-            else
-                goto L_243c;
-            dst = buf;
-            src = (mode == 1) ? (void *)((u8 *)b + cmd->unk18) : b;
-            len = cmd->bytes;
-        } else {
-            if (mode != 5 || disp != 3)
-                goto L_243c;
-            memcpy(buf, (u8 *)&g_umd9660.cachedEndLba - cmd->unk18, cmd->unk18);
-            dst = (u8 *)buf + cmd->unk18;
-            src = g_umd9660.sectorBuf0;
-            len = cmd->unk1c;
-        }
-        memcpy(dst, src, len);
-    }
-    sceUmdMan_driver_B0A43DA7();
-    result = 0;
-    goto done;
-
-L_29ec:
-    sceKernelDelayThread(1000);
-    g_umd9660.engineState = 32;
-    sceUmdMan_driver_B0A43DA7();
-    result = (s32)0xc0210004;
-L_2a0c:
-    g_umd9660.cacheState = 0;
-    goto done;
-
-L_2a3c:
-    {
-        s32 w = sceUmdMan_driver_0DC8D26D();
-        if (w < 0) { result = w; goto L_2a0c; }
-        ioRet = w;
-    }
-    ioRet = sceUmdCache_driver_BAF33C55(sc.lbnLo, sc.sectors, cmd->bytes, buf, cmd->unk18, mode);
-    if (ioRet < 0)
-        goto L_23b4;
-    g_umd9660.engineState = 32;
-    sceUmdMan_driver_B0A43DA7();
-    g_umd9660.cacheState = 0;
-    result = 1;
-    goto done;
-
-L_2634:
-    sceUmdMan_driver_709E7035(alarm);
-    if (ioRet < 0) {
-        g_umd9660.engineState = 32;
-        goto L_268c;
-    }
-    if (sceUmdMan_driver_65E2B3E0() != 0 && g_umd9660.unk1398 == 0) {
-        s32 flB = sc.flags & 8;
-        s32 flC = cmd->flags & 3;
-        contig0 = 0;
-        if (g_umd9660.unk139C == 0) {
-            if (umd9660_sub_5d4c(cmd->lbn, sc.sectors, flB, flC, &contig0, &contig1) == 0) {
-                s32 arg0, arg1;
-                if (contig0 != 0 && contig1 != 0) {
-                    arg0 = contig0;
-                    arg1 = contig1 << 4;
-                } else {
-                    arg0 = cmd->lbn;
-                    arg1 = sc.sectors;
-                }
-                umd9660_sub_6d48((u32)arg0, arg1, flB, flC);
+            if (b != NULL) {
+                memcpy(buf, (mode == 1) ? (void *)((u8 *)b + cmd->unk18) : b, cmd->bytes);
+                sceUmdMan_driver_B0A43DA7();
+                return 0;
             }
-            goto L_2684;
+            /* else: fall through to a real read */
+        } else if (mode == 5 && disp == 3) {
+            memcpy(buf, (u8 *)&g_umd9660.cachedEndLba - cmd->unk18, cmd->unk18);
+            memcpy((u8 *)buf + cmd->unk18, g_umd9660.sectorBuf0, cmd->unk1c);
+            sceUmdMan_driver_B0A43DA7();
+            return 0;
         }
-        contig1 = 0;
+        /* else: fall through to a real read */
     }
-L_2684:
-    sceKernelGetSystemTimeLow();
-L_268c:
+
+    /* Issue the read. */
+    g_umd9660.engineState = 32;
+    if (sceUmdMan_driver_65E2B3E0() != 0 && g_umd9660.unk1398 == 0)
+        umd9660StampReadTime();
+    alarm = sceUmdMan_driver_6519F8D1(0x3938700);
+    errCtx = (mode == 3 || mode == 7);
+    errFlag = (hit != 0);
+    senseBuf = (u8 *)unit->drive + 0x28;
+
+    /*
+     * Read-with-recovery: each pass issues the command and either succeeds,
+     * retries (continue), or leaves the loop with ioRet set (break). The sense
+     * dispatch mirrors the retail error table; faults that need the command
+     * timer fall through to the give-up check at the bottom of the loop.
+     */
+    for (;;) {
+        if (g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED && errFlag) {
+            ioRet = sceUmdMan_driver_E3716915(unit->drive, &sc, g_umd9660.sectorBuf1,
+                                              (u32)(foundLba << 11), cacheEntry,
+                                              g_umd9660.sectorBuf0, modeFlag);
+            if (ioRet == 0) {
+                /* Fill the reserved slot from the transfer buffers. */
+                s32 off = (errCtx != 0) ? ((cmd->unk18 < 4) ? 0 : (cmd->unk18 & ~3))
+                                        : cmd->unk18;
+                sceUmdCache_driver_867AD031(cmd->bytes, cmd->unk18, cmd->bytesDup,
+                                            g_umd9660.sectorBuf1, (u8 *)buf + off,
+                                            g_umd9660.sectorBuf0, cacheEntry, mode);
+                ioRet = sceUmdCache_driver_95E528B6(cacheBaseOut);
+                break;
+            }
+        } else {
+            sceKernelGetSystemTimeLow();
+            ioRet = sceUmdMan_driver_E3716915(unit->drive, &sc, g_umd9660.sectorBuf1,
+                                              (u32)cmd->bytesDup, (u8 *)buf + cmd->unk18,
+                                              g_umd9660.sectorBuf0, mode);
+            if (ioRet == 0)
+                break;
+        }
+
+        /* Classify the fault. */
+        if (sceUmdMan_driver_4FB913A3() & 0xf) {
+            ioRet = (s32)0x80210001;
+            break;
+        }
+        {
+            s32 code = ioRet;
+            if ((u32)(code + 0x7fdeeff8) < 2) {
+                sceKernelDelayThread(1000);
+                continue;
+            }
+            if (code == (s32)0x802110d0) {
+                rc.op = 2;
+                rc.unk10 = 0;
+                rc.unk14 = 0;
+                umd9660_sub_3cac(unit, &rc);
+                continue;
+            }
+            if (code == (s32)0x80211017 || code == (s32)0x80010074 ||
+                code == (s32)0xc0212004)
+                continue;
+            if (code == (s32)0x80010001 || code == (s32)0x80210003)
+                break;
+            if (code == (s32)0x80211020) {
+                ioRet = (s32)0x80210001;
+                break;
+            }
+        }
+        sceUmdMan_driver_2CBE959B(unit->drive, senseBuf, 18);
+        {
+            s32 sense = sceUmdMan_driver_C8D137FA(senseBuf);
+            if (sense == (s32)0x802110b2) {
+                rc.op = 1;
+                rc.unk10 = 0;
+                rc.unk14 = 0;
+                umd9660_sub_3cac(unit, &rc);
+                continue;
+            }
+            ioRet = sense;
+            if (sense == (s32)0x80211006) {
+                sceKernelDelayThread(1000);
+                sceUmdMan_driver_1FE34641();
+                continue;
+            }
+            if (sense == (s32)0x80210002 || sense == (s32)0xc0210004)
+                break;
+            if (sense == (s32)0xc0210005) {
+                s32 old = retryCnt;
+                retryCnt = old + 1;
+                if (old >= 4)
+                    break;
+                /* old < 4: fall through to the give-up check */
+            } else if (sense == (s32)0x802110a0) {
+                *((s32 *)((u8 *)unit->drive + 0x10)) = 32;
+                *((s32 *)((u8 *)unit->drive + 0x0c)) = 16;
+                ioRet = (s32)0x80210003;
+                break;
+            } else if (sense == (s32)0x802110a1) {
+                *((s32 *)((u8 *)unit->drive + 0x10)) = 32;
+                *((s32 *)((u8 *)unit->drive + 0x0c)) = 32;
+                ioRet = (s32)0x80210003;
+                break;
+            } else if (sense == (s32)0x802110b1) {
+                if (sceUmdMan_driver_1F9AFFF4(0) != 0 && retryCnt >= 6) {
+                    rc.op = 2;
+                    retryCnt = 0;
+                    rc.unk10 = 0;
+                    rc.unk14 = 0;
+                    sceUmdMan_driver_17F40D76();
+                    umd9660_sub_3cac(unit, &rc);
+                }
+                retryCnt++;
+                /* fall through to the give-up check */
+            } else if (sense == (s32)0x802110d0) {
+                rc.op = 2;
+                rc.unk10 = 0;
+                rc.unk14 = 0;
+                umd9660_sub_3cac(unit, &rc);
+                continue;
+            }
+            /* default and the fall-through senses land on the give-up check */
+        }
+
+        /* Command timer still running: retry; otherwise give up. */
+        if (sceUmdMan_driver_2CE918B1() != 1)
+            continue;
+        sceUmdMan_driver_1FE34641();
+        ioRet = (s32)0x80010074;
+        break;
+    }
+
+    /* Read epilogue: cancel the timeout alarm and schedule the next read-ahead. */
+    sceUmdMan_driver_709E7035(alarm);
+    if (ioRet >= 0) {
+        if (sceUmdMan_driver_65E2B3E0() != 0 && g_umd9660.unk1398 == 0) {
+            s32 flB = sc.flags & 8;
+            s32 flC = cmd->flags & 3;
+            contig0 = 0;
+            if (g_umd9660.unk139C == 0) {
+                if (umd9660_sub_5d4c(cmd->lbn, sc.sectors, flB, flC, &contig0, &contig1) == 0) {
+                    s32 arg0, arg1;
+                    if (contig0 != 0 && contig1 != 0) {
+                        arg0 = contig0;
+                        arg1 = contig1 << 4;
+                    } else {
+                        arg0 = cmd->lbn;
+                        arg1 = sc.sectors;
+                    }
+                    umd9660_sub_6d48((u32)arg0, arg1, flB, flC);
+                }
+            } else {
+                contig1 = 0;
+            }
+        }
+        sceKernelGetSystemTimeLow();
+    } else {
+        g_umd9660.engineState = 32;
+    }
     g_umd9660.cacheState = mode;
     sceUmdMan_driver_B0A43DA7();
-    result = ioRet;
-    goto done;
-
-L_2b94:
-    if (sc.lbnHi != 0)
-        goto L_22a0;
-    if (!(mode == 1 || mode == 4))
-        goto L_22a0;
-    if (sc.sectors != 1) {
-        disp = g_umd9660.cachedBaseLba;
-        goto L_22a4;
-    }
-    if (g_umd9660.cacheState != 2) {
-        disp = 1;
-        goto L_2b88;
-    }
-    disp = g_umd9660.cachedBaseLba;
-    goto L_22a4;
-
-L_2b3c:
-    if (sc.lbnHi != 0)
-        goto L_22b8;
-    if (!(mode == 1 || mode == 4))
-        goto L_22b8;
-    if (sc.sectors != 1)
-        goto L_22b8;
-    if (g_umd9660.cacheState != 5)
-        goto L_22b8;
-    disp = 2;
-L_2b88:
-    g_umd9660.cachedEndLba = (s32)reqLbn;
-    goto L_230c;
-
-L_2b2c:
-    vFlag = (sc.lbnHi == 0);
-    goto L_22c0;
-
-L_2b08:
-    if (g_umd9660.cacheState != 5)
-        goto L_22e8;
-    disp = 3;
-    g_umd9660.cachedEndLba = (s32)(reqLbn + 1);
-    goto L_230c;
-
-done:
-    return result;
+    return ioRet;
 }
 
 /*
