@@ -3321,7 +3321,197 @@ static int lfatfsDrvDclose(SceIoIob *iob)
     sceKernelPowerUnlockForUser(0);
     return 0;
 }
-static int lfatfsDrvDread(SceIoIob *iob, SceIoDirent *dir) { (void)iob; (void)dir; return 0; }
+/*
+ * 0x613c : render an 8.3 short name into a displayable "NAME.EXT" string.
+ * Each stored byte runs through the display map (control bytes become '?',
+ * everything else is kept); a leading 0x05 escapes a real 0xe5, each field
+ * stops at its space padding, and the extension is only emitted when present.
+ */
+static void lfatfsFormatShortName(const u8 *name, u8 *out)
+{
+    int i;
+    u32 c0 = name[0];
+
+    if (c0 == 0 || c0 == 0xe5) {
+        *out = 0;
+        return;
+    }
+    c0 = (c0 == 0x05) ? 0xe5 : c0;
+    *out++ = (c0 < 0x20) ? 0x3f : g_longNameMap[c0 - 0x20];
+    for (i = 1; i < 8 && name[i] != ' '; i++)
+        *out++ = (name[i] < 0x20) ? 0x3f : g_longNameMap[name[i] - 0x20];
+    if (name[8] != ' ') {
+        *out++ = '.';
+        for (i = 8; i < 11 && name[i] != ' '; i++)
+            *out++ = (name[i] < 0x20) ? 0x3f : g_longNameMap[name[i] - 0x20];
+    }
+    *out = 0;
+}
+
+/*
+ * Unpack a FAT packed date (and optional time and creation tenths) into a
+ * ScePspDateTime.  An all-zero date yields 1980-01-01 00:00:00; otherwise each
+ * field is range-checked, with an out-of-range date part forced to 1 and an
+ * out-of-range time part to 0 (matching retail 0x623c).
+ */
+static void lfatfsFatToDateTime(u32 date, u32 time, u32 tenths, ScePspDateTime *dt)
+{
+    int v;
+
+    if (date == 0) {
+        dt->year = 1980; dt->month = 1; dt->day = 1;
+        dt->hour = 0; dt->minute = 0; dt->second = 0; dt->microsecond = 0;
+        return;
+    }
+    dt->microsecond = tenths * 10000;
+    v = (int)(date >> 9) + 1980;    dt->year   = (u16)(((u32)(v - 1980) < 128) ? v : 1);
+    v = (int)((date >> 5) & 0xf);   dt->month  = (u16)(((u32)(v - 1) < 12) ? v : 1);
+    v = (int)(date & 0x1f);         dt->day    = (u16)(((u32)(v - 1) < 31) ? v : 1);
+    v = (int)(time >> 11);          dt->hour   = (u16)(((u32)v < 24) ? v : 0);
+    v = (int)((time >> 5) & 0x3f);  dt->minute = (u16)(((u32)v < 60) ? v : 0);
+    v = (int)((time & 0x1f) * 2);   dt->second = (u16)(((u32)v < 60) ? v : 0);
+}
+
+/*
+ * 0x623c : fill a SceIoStat from a directory entry. Mode and attribute follow
+ * the entry's FAT attribute byte (write bits cleared when read-only; only the
+ * read-only/archive bits are exposed below user level 4/8). The size is the
+ * cluster-chain length for a directory and the recorded byte count for a file.
+ * The creation, access and write timestamps are unpacked from the entry.
+ */
+static void lfatfsFillStat(SceIoIob *iob, LfatfsUnit *unit, const u8 *entry, SceIoStat *stat)
+{
+    int attr = entry[0x0b];
+    int level;
+    u32 start, clusters;
+
+    memset(stat, 0, sizeof(*stat));
+    stat->st_mode = (attr & 0x10) ? 0x21b6 : 0x11ff;
+    if (attr & 0x01)
+        stat->st_mode &= ~0x92u;                /* read-only: drop the write bits */
+    level = sceIoGetIobUserLevel(iob);
+    stat->st_attr = (level == 4 || level == 8) ? (u32)attr : (u32)(attr & 0x21);
+
+    if (attr & 0x10) {
+        start = (((u32)entry[20] | ((u32)entry[21] << 8)) << 16)
+              | ((u32)entry[26] | ((u32)entry[27] << 8));
+        if (start == 0)
+            start = unit->rootCluster;
+        if (start == 0) {
+            clusters = (unit->rootEntCnt << 5) / unit->clusterBytes;
+        } else if ((s32)((u32)start | ~unit->fatType) >= -10) {
+            clusters = 0;
+        } else {
+            int cl = (int)start;
+
+            clusters = 0;
+            for (;;) {
+                int next = lfatfsReadFatEntry(unit, cl);
+
+                clusters++;
+                if ((s32)((u32)next | ~unit->fatType) >= -10)
+                    break;
+                cl = next;
+            }
+        }
+        stat->st_size = (SceOff)(s32)(clusters * unit->clusterBytes);
+    } else {
+        stat->st_size = (SceOff)((u32)entry[28] | ((u32)entry[29] << 8)
+                      | ((u32)entry[30] << 16) | ((u32)entry[31] << 24));
+    }
+
+    lfatfsFatToDateTime((u32)entry[16] | ((u32)entry[17] << 8),
+                        (u32)entry[14] | ((u32)entry[15] << 8),
+                        entry[13], &stat->st_ctime);
+    lfatfsFatToDateTime((u32)entry[18] | ((u32)entry[19] << 8),
+                        0, 0, &stat->st_atime);
+    lfatfsFatToDateTime((u32)entry[24] | ((u32)entry[25] << 8),
+                        (u32)entry[22] | ((u32)entry[23] << 8),
+                        0, &stat->st_mtime);
+}
+
+/* argument block for the Dread request run on the extended kernel stack */
+typedef struct {
+    SceIoIob    *iob;       /* +0x00 */
+    SceIoDirent *dir;       /* +0x04 */
+} LfatfsDreadArg;
+
+/*
+ * 0x4e30 : read the next usable entry of the open directory into *dir. Deleted
+ * and volume-label entries are skipped; long-name entries are reassembled and
+ * adopted when their checksum matches the following short entry, otherwise the
+ * 8.3 short name is used. Returns 352 for an entry, 0 at end of directory.
+ */
+static int lfatfsRealDread(SceIoIob *iob, SceIoDirent *dir)
+{
+    LfatfsNode *node = (LfatfsNode *)iob->i_private;
+    LfatfsUnit *unit = node->unit;
+    u8  entry[32];
+    int cksum = -1;
+    int n, i, cs;
+
+    if (dir == NULL)
+        return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
+    memset(dir->d_name, 0, sizeof(dir->d_name));
+
+    for (;;) {
+        n = lfatfsReadReal(node, entry, 32, 1);
+        if (n < 0)
+            return n;
+        if (n < 32 || entry[0] == 0)
+            return 0;                           /* short read or 0x00: end of directory */
+        if (entry[0] == 0xe5) {                 /* deleted slot */
+            cksum = -1;
+            continue;
+        }
+        if (unit->nameMode != 1 && entry[0x0b] == 0x0f) {
+            cksum = lfatfsLfnReassemble(unit, (u8 *)dir->d_name, entry, cksum);
+            continue;
+        }
+        if (entry[0x0b] & 0x08) {               /* volume label */
+            cksum = -1;
+            continue;
+        }
+        cs = 0;
+        for (i = 0; i < 11; i++)
+            cs = ((((cs & 1) << 7) | (cs >> 1)) + entry[i]) & 0xff;
+        if (cksum == cs)
+            lfatfsNameBuild(unit, (u8 *)dir->d_name);
+        else
+            lfatfsFormatShortName(entry, (u8 *)dir->d_name);
+        lfatfsFillStat(iob, unit, entry, &dir->d_stat);
+        return 352;
+    }
+}
+
+/* 0x3494 : unpack the Dread request and run it on the extended kernel stack */
+static s32 lfatfsDreadWorker(void *argp)
+{
+    LfatfsDreadArg *arg = (LfatfsDreadArg *)argp;
+
+    return lfatfsRealDread(arg->iob, arg->dir);
+}
+
+/*
+ * 0x2308 : read one directory entry. Takes the power lock and driver mutex,
+ * flushes, then runs the directory read on an extended kernel stack.
+ */
+static int lfatfsDrvDread(SceIoIob *iob, SceIoDirent *dir)
+{
+    LfatfsDreadArg arg;
+    int ret;
+
+    if (lfatfsLockPower() != 0)
+        return SCE_ERROR_ERRNO_IO_ERROR;
+
+    arg.iob = iob;
+    arg.dir = dir;
+    lfatfsFlush();
+    ret = sceKernelExtendKernelStack(0x1000, lfatfsDreadWorker, &arg);
+    sceKernelUnlockMutex(g_mutex, 1);
+    sceKernelPowerUnlockForUser(0);
+    return ret;
+}
 static int lfatfsDrvGetstat(SceIoIob *iob, char *path, SceIoStat *stat) { (void)iob; (void)path; (void)stat; return 0; }
 static int lfatfsDrvChstat(SceIoIob *iob, char *path, SceIoStat *stat, u32 bits) { (void)iob; (void)path; (void)stat; (void)bits; return 0; }
 /* 0x2518 : rename is not supported by the flashfat filesystem. */
