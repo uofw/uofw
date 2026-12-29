@@ -23,6 +23,7 @@
 #include <syscon.h>
 #include <clockgen.h>
 #include <lowio_gpio.h>
+#include <ata.h>
 #include <umdman.h>
 
 SCE_MODULE_INFO("sceUmdMan_driver",
@@ -87,13 +88,59 @@ void *sceUmdManGetUmdDrive(s32 arg);
 extern SceUID sceUmdGetDetectUMDCallBackId(void);
 
 /*
- * sceAta_driver imports resolved by NID (no published name). These thin query
+ * sceAta_driver imports (real 6.60 names; NIDs unchanged). These thin query
  * helpers take no arguments and return an s32 status/flag.
  */
-extern s32 sceAta_driver_3F4388F8(void);   /* interrupt state flag */
-extern s32 sceAta_driver_8B32C14C(void);   /* drive is a DVD drive */
-extern s32 sceAta_driver_E0851D1A(void);   /* drive is a UMD drive */
-extern s32 sceAta_driver_61368F99(void);
+extern s32 sceAtaGetIntrStateFlag(void);           /* 0x3F4388F8 */
+extern s32 sceAtaIsDvdDrive(void);                 /* 0x8B32C14C */
+extern s32 sceAtaIsUmdDrive(void);                 /* 0xE0851D1A */
+extern s32 sceAtaGetErrorCodeFromReqSense(void);   /* 0x61368F99 */
+
+/*
+ * sceAta_driver ATAPI command engine (sceAtaExecPacketCmd/AccessDataPort/
+ * CheckPacketCmdComplete/ExecSetFeaturesCmd and their IE/TS variants) plus the
+ * SceAtaCtx / SceAtaCmdDesc transfer types come from <ata.h>, included above.
+ *
+ * The remaining sceAta imports below are not part of that command-engine
+ * contract, so they stay declared locally here.
+ */
+extern s32 sceAtaGetByteLimitCount(s32 count);                       /* 0x137694B8 */
+extern s32 sceAtaWaitBusBusyIE(void);                                 /* 0x2F7BE141 */
+extern s32 sceAtaDoSoftResetBit(void);                                /* 0xEE230A74 */
+
+/* sceSysreg_driver: the ATA bus clock is gated around each command. */
+extern s32 sceSysregAtaBusClockEnable(void);                          /* 0x16909002 */
+extern s32 sceSysregAtaBusClockDisable(void);                         /* 0xB6C10DF0 */
+
+/*
+ * The ATAPI device signature byte (0xB0 = UMD drive) that sceAta stores while
+ * identifying the device. It lives in the ata-reserved region of SceAtaCtx at
+ * +0x08 (inside SceAtaCtx::reserved01), so it has no named field; umdman reads
+ * it directly to gate commands on the drive type.
+ */
+#define UMDMAN_ATA_SIGNATURE(ctx) (*(const u32 *)((const u8 *)(ctx) + 0x08))
+
+/*
+ * ATAPI opcode -> transfer/length class tables (rodata, retail v0xF234/v0xF254).
+ * Second byte is the class (1/2/4/8) stored into the ATA context for the command.
+ * The 16-entry table serves opcodes < 240; the 11-entry table the vendor UMD
+ * opcodes >= 240.
+ */
+static const u8 g_packetClass16[16][2] = {
+    { 0x28, 0x08 }, { 0x34, 0x01 }, { 0x2B, 0x01 }, { 0x03, 0x02 },
+    { 0x4A, 0x02 }, { 0x00, 0x01 }, { 0x1B, 0x01 }, { 0x5A, 0x02 },
+    { 0x55, 0x04 }, { 0xAD, 0x02 }, { 0x51, 0x02 }, { 0x12, 0x02 },
+    { 0x25, 0x02 }, { 0x23, 0x02 }, { 0x1E, 0x01 }, { 0xBB, 0x01 }
+};
+static const u8 g_packetClass240[11][2] = {
+    { 0xF0, 0x02 }, { 0xF1, 0x08 }, { 0xF7, 0x01 }, { 0xF3, 0x01 },
+    { 0xFC, 0x02 }, { 0xFD, 0x04 }, { 0xF2, 0x02 }, { 0xF4, 0x02 },
+    { 0xF5, 0x02 }, { 0xFA, 0x02 }, { 0xFB, 0x04 }
+};
+
+static s32 umdManAtaBegin(void *drive);
+static s32 umdManReservePacketClass(s32 opcode, void *drive);
+static s32 umdManAtaEnd(void *drive, s32 code);
 
 static s32 umdManNotifyDriveStatus(s32 status);
 static s32 umdManDispatchInsEject(s32 event, s32 arg2);
@@ -480,25 +527,191 @@ s32 sceUmdManGetBootFrom(void)
 /* 0x4c38  0xC8D137FA - thin wrapper over an ATA query */
 s32 sceUmdMan_driver_C8D137FA(void)
 {
-    return sceAta_driver_61368F99();
+    return sceAtaGetErrorCodeFromReqSense();
 }
 
-// 0x55f0  0x2cbe959b  TODO: reverse
-s32 sceUmdExecReqSenseCmd(void)
+/* 0x6ef4 - begin an ATAPI command: validate the drive and gate on the ATA clock.
+ * Kept out of line (shared by every ATAPI leaf, as in the retail module). */
+static __attribute__((noinline)) s32 umdManAtaBegin(void *drive)
 {
+    if (drive == NULL)
+        return 0x80010016;
+    sceSysregAtaBusClockEnable();
     return 0;
 }
 
-// 0x56f0  0x5219af31  TODO: reverse
-s32 sceUmdExecStartStopUnitCmd(void)
+/*
+ * 0x72b4 - resolve the ATAPI opcode to its transfer class and stash it into the
+ * ATA context (+0x0C) for the data-port phase. Returns 0x8021101D for an opcode
+ * that is not in either table.
+ */
+static s32 umdManReservePacketClass(s32 opcode, void *drive)
 {
+    const u8 *tbl;
+    u32 n;
+    u32 i;
+
+    if (drive == NULL)
+        return 0x80010016;
+
+    if (opcode < 240) {
+        tbl = &g_packetClass16[0][0];
+        n = 16;
+    } else {
+        tbl = &g_packetClass240[0][0];
+        n = 11;
+    }
+
+    for (i = 0; i < n; i++) {
+        if (tbl[i * 2] == (u32)opcode) {
+            ((SceAtaCtx *)(*(void **)drive))->packetClass = tbl[i * 2 + 1];
+            return 0;
+        }
+    }
+    return 0x8021101D;
+}
+
+/*
+ * 0x6f20 - end an ATAPI command: on the fatal result codes issue a soft reset
+ * (the sequence differs for a DVD drive), then release the ATA bus clock.
+ */
+static s32 umdManAtaEnd(void *drive, s32 code)
+{
+    if (drive == NULL)
+        return 0x80010016;
+
+    if (sceAtaIsDvdDrive() != 0) {
+        if ((u32)code == 0x80210001U || (u32)code == 0x80010074U) {
+            sceAtaWaitBusBusyIE();
+            (void)*(volatile u8 *)0xBD70000E;
+            sceAtaDoSoftResetBit();
+        }
+    } else if ((u32)code == 0x80210001U || (u32)code == 0x80010074U ||
+               (u32)code == 0x802110D0U) {
+        sceAtaWaitBusBusyIE();
+        (void)*(volatile u8 *)0xBD700007;
+        sceKernelDelayThread(5000);
+        sceAtaDoSoftResetBit();
+    }
+
+    sceSysregAtaBusClockDisable();
     return 0;
 }
 
-// 0x57c8  0x1b19a313  TODO: reverse
-s32 sceUmdExecInquiryCmd(void)
+/*
+ * 0x55f0  0x2CBE959B - issue an ATAPI REQUEST SENSE. The sense data lands in
+ * the caller's buffer (set in the transfer descriptor at +0x0C); len is the
+ * allocation length driving both the command block and the data-port transfer.
+ */
+s32 sceUmdExecReqSenseCmd(void *drive, void *buf, s32 len)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 cmd;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || buf == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(3, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            desc.buf = buf;
+            ata->desc2 = &desc;
+            cmd = len;
+            ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 3, (s32)&cmd);
+            if (ret == 0)
+                ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
+            if (ret == 0)
+                ret = sceAtaCheckPacketCmdComplete(ata);
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
+}
+
+/* 0x56f0  0x5219AF31 - ATAPI START STOP UNIT (opcode 0x1B); no data phase, so
+ * the transfer descriptor's buffer is left null. */
+s32 sceUmdExecStartStopUnitCmd(void *drive, void *cdb)
+{
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || cdb == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(27, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            desc.buf = NULL;
+            ata->desc2 = &desc;
+            ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 27, (s32)cdb);
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
+}
+
+/*
+ * 0x57c8  0x1B19A313 - ATAPI INQUIRY (opcode 0x12). The inquiry data lands in
+ * the caller's buffer (transfer descriptor +0x0C); the transfer length is the
+ * allocation-length byte in the command block (cdb[2]).
+ */
+s32 sceUmdExecInquiryCmd(void *drive, void *cdb, void *buf)
+{
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || buf == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(18, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            s32 len = (s32)((u8 *)cdb)[2];
+            desc.buf = buf;
+            ata->desc2 = &desc;
+            ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 18, (s32)cdb);
+            if (ret == 0)
+                ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
+            if (ret == 0)
+                ret = sceAtaCheckPacketCmdComplete(ata);
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
 // 0x58d0  0xe3716915  TODO: reverse
@@ -513,105 +726,751 @@ s32 sceUmdExecReadMKICmd(void)
     return 0;
 }
 
-// 0x5f1c  0x14d3381c  TODO: reverse
-s32 sceUmdExecTestCmd(void)
+/*
+ * 0x5f1c  0x14D3381C - vendor TEST command via the TS transfer path. UMD drive
+ * only (signature 0xB0); the opcode selects the transfer class directly
+ * (0xFA -> 2, 0xFB -> 4). Transfer length is the 32-bit field at cdb+4.
+ */
+s32 sceUmdExecTestCmd(s32 opcode, void *drive, void *cdb, void *buf)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || cdb == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (UMDMAN_ATA_SIGNATURE(ata) == 0xB0) {
+        s32 cls;
+
+        if (opcode == 0xFA)
+            cls = 2;
+        else if (opcode == 0xFB)
+            cls = 4;
+        else
+            return 0x80010016;   /* retail returns here without AtaEnd */
+
+        ata->packetClass = (u32)cls;
+        desc.buf = buf;
+        ata->desc2 = &desc;
+        {
+            s32 len = *(const s32 *)((const u8 *)cdb + 4);
+            ret = sceAtaExecPacketCmdTS(ata, 1, 0x8000, 0, 0, opcode, (s32)cdb);
+            if (ret == 0)
+                ret = sceAtaAccessDataPortTS(ata, (s32)ata->packetClass, 2, len);
+            if (ret == 0)
+                ret = sceAtaCheckPacketCmdComplete(ata);
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x6058  0x8da33bbd  TODO: reverse
-s32 sceUmdExecAllocateFromReadCmd(void)
+/*
+ * 0x2984 - classify the media-type byte returned by ALLOCATE FROM READ: the
+ * first byte of the readback must be one of the accepted peripheral codes.
+ * Kept as a separate (non-inlined) routine to mirror the retail layout.
+ */
+static int umdManIsAllocMediaType(const u8 *data) __attribute__((noinline));
+static int umdManIsAllocMediaType(const u8 *data)
 {
-    return 0;
+    s8 code = (s8)data[0];
+
+    if (code != 0x08 && code != 0x47) {
+        if (code == 0x48)
+            return 1;
+        if (code != 0x50)
+            return 0;
+    }
+    return 1;
 }
 
-// 0x61a8  0xcc40bed8  TODO: reverse
-s32 sceUmdExecReadCapacityCmd(void)
+/*
+ * 0x6058  0x8DA33BBD - ALLOCATE FROM READ (opcode 0xF0); UMD drive only. Reads
+ * two bytes of status into a local buffer; unless mode 6 is requested, the
+ * returned media-type code is validated against the accepted set.
+ */
+s32 sceUmdExecAllocateFromReadCmd(void *drive, void *cdb, s32 mode)
 {
-    return 0;
+    SceAtaCtx *ata;
+    u8 statusBuf[16];
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL || *(void **)drive == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (UMDMAN_ATA_SIGNATURE(ata) == 0xB0) {
+        ret = umdManReservePacketClass(240, drive);
+        if (ret == 0) {
+            ata = (SceAtaCtx *)(*(void **)drive);
+            if (ata != NULL) {
+                /* Retail stores the class as a word into the descriptor's
+                 * task-file image head (desc+0x00); match the single sw. */
+                *(u32 *)desc.taskFile = 240;
+                desc.buf = statusBuf;
+                ata->desc2 = &desc;
+                ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 240, (s32)cdb);
+                if (ret == 0) {
+                    ata = (SceAtaCtx *)(*(void **)drive);
+                    ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, 2);
+                    if (ret == 0) {
+                        ata = (SceAtaCtx *)(*(void **)drive);
+                        ret = sceAtaCheckPacketCmdComplete(ata);
+                        if (ret >= 0 && mode != 6)
+                            ret = (umdManIsAllocMediaType(statusBuf) == 1)
+                                      ? 0 : 0x80211022;
+                    }
+                }
+            } else {
+                ret = 0x80010016;
+            }
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x62a8  0xeb0841ce  TODO: reverse
-s32 sceUmdExecModSenseCmd(void)
+/*
+ * 0x61a8  0xCC40BED8 - ATAPI READ CAPACITY-class command. The command byte is
+ * supplied by the caller; the returned data lands in buf, len bytes.
+ */
+s32 sceUmdExecReadCapacityCmd(s32 cmd, void *drive, s32 len, void *buf)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 cmdCell;
+    s32 ret;
+
+    if (drive == NULL || *(void **)drive == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(cmd, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            desc.buf = buf;
+            ata->desc2 = &desc;
+            cmdCell = len;
+            ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, cmd, (s32)&cmdCell);
+            if (ret == 0)
+                ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
+            if (ret == 0)
+                ret = sceAtaCheckPacketCmdComplete(ata);
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x63b8  0x2c5f9a65  TODO: reverse
-s32 sceUmdExecModSelectCmd(void)
+/*
+ * 0x62a8  0xEB0841CE - ATAPI MODE SENSE (opcode 0x5A). Data lands in buf; the
+ * transfer length is the 16-bit allocation length in the command block (cdb+4).
+ */
+s32 sceUmdExecModSenseCmd(void *drive, void *cdb, void *buf)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || cdb == NULL)
+        return 0x80010016;
+    if (buf == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(90, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            s32 len = (s32)*(const u16 *)((const u8 *)cdb + 4);
+            desc.buf = buf;
+            ata->desc2 = &desc;
+            ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 90, (s32)cdb);
+            if (ret == 0)
+                ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
+            if (ret == 0)
+                ret = sceAtaCheckPacketCmdComplete(ata);
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x64c8  0xbd974d70  TODO: reverse
-s32 sceUmdExecGetEventStatusCmd(void)
+/*
+ * 0x63b8  0x2C5F9A65 - ATAPI MODE SELECT (opcode 0x55). Mirrors MODE SENSE: the
+ * caller's data is written out; the transfer length is cdb[4] (16-bit).
+ */
+s32 sceUmdExecModSelectCmd(void *drive, void *cdb, void *buf)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || cdb == NULL)
+        return 0x80010016;
+    if (buf == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(85, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            s32 len = (s32)*(const u16 *)((const u8 *)cdb + 4);
+            desc.buf = buf;
+            ata->desc2 = &desc;
+            ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 85, (s32)cdb);
+            if (ret == 0)
+                ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
+            if (ret == 0)
+                ret = sceAtaCheckPacketCmdComplete(ata);
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x65c4  0x5ac94a3c  TODO: reverse
-s32 sceUmdExecPreventAllowMediaCmd(void)
+/*
+ * 0x64c8  0xBD974D70 - ATAPI GET EVENT STATUS NOTIFICATION (opcode 0x4A). The
+ * transfer length is the 16-bit allocation length at the head of the command
+ * block (cdb[0]); this command has no completion-check phase.
+ */
+s32 sceUmdExecGetEventStatusCmd(void *drive, void *cdb, void *buf)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || cdb == NULL)
+        return 0x80010016;
+    if (buf == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(74, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            s32 len = (s32)*(const u16 *)((const u8 *)cdb);
+            desc.buf = buf;
+            ata->desc2 = &desc;
+            ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 74, (s32)cdb);
+            if (ret == 0)
+                ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x669c  0xc615d6c9  TODO: reverse
-s32 sceUmdExecPrefetch10Cmd(void)
+/*
+ * 0x65c4  0x5AC94A3C - ATAPI PREVENT ALLOW MEDIUM REMOVAL (opcode 0x1E). The
+ * prevent/allow flag is the one-byte command payload; no data phase.
+ */
+s32 sceUmdExecPreventAllowMediaCmd(void *drive, s32 flag)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    u8 cmdByte;
+    s32 ret;
+
+    if (drive == NULL || *(void **)drive == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(30, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            cmdByte = (u8)flag;
+            desc.buf = NULL;
+            ata->desc2 = &desc;
+            ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 30, (s32)&cmdByte);
+            if (ret == 0)
+                ret = sceAtaCheckPacketCmdComplete(ata);
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x6788  0x406e8f99  TODO: reverse
-s32 sceUmdExecReadUMDStructureCmd(void)
+/*
+ * 0x669c  0xC615D6C9 - ATAPI PREFETCH (opcode 0x34); no data phase. The whole
+ * command block is supplied by the caller.
+ */
+s32 sceUmdExecPrefetch10Cmd(void *drive, void *cdb)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || cdb == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(52, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            desc.buf = NULL;
+            ata->desc2 = &desc;
+            ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 52, (s32)cdb);
+            if (ret == 0)
+                ret = sceAtaCheckPacketCmdComplete(ata);
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x68e8  0x27c1869a  TODO: reverse
-s32 sceUmdExecGetMediaInfoCmd(void)
+/*
+ * 0x6788  0x406E8F99 - READ UMD STRUCTURE (opcode 0xAD). The command block holds
+ * the allocation length as a halfword at +0x08; the 4-byte structure header is
+ * excluded from the payload (length -= 4) and read in a first data burst, then
+ * the remaining payload is read in a second. The media status must be valid.
+ */
+s32 sceUmdExecReadUMDStructureCmd(void *drive, void *cmd, void *buf)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (ata == NULL)
+        return 0x80010016;
+    if ((s8)ata->device < 0 || cmd == NULL)
+        return 0x80010016;
+    if (buf == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(173, drive);
+    if (ret == 0) {
+        u16 payloadLen = (u16)(*(const u16 *)((const u8 *)cmd + 8) - 4);
+
+        *(u16 *)((u8 *)cmd + 8) = payloadLen;
+        ata = (SceAtaCtx *)(*(void **)drive);
+        ata->chunk = (u32)sceAtaGetByteLimitCount((s32)payloadLen);
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            desc.buf = buf;
+            ata->desc2 = &desc;
+            ret = sceAtaExecPacketCmd(ata, 1, (s32)(u16)ata->chunk, 0, 0, 173, (s32)cmd);
+            if (ret == 0) {
+                ata = (SceAtaCtx *)(*(void **)drive);
+                ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, 4);
+                if (ret == 0) {
+                    ata = (SceAtaCtx *)(*(void **)drive);
+                    ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2,
+                                               (s32)*(const u16 *)((const u8 *)cmd + 8));
+                    if (ret == 0) {
+                        ata = (SceAtaCtx *)(*(void **)drive);
+                        ret = sceAtaCheckPacketCmdComplete(ata);
+                    }
+                }
+            } else {
+                ret = 0x80010016;
+            }
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x6a1c  0xeebf3121  TODO: reverse
-s32 sceUmdExecSetLockLengthCmd(void)
+/*
+ * 0x68e8  0x27C1869A - vendor GET MEDIA INFO (opcode 0xF4); UMD drive only.
+ * The transfer length (which must be positive) is the command payload; the ATA
+ * byte-limit register is derived from it. Data-in phase + completion poll.
+ */
+s32 sceUmdExecGetMediaInfoCmd(void *drive, s32 len, void *buf)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (ata == NULL || buf == NULL)
+        return 0x80010016;
+    if (len <= 0)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (UMDMAN_ATA_SIGNATURE(ata) == 0xB0) {
+        ret = umdManReservePacketClass(244, drive);
+        if (ret == 0) {
+            ata = (SceAtaCtx *)(*(void **)drive);
+            if (ata != NULL) {
+                s32 byteLimit = (s32)(sceAtaGetByteLimitCount(len) & 0xFFFF);
+
+                desc.buf = buf;
+                ata->desc2 = &desc;
+                ret = sceAtaExecPacketCmd(ata, 1, byteLimit, 0, 0, 244, (s32)&len);
+                if (ret == 0) {
+                    ata = (SceAtaCtx *)(*(void **)drive);
+                    ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
+                    if (ret == 0) {
+                        ata = (SceAtaCtx *)(*(void **)drive);
+                        ret = sceAtaCheckPacketCmdComplete(ata);
+                    }
+                }
+            } else {
+                ret = 0x80010016;
+            }
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x6af8  0x77e81350  TODO: reverse
-s32 sceUmdExecClearCacheInfoCmd(void)
+/*
+ * 0x6a1c  0xEEBF3121 - vendor SET LOCK LENGTH (opcode 0xF7); UMD drive only
+ * (ata signature 0xB0). The lock length is the one-word command payload; no
+ * data phase. On a non-UMD drive the command is skipped (returns success).
+ */
+s32 sceUmdExecSetLockLengthCmd(void *drive, s32 lockLen)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 cmdCell;
+    s32 ret;
+
+    if (drive == NULL || *(void **)drive == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (UMDMAN_ATA_SIGNATURE(ata) == 0xB0) {
+        ret = umdManReservePacketClass(247, drive);
+        if (ret == 0) {
+            ata = (SceAtaCtx *)(*(void **)drive);
+            if (ata != NULL) {
+                cmdCell = lockLen;
+                desc.buf = NULL;
+                ata->desc2 = &desc;
+                ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 247, (s32)&cmdCell);
+                if (ret == 0)
+                    ret = sceAtaCheckPacketCmdComplete(ata);
+            } else {
+                ret = 0x80010016;
+            }
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x6be8  0xb01f65ce  TODO: reverse
-s32 sceUmdExecSeekCmd(void)
+/*
+ * 0x6af8  0x77E81350 - vendor CLEAR CACHE INFO (opcode 0xF3); UMD drive only.
+ * The caller supplies the command block; no data phase.
+ */
+s32 sceUmdExecClearCacheInfoCmd(void *drive, void *cdb)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || cdb == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (UMDMAN_ATA_SIGNATURE(ata) == 0xB0) {
+        ret = umdManReservePacketClass(243, drive);
+        if (ret == 0) {
+            ata = (SceAtaCtx *)(*(void **)drive);
+            if (ata != NULL) {
+                desc.buf = NULL;
+                ata->desc2 = &desc;
+                ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 243, (s32)cdb);
+                if (ret == 0)
+                    ret = sceAtaCheckPacketCmdComplete(ata);
+            } else {
+                ret = 0x80010016;
+            }
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x6ccc  0x50a22288  TODO: reverse
-s32 sceUmdExecSetCDSpeedCmd(void)
+/*
+ * 0x6be8  0xB01F65CE - ATAPI SEEK (opcode 0x2B). The seek argument is the
+ * one-word command payload; mode must be a non-negative signed byte. No data.
+ */
+s32 sceUmdExecSeekCmd(void *drive, s32 seekArg, s32 mode)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 cmdCell;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || (s8)mode < 0)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(43, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            cmdCell = seekArg;
+            desc.buf = NULL;
+            ata->desc2 = &desc;
+            ret = sceAtaExecPacketCmd(ata, 1, 8192, 0, 0, 43, (s32)&cmdCell);
+            if (ret == 0)
+                ret = sceAtaCheckPacketCmdComplete(ata);
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x6dc4  0x4d3f98af  TODO: reverse
-s32 sceUmdExecAdjustDataCmd(void)
+/*
+ * 0x6ccc  0x50A22288 - SET CD SPEED (opcode 0xBB). This is a genuine CD command,
+ * so it is skipped on a UMD drive (signature 0xB0) and issued only to a plain
+ * optical drive. The byte-limit register is seeded from a fixed 8 KiB request;
+ * there is no data transfer.
+ */
+s32 sceUmdExecSetCDSpeedCmd(void *drive, void *cdb)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL || *(void **)drive == NULL || cdb == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (UMDMAN_ATA_SIGNATURE(ata) != 0xB0) {
+        desc.buf = NULL;
+        ata->desc2 = &desc;
+        ata->chunk = (u32)sceAtaGetByteLimitCount(8192);
+        ata = (SceAtaCtx *)(*(void **)drive);
+        ret = sceAtaExecPacketCmd(ata, 1, (s32)(u16)ata->chunk, 0, 0, 187, (s32)cdb);
+        if (ret == 0) {
+            ata = (SceAtaCtx *)(*(void **)drive);
+            ret = sceAtaCheckPacketCmdComplete(ata);
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x70f8  0xf861e69b  TODO: reverse
-s32 sceUmdExecReadDiscInfoCmd(void)
+/*
+ * 0x6dc4  0x4D3F98AF - vendor ADJUST DATA (opcodes 0xFC/0xFD select transfer
+ * class 2/4). UMD drive only. Data-in phase with no completion poll; the
+ * transfer length is the halfword at cdb+2.
+ */
+s32 sceUmdExecAdjustDataCmd(s32 opcode, void *drive, void *cdb, void *buf)
 {
-    return 0;
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    if (*(void **)drive == NULL || cdb == NULL)
+        return 0x80010016;
+    if (buf == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (UMDMAN_ATA_SIGNATURE(ata) == 0xB0) {
+        s32 cls;
+
+        if (opcode == 0xFC)
+            cls = 2;
+        else if (opcode == 0xFD)
+            cls = 4;
+        else
+            return 0x80010016;   /* retail returns here without AtaEnd */
+
+        ata->packetClass = (u32)cls;
+        desc.buf = buf;
+        ata->desc2 = &desc;
+        {
+            s32 len = (s32)*(const u16 *)((const u8 *)cdb + 2);
+            ret = sceAtaExecPacketCmd(ata, 1, 0x8000, 0, 0, opcode, (s32)cdb);
+            if (ret == 0)
+                ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
 }
 
-// 0x7228  0xbeee1b85  TODO: reverse
-s32 sceUmdManExecAtaCmd(void)
+/*
+ * 0x70f8  0xF861E69B - vendor READ DISC INFO (opcode 0x51); the media-status
+ * byte must be non-negative and the buffer length at least 12. The ATA
+ * byte-limit register is derived from the length and cached in the context.
+ */
+s32 sceUmdExecReadDiscInfoCmd(void *drive, s32 len, void *buf)
 {
+    SceAtaCtx *ata;
+    SceAtaCmdDesc desc;
+    s32 ret;
+
+    if (drive == NULL)
+        return 0x80010016;
+    ata = (SceAtaCtx *)(*(void **)drive);
+    if (ata == NULL)
+        return 0x80010016;
+    if ((s8)ata->device < 0 || len < 12)
+        return 0x80010016;
+    if (buf == NULL)
+        return 0x80010016;
+
+    ret = umdManAtaBegin(drive);
+    if (ret != 0)
+        return ret;
+
+    ret = umdManReservePacketClass(81, drive);
+    if (ret == 0) {
+        ata = (SceAtaCtx *)(*(void **)drive);
+        ata->chunk = (u32)sceAtaGetByteLimitCount(len);
+        ata = (SceAtaCtx *)(*(void **)drive);
+        if (ata != NULL) {
+            desc.buf = buf;
+            ata->desc2 = &desc;
+            ret = sceAtaExecPacketCmd(ata, 1, (s32)(u16)ata->chunk, 0, 0, 81, (s32)&len);
+            if (ret == 0) {
+                ata = (SceAtaCtx *)(*(void **)drive);
+                ret = sceAtaAccessDataPort(ata, (s32)ata->packetClass, 2, len);
+                if (ret == 0) {
+                    ata = (SceAtaCtx *)(*(void **)drive);
+                    ret = sceAtaCheckPacketCmdComplete(ata);
+                }
+            }
+        } else {
+            ret = 0x80010016;
+        }
+    }
+
+    umdManAtaEnd(drive, ret);
+    return ret;
+}
+
+/*
+ * 0x7228  0xBEEE1B85 - run a raw ATA command described by a packet. Retail 6.60
+ * only wires up selector 239 (ATA SET FEATURES); every other selector is a
+ * no-op that returns success. The packet must be at least 16 bytes: the command
+ * reads the feature byte at +8, two signed bytes at +4 and +0, and a word at +12.
+ */
+s32 sceUmdManExecAtaCmd(void *drive, s32 sel, void *cmdPkt, s32 pktLen)
+{
+    if (drive == NULL)
+        return 0x80010016;
+
+    if (sel == 239) {
+        if (cmdPkt == NULL || (u32)pktLen < 16)
+            return 0x80010016;
+        return sceAtaExecSetFeaturesCmd((SceAtaCtx *)(*(void **)drive),
+                                        ((u8 *)cmdPkt)[8],
+                                        ((s8 *)cmdPkt)[4],
+                                        ((s8 *)cmdPkt)[0],
+                                        ((s32 *)cmdPkt)[3]);
+    }
+
     return 0;
 }
 
@@ -728,7 +1587,7 @@ s32 sceUmdManUnRegisterInsertEjectUMDCallBack(s32 id)
 /* 0x96d8  0x4FB913A3 - return the ATA interrupt state flag */
 s32 sceUmdManGetIntrStateFlag(void)
 {
-    return sceAta_driver_3F4388F8();
+    return sceAtaGetIntrStateFlag();
 }
 
 /* 0x9808  0x2CE918B1 - return the command-timeout alarm flag */
@@ -822,7 +1681,7 @@ s32 sceUmdManUnRegisterImposeCallBack(void)
 /* 0xb534  0x65E2B3E0 - query whether the drive is a DVD drive (via ATA) */
 s32 sceUmdManIsDvdDrive(void)
 {
-    return sceAta_driver_8B32C14C();
+    return sceAtaIsDvdDrive();
 }
 
 // 0xc8a4  0x17f40d76  TODO: reverse
@@ -840,7 +1699,7 @@ s32 sceUmdManSoftReset(void)
 /* 0xc8e4  0x3A05AC3C - query whether the drive is a UMD drive (via ATA) */
 s32 sceUmdManIsUmdDrive(void)
 {
-    return sceAta_driver_E0851D1A();
+    return sceAtaIsUmdDrive();
 }
 
 // 0xe288  0x291ae376  TODO: reverse
