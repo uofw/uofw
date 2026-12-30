@@ -654,7 +654,7 @@ s32 sceAta_driver_80FFF6B3(u32 *out)
 }
 
 /** Program the fixed controller configuration word. */
-void sceAtaAhbSetAHBMasterCtl(void)
+void sceAta_driver_A06499E5(void)
 {
     ATA_AHB(ATA_AHB_REG38) = 0x00010100;
     pspSync();
@@ -664,7 +664,7 @@ void sceAtaAhbSetAHBMasterCtl(void)
  * Set or clear the control register's enable bit, gated on its ready bit. When
  * clearing, the acknowledge is re-issued while the ready bit remains set.
  */
-s32 sceAtaAhbSetAHBusMaster(s32 enable)
+s32 sceAta_driver_A52D77C0(s32 enable)
 {
     u32 reg = ATA_AHB(ATA_AHB_CTRL);
 
