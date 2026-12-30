@@ -106,6 +106,7 @@ typedef struct UmdTaskList {
 
 static UmdTaskList g_taskQueue;          /* v0xA498 - active transition queue */
 static UmdTaskList g_taskPool;           /* v0xA4AC - free node pool */
+static UmdTaskNode g_taskNodes[16];      /* v0xA4C0 - backing storage for the pool nodes */
 static SceUID g_taskEvf;                 /* v0xA590 - event flag kicking the dispatch
                                           * worker thread when work is queued (inferred) */
 static SceUID g_dispatchThreadId;        /* v0xA588 - power/command dispatch worker thread
@@ -126,6 +127,12 @@ static s32    g_spkFwRev;                /* v0x0194 - SPK firmware revision word
                                           * with a +0x30000 bias (see F31D8208 / setter) */
 static s32    g_dvdDiscPresent;          /* v0x0080 - cached DVD media-present flag returned
                                           * by MediaPresent on a DVD drive (writer TODO) */
+static s32    g_modePagePending;         /* v0x008C - set when the drive's mode page still needs
+                                          * rewriting; cleared once umdManRewriteModePage succeeds. */
+static s32    g_dvdPrevPresent;          /* v0x0084 - last DVD presence seen by the event-status
+                                          * poll; negative until the first poll (change latch) */
+static s32    g_dvdPresentLatch;         /* v0x0088 - DVD presence snapshot taken when a status-change
+                                          * task is processed; gates the impose notify on removal */
 static s32    g_discInfoWord;            /* v0x0190 - packed disc-info word: type nibble in
                                           * bits 0-3, format info in bits 4-19 (writer TODO) */
 static s32    g_bootFrom;               /* v0xA25C - BootFrom media kind (from init) */
@@ -165,11 +172,16 @@ static void  *g_imposeCb;                  /* v0xA478 - callback entry point */
 static void  *g_detectCb;                  /* v0xA46C - callback entry point */
 static s32    g_detectCbGp;                /* v0xA484 - registrant's gp */
 static void  *g_detectCbArg;               /* v0xA488 - user argument */
+static s32    g_detectCbFlag;              /* v0xA48C - registrant flag; when negative the
+                                            * detect dispatcher forces a disc-change latch */
 static s32    g_notifyState;               /* v0xA3C8 - gates detect-callback notify masking */
 static u8     g_cachedDiscId[10];          /* v0xA3CC - last disc's 10-byte UMD id, cached by
                                             * the media-swap handler for change detection */
-static s32    g_discChanged;               /* v0xA5B0 - set when the handler adopts a new/
-                                            * changed disc id (writer here; reader TODO) */
+static s32    g_pendingEject;              /* v0xA5AC - pending-eject latch, paired with
+                                            * g_discChanged and consumed by the eject path */
+static s32    g_discChanged;               /* v0xA5B0 - pending insert/eject dispatch
+                                            * argument; set by the status handlers and
+                                            * consumed by the mount callback thread */
 static SceUID g_driveStatEvf;              /* v0x91C0 - drive-status change event flag */
 static s32    g_cachedPresence;            /* v0xA45C - cached media-presence flag */
 static s32    g_a460;                       /* v0xA460 - get/set via exports 0F648A61 /
@@ -219,6 +231,35 @@ static u8   g_driveFwVer[0xA29C - 0xA264]; /* v0xA264 - drive firmware-version s
                                             * against "1.020" by the fix-up path */
 static u8   g_driveCmdBuf[0xA39C - 0xA29C];/* v0xA29C - AdjustData scratch/response buffer */
 
+/*
+ * module_start command/worker subsystem globals (the 0x4300 closure). These
+ * back the SPK DMA command buffers and the worker-thread command queue. Only
+ * their relative layout matters; .bss placeholders as above.
+ */
+static u32  g_cmdDataBufA[4];              /* v0x0140 - SPK DMA command buffer A (inferred) */
+static u32  g_cmdDataBufB[4];              /* v0x0180 - SPK DMA command buffer B (inferred) */
+static s32  g_cachedDriveStatus;           /* v0xA458 - drive status cached under an interrupt
+                                            * lock by the worker/callbacks (inferred) */
+static s32  g_dispatchFlag;                /* v0xA464 - worker command-dispatch flag (inferred) */
+/* v0xf2f0 - sub-interrupt callback block for the drive interrupt; no per-sub
+ * callbacks (all NULL). */
+static SceIntrCb g_driveSubIntrFunc;
+/* v0xf31c - interrupt-handler options registered for the drive interrupt. */
+static SceIntrHandler g_driveIntrOpt = {
+    sizeof(SceIntrHandler),
+    0x0000000A,
+    &g_driveSubIntrFunc,
+};
+static SceUID g_cbEventFlag;               /* v0xA5A4 - event flag kicking the
+                                            * "SceUmdManMount" callback thread */
+/* v0xA468 - set to 1 once a drive-detect sequence has completed at least once. */
+static s32 g_dvdDetectDone;
+static s32    g_taskCbArg;                 /* v0xA598 - second argument passed to the
+                                            * per-task dispatch callback by the worker thread. */
+static s32    g_qtgpInstalled;             /* v0xA490 - set once the drive's QTGP2/QTGP3 media
+                                            * keys have been installed for the current disc. */
+/* <<< MSGLOBAL INSERT POINT >>> */
+
 /* GPIO line that drives the Lepton (UMD) wake-up request (bit 25) */
 #define UMDMAN_LPN_WAKEUP_GPIO 0x02000000
 
@@ -260,6 +301,10 @@ extern s32 sceAtaGetByteLimitCount(s32 count);                       /* 0x137694
 extern s32 sceAtaWaitBusBusyIE(void);                                 /* 0x2F7BE141 */
 extern s32 sceAtaDoSoftResetBit(void);                                /* 0xEE230A74 */
 extern s32 sceAtaGetIntrFlag(void);                                   /* 0x24AD2A7A */
+extern s32 sceAtaSetIntrFlag(s32 flag);                               /* 0x1C81BDE8 */
+extern s32 sceAtaSetDriveStat(s32 device, s32 stat);                  /* 0x110D3739 */
+extern s32 sceAtaClearDriveStat(s32 device, s32 stat);                /* 0x7BBA095C */
+extern s32 sceUmdGetSuspendResumeMode(void);                          /* 0x899B5C41 */
 extern s32 sceAtaAhbEnableIntr(s32 arg);                              /* 0xBE6261DA */
 /* 0x682ADF9A - program the ATA AHB transfer-block parameters (not in ata.h). */
 extern s32 sceAtaAhbSetAtaBlock(s32 arg1, s32 arg2, s32 arg3, s32 arg4,
@@ -267,6 +312,7 @@ extern s32 sceAtaAhbSetAtaBlock(s32 arg1, s32 arg2, s32 arg3, s32 arg4,
 
 /* 0xD225B43E - fetch the sceAta device context handle (not in ata.h). */
 extern SceAtaCtx *sceAtaGetAtaDrive(void);                            /* 0xD225B43E */
+extern u32 *sceAtaAhbGetAtaBlock(s32 arg);                            /* 0x489DDBE8 */
 
 /* 0x93380AE8 - start the drive and return its command context handle. */
 extern SceAtaCtx *sceAtaStart(s32 device);                            /* 0x93380AE8 */
@@ -286,6 +332,7 @@ extern s32 sceAtaAhbSetupBus(void);                                  /* 0x128051
 extern s32 sceAta_driver_4222D6F3(void);                             /* 0x4222D6F3 */
 extern s32 sceAta_driver_4D225674(void);                             /* 0x4D225674 */
 extern s32 sceAta_driver_A6EF2040(void);                             /* 0xA6EF2040 */
+extern s32 sceAta_driver_B13F6489(s32 (*cb)(void));                  /* 0xB13F6489 */
 
 /* Forward declaration: exported below (0x2CE918B1), used by the DMA engine. */
 s32 sceUmdManGetCommandTimerFlag(void);
@@ -321,11 +368,14 @@ static s32  umdManDmaDispatch(s32 sel, s32 len, const u32 *desc);
  * includes, so they stay declared locally here.
  */
 extern s32  LoadExecForKernel_BC26BEEF(void *opt, s32 notUpdater);    /* 0xBC26BEEF */
+extern s32  LoadExecForKernel_A5ECA6E3(s32 (*cb)(void));              /* 0xA5ECA6E3 - register pre-reboot UMD hook */
 extern s32  sceKernelTerminateThread(SceUID thid);                    /* 0x616403BA */
 extern s32  sceIdStorageLookup(u16 key, u32 offset, void *buf, u32 len); /* 0x6FE062D1 */
 extern s32  sceSysregAtaResetEnable(void);                            /* 0x64C8E8DD */
 extern s32  sceSysregAtaIoDisable(void);                              /* 0xEB5C723A */
 extern s32  sceSysregAtaClkDisable(void);                             /* 0xFC5CDD48 */
+extern s32  sceSysregAtaClkSelect(s32 clk);                           /* 0x9057C9E2 */
+extern s32  sceKernelDipsw(u32 reg);                                  /* 0x86010FCB */
 extern s32  sceAtaCheckPacketCmdCompleteIE(SceAtaCtx *ctx, s32 len);  /* 0x2F774AE3 */
 extern s32  sceAtaScanDevice(void);                                   /* 0x6E639701 */
 extern s32  sceAta_driver_C144826E(void *buf);                        /* 0xC144826E */
@@ -348,6 +398,19 @@ static s32  umdManCacheFwVer(void *drive);             /* v0x7b10, inferred */
 static void umdManSetLeptonPowerPending(s32 value);    /* v0x4b98 */
 
 /*
+ * SysMemForKernel QTGP imports (declared in sysmem_kernel.h, which is not
+ * included here to avoid clashing with sysmem_utils_kernel.h).
+ */
+s32 sceKernelSetQTGP2(char *qtgp2);
+s32 sceKernelGetQTGP3(char *qtgp3);
+s32 sceKernelSetQTGP3(char *qtgp3);                                   /* 0xFC639A2B */
+
+/* ModuleMgrForKernel boot-context queries (declared in modulemgr_kernel.h,
+ * not included here). */
+s32 sceKernelBootFrom(void);
+s32 sceKernelInitApitype(void);
+
+/*
  * Lifecycle helpers defined later in the file but called by
  * module_reboot_before above them, so forward-declared here.
  */
@@ -359,6 +422,31 @@ static s32  umdManDispatchPower(s32 cmd, s32 param);
 static __attribute__((noinline)) s32  umdManDrivePowerCtrl(s32 mode, s32 arg2);
 static __attribute__((noinline)) s32  umdManReleaseDriveIntrHandlers(void);
 s32 sceUmdManLPNAssertWakeup(void);
+
+/*
+ * Start-up helpers defined later in the file but called by module_start
+ * (0x4300) above them, so forward-declared here.
+ */
+static void umdManSetBootFrom(s32 bootFrom);
+static void umdManSetCachedDriveStatus(s32 status);
+static void umdManSetCachedPresence(s32 present);
+static void umdManSetDriveFixupFlag(s32 value);
+static s32  umdManStartCallbackThread(void);
+static void umdManDeleteCallbackThread(void);
+static s32  umdManSetupDriveIntr(void);
+static s32  umdManInitDoorGpio(void);
+static s32  umdManRegisterReplaceCallbacks(void);
+static s32  umdManRegisterInsertCallback(void);
+static s32  umdManHandleMediaPresent(s32 insert);
+static s32  umdManHandleMediaAbsent(s32 reason);
+static s32  umdManTaskInit(s32 (*cb)(s32, s32), s32 cbArg);
+static s32  umdManProcessTask(s32 type, s32 arg);
+static s32  umdManProcessTaskUmd(s32 type, s32 arg);
+static s32  umdManQueryMediaPresentCb(void *arg);
+static s32  umdManDisableDriveSubIntrs(void);
+static s32  umdManDeleteDmaSema(void);
+static void umdManSetActivated(s32 flag);
+s32 sceUmdManGetDiscInfo(void *info);
 
 /*
  * The ATAPI device signature byte (0xB0 = UMD drive) that sceAta stores while
@@ -395,6 +483,10 @@ static s32 umdManDispatchInsEject(s32 event, s32 arg2);
 
 /* DMA bus-clock/busy reset helper, defined with the DMA engine below. */
 static s32 umdManDmaReset(void) __attribute__((noinline));
+
+/* ATAPI packet formatter (0x4c54), registered with sceAta via 0xC144826E by the
+ * drive-command helpers; forward-declared as some call sites precede it. */
+static s32 umdManFormatPacket(void *req, s32 opcode, const u8 *param);
 
 /*
  * ATAPI command leaves defined further down but called by the earlier
@@ -900,16 +992,140 @@ s32 sceUmdManSPKRestart(s32 apitype)
 }
 
 /*
- * 0x4300 - module entry. Sets own priority to 13, reads BootFrom/InitApitype,
- * initialises UMD drive status, creates the worker thread, event flags and
- * mutex, and brings the drive up depending on the application/boot type.
- * TODO: reverse fully.
+ * 0x4300 - module entry. Lowers its own priority, reads the boot/application
+ * context to pick the initial power state, resets the drive status, then
+ * (unless the drive is a reboot-time Lepton drive being gated off) creates the
+ * drive-status event flag, starts the callback and task threads, registers the
+ * mediaman insert/eject/activate/get-info callbacks and the drive interrupt,
+ * and kicks the initial power-up sequence. On any set-up failure it unwinds the
+ * resources created so far and asks to be unloaded (SCE_KERNEL_NO_RESIDENT).
  */
 s32 module_start(SceSize argc, const void *argp)
 {
+    s32 bootFrom;
+    s32 apitype;
+    SceUID evf;
+    s32 (*cb)(s32, s32);
+    s32 ret;
+    s32 cbThreadStarted;
+    s32 allowReplace;
+
     (void)argc;
     (void)argp;
-    return SCE_KERNEL_RESIDENT;
+
+    sceKernelChangeThreadPriority(0, 13);
+    bootFrom = sceKernelBootFrom();
+    apitype = sceKernelInitApitype();
+    sceUmdClearDriveStatus(1);
+    sceUmdSetDriveStatus(0);
+    umdManSetBootFrom(bootFrom);
+
+    if (bootFrom == 0x30 || bootFrom == 0x40) {
+        if (apitype == 0x116 || apitype == 0x117) {
+            g_powerState = 1;
+            allowReplace = 0;
+        } else {
+            g_powerState = 0;
+            allowReplace = 1;
+        }
+    } else if (sceKernelApplicationType() == 256) {
+        g_powerState = 2;
+        allowReplace = 1;
+    } else {
+        g_powerState = 1;
+        allowReplace = 0;
+    }
+
+    sceKernelSetAllowReplaceUmd(allowReplace);
+
+    if (apitype == 768 && sceAtaIsUmdDrive() != 0) {
+        sceSysconResetDevice(2, 1);
+        sceClockgenLeptonClkDisable();
+        sceSysconCtrlLeptonPower(0);
+        umdManSetActivated(0);
+    }
+
+    umdManSetCachedDriveStatus(0);
+    umdManSetCachedPresence(0);
+    umdManSetDriveFixupFlag(0);
+    g_leptonPowerPending = 0;
+    g_discChanged = 1;
+    g_pendingEject = 1;
+
+    evf = sceKernelCreateEventFlag("SceUmdManState", 513, 0, NULL);
+    if (evf < 0)
+        return SCE_KERNEL_NO_RESIDENT;
+    g_driveStatEvf = evf;
+
+    ret = SCE_KERNEL_RESIDENT;
+    cbThreadStarted = 0;
+    do {
+        if (umdManStartCallbackThread() < 0) {
+            ret = SCE_KERNEL_NO_RESIDENT;
+            break;
+        }
+        cbThreadStarted = 1;
+
+        if (sceAtaIsDvdDrive() != 0) {
+            cb = umdManProcessTask;
+        } else {
+            g_lpnWakeupHold = 0;
+            if (umdManInitDoorGpio() < 0) {
+                ret = SCE_KERNEL_NO_RESIDENT;
+                break;
+            }
+            cb = umdManProcessTaskUmd;
+        }
+
+        if (umdManTaskInit(cb, 0) < 0) {
+            ret = SCE_KERNEL_NO_RESIDENT;
+            break;
+        }
+
+        sceUmdRegisterMediaPresentCallBack(
+            (s32 (*)(void *))sceUmdManMediaPresent, NULL);
+        sceUmdRegisterActivateCallBack(
+            (s32 (*)(s32, void *))umdManHandleMediaPresent, NULL);
+        sceUmdRegisterDeactivateCallBack(
+            (s32 (*)(s32, void *))umdManHandleMediaAbsent, NULL);
+        sceUmdRegisterGetUMDInfoCallBack(
+            (s32 (*)(SceUmdDiscInfo *))sceUmdManGetDiscInfo,
+            (SceUmdDiscInfo *)umdManQueryMediaPresentCb);
+        sceAta_driver_B13F6489(umdManQueryMediaPresent);
+        umdManRegisterReplaceCallbacks();
+        umdManRegisterInsertCallback();
+
+        if (umdManSetupDriveIntr() != 0) {
+            ret = SCE_KERNEL_NO_RESIDENT;
+            break;
+        }
+
+        umdManSetAtaIntrState(16);
+        umdManDispatchPower(1024, -1);
+        umdManDispatchPower(16, -1);
+
+        if (sceAtaIsUmdDrive() != 0 && umdManQueryMediaPresent() != 0) {
+            umdManSetAtaIntrState(2);
+            umdManDispatchPower(2, -1);
+        }
+
+        return SCE_KERNEL_RESIDENT;
+    } while (0);
+
+    /* Set-up failed: unwind in reverse and ask to be unloaded. */
+    if (cbThreadStarted)
+        umdManDeleteCallbackThread();
+    sceAta_driver_A6EF2040();
+    sceUmdUnRegisterReplaceCallBack();
+    sceUmdUnRegisterMediaPresentCallBack();
+    sceUmdUnRegisterActivateCallBack();
+    sceUmdUnRegisterGetUMDInfoCallBack();
+    umdManDisableDriveSubIntrs();
+    umdManReleaseDriveIntrHandlers();
+    umdManDeleteDmaSema();
+    umdManDrivePowerCtrl(0, 0);
+    sceKernelDeleteEventFlag(g_driveStatEvf);
+    return ret;
 }
 
 /*
@@ -5237,6 +5453,21 @@ static s32 umdManQueryMediaPresent(void)   /* inferred */
     return umdManUmdMediaPresent();
 }
 
+/*
+ * v0xa254 - GetUMDInfo-callback media-present probe. Registered by module_start
+ * as the second argument of sceUmdRegisterGetUMDInfoCallBack. Returns 0 unless
+ * called with a NULL argument, in which case it reports drive presence the same
+ * way umdManQueryMediaPresent does.
+ */
+static s32 umdManQueryMediaPresentCb(void *arg)   /* inferred */
+{
+    if (arg != NULL)
+        return 0;
+    if (sceAtaIsDvdDrive() != 0)
+        return umdManDvdMediaPresent();
+    return umdManUmdMediaPresent();
+}
+
 /* v0x4b98 - set the pending-Lepton-power-transition flag, clamping a negative
  * request to 0. */
 static void umdManSetLeptonPowerPending(s32 value)   /* inferred */
@@ -5409,7 +5640,7 @@ static s32 umdManSpkExec(s32 device)   /* inferred */
             return 0x8021100B;
         sceAtaScanDevice();
         sceAtaSelectDevice((s8)device);
-        sceAta_driver_C144826E((u8 *)g_spkCtx + 0x4A94);   /* retail v0x4C54 */
+        sceAta_driver_C144826E((void *)umdManFormatPacket);   /* retail v0x4C54 */
         *(u8 *)(*(void **)drive) = (u8)device;
         if (umdManSpkLoadIdStorage() != 0)
             return 0xC0212007;
@@ -5495,4 +5726,3485 @@ static s32 umdManSpkStart(s32 arg)   /* inferred */
         return 0;
     return umdManSpkExec(0);
 }
+
+/* ======================================================================== */
+/* module_start command/worker subsystem (0x4300 closure)                   */
+/* The functions below make up the UMD worker-thread command subsystem,      */
+/* reachable only from module_start. They are reversed leaves-first.         */
+/* ======================================================================== */
+
+/* 0x4b08 - store the BootFrom media kind. */
+static __attribute__((noinline)) void umdManSetBootFrom(s32 bootFrom)
+{
+    g_bootFrom = bootFrom;
+}
+
+/* 0xc854 - set the drive firmware fix-up flag. */
+static __attribute__((noinline)) void umdManSetDriveFixupFlag(s32 value)
+{
+    g_driveFixupNeeded = value;
+}
+
+/* 0x2744 - read the packed disc-information word. */
+static __attribute__((noinline)) s32 umdManGetDiscInfoWord(void)
+{
+    return g_discInfoWord;
+}
+
+/* 0x9080 - enable the DMA-completion drive sub-interrupt (interrupt 4, sub 26)
+ * under an interrupt lock; returns the sub-interrupt id. */
+static __attribute__((noinline)) s32 umdManEnableDriveSubIntr26(void)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = sceKernelEnableSubIntr(4, 26);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/* 0x25dc - OR bits into the DMA interrupt-source register 0xBDF00024. */
+static __attribute__((noinline)) void umdManDmaOrIntr24(u32 bits)
+{
+    pspSync();
+    *(volatile u32 *)0xBDF00024 |= bits;
+    pspSync();
+}
+
+/* 0x2750 - OR bits into the DMA interrupt-source register 0xBDF0002C. */
+static __attribute__((noinline)) void umdManDmaOrIntr2C(u32 bits)
+{
+    pspSync();
+    *(volatile u32 *)0xBDF0002C |= bits;
+    pspSync();
+}
+
+/* Forward declarations of larger closure members defined further down. */
+static s32 umdManWorker(s32 intrNum, u32 *ctx, s32 handlerArg); /* 0x9ac0 */
+static s32 umdManRegisterAtaSubIntrs(void); /* 0x8d00 */
+
+/* 0x26f0 - return the pointer registered as the common argument of the drive
+ * sub-interrupt handlers (the DMA selector slot). */
+static void *umdManGetDmaSelPtr(void)
+{
+    return &g_dmaSel;
+}
+
+/* 0x4b2c - store a driver error code into g_errorStatus under an interrupt
+ * lock, remapping the two "no disc present" codes (0x802110A0/0x802110A1) to
+ * the generic 0x80210003. */
+static void umdManSetErrorStatus(s32 code)
+{
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    if ((u32)(code + 0x7FDEEF60) < 2)
+        g_errorStatus = 0x80210003;
+    else
+        g_errorStatus = code;
+    sceKernelCpuResumeIntr(intr);
+}
+
+/* 0x9110 - configure the drive sub-interrupt GPIO (port 26): port mode 1 and
+ * interrupt mode 4, under an interrupt lock (inferred). */
+static s32 umdManEnablePort26GpioIntr(void)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = sceGpioSetPortMode(26, 1);
+    if (ret >= 0)
+        ret = sceGpioSetIntrMode(26, 4);
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/* 0x8cb8 - bring up the door-detect GPIOs: enable the door (port 24) interrupt,
+ * configure the port-26 sub-interrupt GPIO, then drive the door GPIO low;
+ * returns the first non-zero error (inferred). */
+static s32 umdManInitDoorGpio(void)
+{
+    s32 ret;
+
+    ret = umdManEnableDoorGpioIntr();
+    if (ret != 0)
+        return ret;
+    ret = umdManEnablePort26GpioIntr();
+    if (ret != 0)
+        return ret;
+    return umdManDriveDoorGpioLow();
+}
+
+/* 0xa6a4 - cache the drive status under an interrupt lock (inferred). */
+static void umdManSetCachedDriveStatus(s32 status)
+{
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    g_cachedDriveStatus = status;
+    sceKernelCpuResumeIntr(intr);
+}
+
+/* 0xa6d8 - read the cached drive status (inferred). */
+static s32 umdManGetCachedDriveStatus(void)
+{
+    return g_cachedDriveStatus;
+}
+
+/*
+ * 0x2d2c/0x2d54/0x2d7c/0x2da4/0x2dcc/0x2df4 - the six DMA drive sub-interrupt
+ * handlers (interrupt 6, sub-interrupts 1..6). Each simply sets the matching
+ * completion bit in the DMA handshake event flag and returns 0.
+ */
+static s32 umdManDmaSubIntrHandler1(void)
+{
+    sceKernelSetEventFlag(g_dmaEvf, 0x10);
+    return 0;
+}
+
+static s32 umdManDmaSubIntrHandler2(void)
+{
+    sceKernelSetEventFlag(g_dmaEvf, 0x20);
+    return 0;
+}
+
+static s32 umdManDmaSubIntrHandler3(void)
+{
+    sceKernelSetEventFlag(g_dmaEvf, 0x40);
+    return 0;
+}
+
+static s32 umdManDmaSubIntrHandler4(void)
+{
+    sceKernelSetEventFlag(g_dmaEvf, 0x80);
+    return 0;
+}
+
+static s32 umdManDmaSubIntrHandler5(void)
+{
+    sceKernelSetEventFlag(g_dmaEvf, 0x100);
+    return 0;
+}
+
+static s32 umdManDmaSubIntrHandler6(void)
+{
+    sceKernelSetEventFlag(g_dmaEvf, 0x200);
+    return 0;
+}
+
+/*
+ * 0x1e48 - the seventh DMA drive sub-interrupt handler (interrupt 6, sub 7).
+ * It reads back the completion status, and when the engine reports state 6 or
+ * 7 it re-issues DMA operation 12 (and re-reads the status if that starts a
+ * transfer). In every case it sets the 0x400 completion bit and returns 0.
+ * The registered argument points at the DMA selector slot (see
+ * umdManGetDmaSelPtr).
+ */
+static s32 umdManDmaSubIntrHandler7(s32 subIntr, u32 *arg)
+{
+    u32 statusOut;
+    u32 state;
+
+    (void)subIntr;
+    umdManDmaCheckStatus(&statusOut);
+    state = *arg;
+    if (state == 6 || state == 7) {
+        if (umdManDmaIssue(12) != 0) {
+            u32 statusOut2;
+            umdManDmaCheckStatus(&statusOut2);
+        }
+    }
+    sceKernelSetEventFlag(g_dmaEvf, 0x400);
+    return 0;
+}
+
+/* 0x1bf8 - register and enable the seven DMA drive sub-interrupt handlers
+ * (interrupt 6, sub-interrupts 1..7), each sharing the DMA selector slot as
+ * its argument. Bails out with the error if any registration fails. */
+static s32 umdManRegisterDriveSubIntrs(void)
+{
+    void *arg = &g_dmaSel;
+    s32 ret;
+
+    ret = sceKernelRegisterSubIntrHandler(6, 1, umdManDmaSubIntrHandler1, arg);
+    if (ret < 0)
+        return ret;
+    ret = sceKernelRegisterSubIntrHandler(6, 2, umdManDmaSubIntrHandler2, arg);
+    if (ret < 0)
+        return ret;
+    ret = sceKernelRegisterSubIntrHandler(6, 3, umdManDmaSubIntrHandler3, arg);
+    if (ret < 0)
+        return ret;
+    ret = sceKernelRegisterSubIntrHandler(6, 4, umdManDmaSubIntrHandler4, arg);
+    if (ret < 0)
+        return ret;
+    ret = sceKernelRegisterSubIntrHandler(6, 5, umdManDmaSubIntrHandler5, arg);
+    if (ret < 0)
+        return ret;
+    ret = sceKernelRegisterSubIntrHandler(6, 6, umdManDmaSubIntrHandler6, arg);
+    if (ret < 0)
+        return ret;
+    ret = sceKernelRegisterSubIntrHandler(6, 7, umdManDmaSubIntrHandler7, arg);
+    if (ret < 0)
+        return ret;
+
+    sceKernelEnableSubIntr(6, 1);
+    sceKernelEnableSubIntr(6, 2);
+    sceKernelEnableSubIntr(6, 3);
+    sceKernelEnableSubIntr(6, 4);
+    sceKernelEnableSubIntr(6, 5);
+    sceKernelEnableSubIntr(6, 6);
+    sceKernelEnableSubIntr(6, 7);
+    return 0;
+}
+
+/* 0x9a24 - the drive interrupt handler (interrupt 6, type 2): run the worker
+ * dispatcher with the kernel-supplied handler arguments and return -1 so the
+ * interrupt stays hooked. */
+static s32 umdManDriveIntrHandler(s32 arg0, u32 *arg1, s32 arg2)
+{
+    umdManWorker(arg0, arg1, arg2);
+    return -1;
+}
+
+/* 0x8ba4 - bring up the UMD drive interrupt (interrupt 6): register the
+ * system-event handler and the drive interrupt handler, register and enable
+ * the DMA sub-interrupts, start the worker when a UMD drive is present, then
+ * enable the interrupt. Any failure rolls back the pieces set up so far. */
+static s32 umdManSetupDriveIntr(void)
+{
+    void *dmaSel;
+    s32 ret;
+
+    dmaSel = umdManGetDmaSelPtr();
+    umdManClearInsEjectCallbacks();
+    umdManSetNotifyState(0);
+
+    ret = sceKernelRegisterSysEventHandler(&g_umdSysEvent);
+    if (ret != 0)
+        return ret;
+
+    ret = sceKernelRegisterIntrHandler(6, 2, umdManDriveIntrHandler, dmaSel,
+                                       &g_driveIntrOpt);
+    if (ret < 0) {
+        sceKernelUnregisterSysEventHandler(&g_umdSysEvent);
+        return ret;
+    }
+
+    ret = umdManRegisterDriveSubIntrs();
+    if (ret != 0) {
+        sceKernelUnregisterSysEventHandler(&g_umdSysEvent);
+        sceKernelReleaseIntrHandler(6);
+        return ret;
+    }
+
+    if (sceAtaIsUmdDrive() != 0) {
+        ret = umdManRegisterAtaSubIntrs();
+        if (ret != 0) {
+            sceKernelUnregisterSysEventHandler(&g_umdSysEvent);
+            umdManReleaseDriveSubIntrs();
+            sceKernelReleaseIntrHandler(6);
+            return ret;
+        }
+    }
+
+    ret = sceKernelEnableIntr(6);
+    if (ret >= 0)
+        return 0;
+
+    sceKernelUnregisterSysEventHandler(&g_umdSysEvent);
+    umdManReleaseDriveSubIntrs();
+    sceKernelReleaseIntrHandler(6);
+    return ret;
+}
+
+/* 0x9a8c - ATA DMA sub-interrupt handler (interrupt 4, sub 24): read the GPIO
+ * port under an interrupt lock to acknowledge the source, then return 0
+ * (inferred). */
+static s32 umdManDmaGpioIntrHandler(void)
+{
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    sceGpioPortRead();
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/* 0x8d84 - door/media sub-interrupt handler (interrupt 4, sub 26). When the
+ * ATA interrupt-state "abort" bit (0x4) is set, clear the fix-up flag and mask
+ * the sub-interrupt. Otherwise, if media is present, mark the state busy and
+ * dispatch a power-up; if media is gone, tear down the cached drive state,
+ * report a media-removed error and dispatch a power-down. (inferred) */
+static s32 umdManMediaChangeHandler(void)
+{
+    if (sceAtaGetIntrStateFlag() & 0x4) {
+        umdManSetDriveFixupFlag(0);
+        umdManDisableDriveSubIntr();
+        return 0;
+    }
+
+    if (umdManQueryMediaPresent()) {
+        sceAtaSetIntrStateFlag(2);
+        umdManDispatchPower(2, -1);
+        return 0;
+    }
+
+    if (umdManGetActivated() == 1)
+        sceUmdManLPNNegateWakeup();
+
+    sceAtaSetIntrStateFlag(1);
+    umdManSetCachedPresence(0);
+    umdManSetDriveFixupFlag(0);
+    sceUmdClearDriveStatus(0x36);
+    umdManNotifyDriveStatus(1);
+    sceUmdSetErrorStatus(0x80210003);
+    umdManDispatchPower(1, -1);
+    return 0;
+}
+
+/* 0x8d00 - register the ATA DMA sub-interrupt handlers (interrupt 4,
+ * sub-interrupts 24 and 26) and leave the door/media sub-interrupt (26)
+ * masked. Rolls back the first registration if the second fails. */
+static s32 umdManRegisterAtaSubIntrs(void)
+{
+    s32 ret;
+
+    ret = sceKernelRegisterSubIntrHandler(4, 24, umdManDmaGpioIntrHandler, NULL);
+    if (ret < 0)
+        return ret;
+
+    ret = sceKernelRegisterSubIntrHandler(4, 26, umdManMediaChangeHandler, NULL);
+    if (ret < 0) {
+        sceKernelReleaseSubIntrHandler(4, 24);
+        return ret;
+    }
+
+    umdManDisableDriveSubIntr();
+    return ret;
+}
+
+/*
+ * 0x9ac0 - interrupt-6 dispatch worker. Snapshot the DMA engine state and, for
+ * each pending source bit (in hardware priority order), acknowledge it in the
+ * DMA interrupt registers and invoke the matching registered sub-interrupt
+ * handler via sceKernelCallSubIntrHandler. A sub-handler that returns non-zero
+ * stops the dispatch and is reported. 'ctx' is the registered handler argument;
+ * its first word is forwarded to each sub-handler.
+ */
+static s32 umdManWorker(s32 intrNum, u32 *ctx, s32 handlerArg)
+{
+    u32 state;
+    s32 ret;
+
+    umdManDmaSnapshotState(&state);
+
+    if (state & 0x2) {
+        umdManDmaOrIntr2C(0x2);
+        ret = sceKernelCallSubIntrHandler(intrNum, 2, *ctx, handlerArg);
+        umdManDmaOrIntr24(0x2);
+        if (ret != 0)
+            return ret;
+    }
+    if (state & 0x10) {
+        umdManDmaOrIntr2C(0x10);
+        ret = sceKernelCallSubIntrHandler(intrNum, 3, *ctx, handlerArg);
+        umdManDmaOrIntr24(0x10);
+        if (ret != 0)
+            return ret;
+    }
+    if (state & 0x20) {
+        umdManDmaOrIntr2C(0x20);
+        ret = sceKernelCallSubIntrHandler(intrNum, 4, *ctx, handlerArg);
+        umdManDmaOrIntr24(0x20);
+        if (ret != 0)
+            return ret;
+    }
+    if (state & 0x40) {
+        umdManDmaOrIntr2C(0x40);
+        ret = sceKernelCallSubIntrHandler(intrNum, 5, *ctx, handlerArg);
+        umdManDmaOrIntr24(0x40);
+        if (ret != 0)
+            return ret;
+    }
+    if (state & 0x80) {
+        umdManDmaOrIntr2C(0x80);
+        ret = sceKernelCallSubIntrHandler(intrNum, 6, *ctx, handlerArg);
+        umdManDmaOrIntr24(0x80);
+        if (ret != 0)
+            return ret;
+    }
+    if (state & 0x20000) {
+        umdManDmaOrIntr2C(0x20000);
+        umdManDmaOrIntr24(0x20000);
+        ret = sceKernelCallSubIntrHandler(intrNum, 7, *ctx, handlerArg);
+        umdManDmaOrIntr24(0x20000);
+        if (ret != 0)
+            return ret;
+    }
+    if (state & 0x40000) {
+        umdManDmaOrIntr2C(0x40000);
+        umdManDmaOrIntr24(0x40000);
+        ret = sceKernelCallSubIntrHandler(intrNum, 7, *ctx, handlerArg);
+        umdManDmaOrIntr24(0x40000);
+        if (ret != 0)
+            return ret;
+    }
+    if (state & 0x80000) {
+        umdManDmaOrIntr2C(0x80000);
+        ret = sceKernelCallSubIntrHandler(intrNum, 7, *ctx, handlerArg);
+        umdManDmaOrIntr24(0x80000);
+        if (ret != 0)
+            return ret;
+    }
+    if (state & 0x1) {
+        umdManDmaOrIntr2C(0x1);
+        ret = sceKernelCallSubIntrHandler(intrNum, 1, *ctx, handlerArg);
+        umdManDmaOrIntr24(0x1);
+        if (ret != 0)
+            return ret;
+        return 0;
+    }
+    if (state & 0x10000) {
+        umdManDmaOrIntr2C(0x10000);
+        ret = sceKernelCallSubIntrHandler(intrNum, 7, *ctx, handlerArg);
+        umdManDmaOrIntr24(0x10000);
+        if (ret != 0)
+            return ret;
+    }
+    return 0;
+}
+
+/* 0xe1dc - UMD-replacement "end" callback (also registered as the LoadExec
+ * pre-reboot hook). When a power transition is pending (g_powerState == 1) and
+ * the drive reports present (bit1) with an abort error latched, hand the power
+ * subsystem an urgent power-up; then mark it advanced and re-enable UMD
+ * replacement. (behaviour inferred) */
+static s32 umdManOnReplaceEnd(void)
+{
+    s32 intr;
+    s32 status;
+
+    intr = sceKernelCpuSuspendIntr();
+    if (g_powerState == 1) {
+        status = sceUmdGetDriveStatus();
+        if ((status & 2) != 0 && sceUmdGetErrorStatus() == (s32)0x80210007) {
+            umdManSetAtaIntrState(2);
+            umdManDispatchPower(2, -1);
+        }
+        g_powerState = 2;
+        sceKernelSetAllowReplaceUmd(1);
+    }
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/* 0xe39c - UMD-replacement "start" callback. When the subsystem is advanced
+ * (g_powerState == 2): if the drive still reports a disc (bit5) block further
+ * replacement (g_powerState = 1, disallow replace); otherwise reject the
+ * request with 0x80210001. (behaviour inferred) */
+static s32 umdManOnReplaceStart(void)
+{
+    s32 intr;
+    s32 ret;
+
+    intr = sceKernelCpuSuspendIntr();
+    ret = 0;
+    if (g_powerState == 2) {
+        if ((sceUmdGetDriveStatus() & 0x20) == 0) {
+            ret = 0x80210001;
+        } else {
+            g_powerState = 1;
+            sceKernelSetAllowReplaceUmd(0);
+        }
+    }
+    sceKernelCpuResumeIntr(intr);
+    return ret;
+}
+
+/* 0xe368 - UMD-replacement callback dispatcher: command 2 ends a replacement,
+ * any other command starts one. */
+static s32 umdManReplaceCallback(s32 cmd)
+{
+    if (cmd == 2)
+        return umdManOnReplaceEnd();
+    return umdManOnReplaceStart();
+}
+
+/* 0xe314 - register the UMD-replacement callback and the LoadExec pre-reboot
+ * hook. */
+static s32 umdManRegisterReplaceCallbacks(void)
+{
+    sceUmdRegisterReplaceCallBack(umdManReplaceCallback);
+    LoadExecForKernel_A5ECA6E3(umdManOnReplaceEnd);
+    return 0;
+}
+
+/* 0xe344 - register the media-insert power-resume callback
+ * (sceUmdMan_driver_291AE376). */
+static s32 umdManRegisterInsertCallback(void)
+{
+    sceUmd_76D356F9(sceUmdMan_driver_291AE376);
+    return 0;
+}
+
+/*
+ * ATAPI packet (CDB) formatters. Each takes a request object whose 16-byte
+ * packet buffer is pointed to by the word at +0x0C, and fills in the fixed
+ * fields for one SCSI/ATAPI opcode. They reject a NULL request, NULL packet
+ * buffer or (where a parameter block is used) NULL parameter with 0x80010016.
+ * The 16-bit length fields are stored big-endian in the packet.
+ */
+
+/* 0x503c - MODE SELECT (10), opcode 0x55. */
+static s32 umdManFormatModeSelect10(void *req, const u8 *param)
+{
+    u8 *cdb;
+
+    if (req == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)req + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = 0x55;
+    cdb[1] = param[0];
+    cdb[7] = param[5];              /* parameter-list length, big-endian */
+    cdb[8] = param[4];
+    return 0;
+}
+
+/* 0x5090 - MECHANISM STATUS, opcode 0xBD. */
+static s32 umdManFormatMechanismStatus(void *req, s32 allocLen)
+{
+    u8 *cdb;
+
+    if (req == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)req + 0x0C);
+    if (cdb == NULL)
+        return 0x80010016;
+    cdb[9] = (u8)allocLen;
+    cdb[0] = 0xBD;
+    cdb[8] = (u8)(allocLen >> 8);
+    return 0;
+}
+
+/* 0x50c4 - READ FORMAT CAPACITIES, opcode 0x23. */
+static s32 umdManFormatReadFormatCapacities(void *req, s32 allocLen)
+{
+    u8 *cdb;
+
+    if (req == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)req + 0x0C);
+    if (cdb == NULL)
+        return 0x80010016;
+    cdb[8] = (u8)allocLen;
+    cdb[0] = 0x23;
+    cdb[7] = (u8)(allocLen >> 8);
+    return 0;
+}
+
+/* 0x50f8 - REQUEST SENSE, opcode 0x03. */
+static s32 umdManFormatRequestSense(void *req, s32 allocLen)
+{
+    u8 *cdb;
+
+    if (req == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)req + 0x0C);
+    if (cdb == NULL)
+        return 0x80010016;
+    cdb[4] = (u8)allocLen;
+    cdb[0] = 0x03;
+    return 0;
+}
+
+/* 0x5124 - INQUIRY, opcode 0x12. */
+static s32 umdManFormatInquiry(void *req, const u8 *param)
+{
+    u8 *cdb;
+
+    if (req == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)req + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = 0x12;
+    cdb[1] = param[0];
+    cdb[2] = param[1];
+    cdb[4] = param[2];
+    return 0;
+}
+
+/* 0x5174 - GET EVENT STATUS NOTIFICATION, opcode 0x4A. */
+static s32 umdManFormatGetEventStatus(void *req, const u8 *param)
+{
+    u8 *cdb;
+
+    if (req == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)req + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = 0x4A;
+    cdb[1] = param[3] & 1;
+    cdb[4] = param[2];
+    cdb[7] = param[1];             /* allocation length, big-endian */
+    cdb[8] = param[0];
+    return 0;
+}
+
+/* 0x51d4 - MODE SENSE (10), opcode 0x5A. */
+static s32 umdManFormatModeSense10(void *req, const u8 *param)
+{
+    u8 *cdb;
+
+    if (req == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)req + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = 0x5A;
+    cdb[1] = param[0];
+    cdb[2] = param[1];
+    cdb[7] = param[5];             /* allocation length, big-endian */
+    cdb[8] = param[4];
+    return 0;
+}
+
+/* 0x5394 - READ DISC INFORMATION, opcode 0x51. */
+static s32 umdManFormatReadDiscInfo(void *req, s32 allocLen)
+{
+    u8 *cdb;
+
+    if (req == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)req + 0x0C);
+    if (cdb == NULL)
+        return 0x80010016;
+    cdb[8] = (u8)allocLen;
+    cdb[0] = 0x51;
+    cdb[7] = (u8)(allocLen >> 8);
+    return 0;
+}
+
+/* 0x53c8 - store a bare opcode byte into the request's packet buffer. */
+static s32 umdManFormatOpcodeByte(s32 opcode, void *req)
+{
+    u8 *cdb;
+
+    if (req == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)req + 0x0C);
+    if (cdb == NULL)
+        return 0x80010016;
+    cdb[0] = (u8)opcode;
+    return 0;
+}
+
+/* 0x17d4 - accessor for SPK DMA command buffer A. */
+static u32 *umdManGetCmdDataBufA(void)
+{
+    return g_cmdDataBufA;
+}
+
+/* 0x17e0 - accessor for SPK DMA command buffer B. */
+static u32 *umdManGetCmdDataBufB(void)
+{
+    return g_cmdDataBufB;
+}
+
+/*
+ * Vendor-specific UMD packet (0xF0..0xFD) CDB formatters. Each takes the
+ * per-request sub-object (whose packet buffer is at +0x0C) and a parameter
+ * block, and lays out one opcode's CDB. NULL request/packet/param -> 0x80010016.
+ */
+
+/* 0x7850 - vendor opcode 0xF0. */
+static s32 umdManFmtPacketF0(void *sub, const u8 *param)
+{
+    u8 *cdb;
+
+    if (sub == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)sub + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = 0xF0;
+    cdb[1] = param[6];
+    cdb[2] = param[5];
+    cdb[3] = param[4];
+    cdb[4] = param[3];
+    cdb[5] = param[2];
+    cdb[6] = param[1];
+    cdb[7] = param[0];
+    return 0;
+}
+
+/* 0x795c - vendor opcode 0xF1. */
+static s32 umdManFmtPacketF1(void *sub, const u8 *param)
+{
+    u8 *cdb;
+
+    if (sub == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)sub + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = 0xF1;
+    cdb[1] = param[4];
+    cdb[2] = param[5];
+    cdb[4] = param[1];
+    cdb[5] = param[0];
+    cdb[6] = param[3];
+    cdb[7] = param[2];
+    cdb[8] = param[6];
+    return 0;
+}
+
+/* 0x7728 - vendor opcode 0xF2. */
+static s32 umdManFmtPacketF2(void *sub, const u8 *param)
+{
+    u8 *cdb;
+
+    if (sub == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)sub + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = 0xF2;
+    cdb[1] = param[6] & 3;
+    cdb[2] = param[5];
+    cdb[3] = param[4];
+    cdb[4] = param[1];
+    cdb[5] = param[0];
+    cdb[6] = param[3];
+    cdb[7] = param[2];
+    return 0;
+}
+
+/* 0x77e8 - vendor opcode 0xF3. */
+static s32 umdManFmtPacketF3(void *sub, const u8 *param)
+{
+    u8 *cdb;
+
+    if (sub == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)sub + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = 0xF3;
+    cdb[1] = param[6];
+    cdb[2] = param[1];
+    cdb[3] = param[0];
+    cdb[4] = param[3];
+    cdb[5] = param[2];
+    return 0;
+}
+
+/* 0x77a8 - vendor opcode 0xF4. */
+static s32 umdManFmtPacketF4(void *sub, const u8 *param)
+{
+    u8 *cdb;
+
+    if (sub == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)sub + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = 0xF4;
+    cdb[1] = param[0];
+    return 0;
+}
+
+/* 0x79d4 - vendor opcode 0xF9. */
+static s32 umdManFmtPacketF9(void *sub, const u8 *param)
+{
+    u8 *cdb;
+
+    if (sub == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)sub + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = 0xF9;
+    cdb[1] = param[0];
+    cdb[2] = param[3];
+    cdb[3] = param[2];
+    return 0;
+}
+
+/* 0x7648 - vendor opcodes 0xF5/0xFA/0xFB (12-byte CDB; opcode passed in). */
+static s32 umdManFmtPacket12(s32 opcode, void *sub, const u8 *param)
+{
+    u8 *cdb;
+
+    if (sub == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)sub + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = (u8)opcode;
+    cdb[1] = param[0];
+    cdb[2] = param[3];
+    cdb[3] = param[2];
+    cdb[4] = param[7];
+    cdb[5] = param[6];
+    cdb[6] = param[5];
+    cdb[7] = param[4];
+    cdb[8] = param[11];
+    cdb[9] = param[10];
+    cdb[10] = param[9];
+    cdb[11] = param[8];
+    return 0;
+}
+
+/* 0x78c8 - vendor opcodes 0xF6/0xF7/0xF8 (opcode passed in; two layouts). */
+static s32 umdManFmtPacketF6(s32 opcode, void *sub, const u8 *param)
+{
+    u8 *cdb;
+
+    if (sub == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)sub + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = (u8)opcode;
+    if (opcode == 0xF6) {
+        cdb[1] = param[6];
+        cdb[2] = param[3];
+        cdb[3] = param[2];
+        cdb[4] = param[1];
+        cdb[5] = param[0];
+        return 0;
+    }
+    if (opcode == 0xF7 || opcode == 0xF8) {
+        cdb[1] = param[1];
+        cdb[2] = param[0];
+        return 0;
+    }
+    return 0x8021101d;
+}
+
+/* 0x76e0 - vendor opcodes 0xFC/0xFD (opcode passed in). */
+static s32 umdManFmtPacketFC(s32 opcode, void *sub, const u8 *param)
+{
+    u8 *cdb;
+
+    if (sub == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)sub + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+    cdb[0] = (u8)opcode;
+    cdb[7] = param[3];             /* 16-bit length, big-endian */
+    cdb[8] = param[2];
+    return 0;
+}
+
+/* 0x752c - format a vendor UMD packet (opcodes 0xF0..0xFD) into the request's
+ * sub-object (req+0x1C) packet buffer, from the parameter block. */
+static s32 umdManFormatVendorPacket(s32 opcode, void *req, const u8 *param)
+{
+    void *sub;
+
+    if (req == NULL)
+        return 0x80010016;
+    sub = *(void **)((u8 *)req + 0x1C);
+    if (sub == NULL)
+        return 0x80010016;
+    if ((u32)(opcode - 0xF0) >= 14)
+        return 0x8021101d;
+    switch (opcode) {
+    case 0xF0: return umdManFmtPacketF0(sub, param);
+    case 0xF1: return umdManFmtPacketF1(sub, param);
+    case 0xF2: return umdManFmtPacketF2(sub, param);
+    case 0xF3: return umdManFmtPacketF3(sub, param);
+    case 0xF4: return umdManFmtPacketF4(sub, param);
+    case 0xF5:
+    case 0xFA:
+    case 0xFB: return umdManFmtPacket12(opcode, sub, param);
+    case 0xF6:
+    case 0xF7:
+    case 0xF8: return umdManFmtPacketF6(opcode, sub, param);
+    case 0xF9: return umdManFmtPacketF9(sub, param);
+    case 0xFC:
+    case 0xFD: return umdManFmtPacketFC(opcode, sub, param);
+    }
+    return 0x8021101d;
+}
+
+/*
+ * 0x2eb8 - prime a DMA data-request descriptor 'req' for selector 'sel'.
+ * Selector 4 uses command data buffer A (8-byte transfer); selector 5 uses
+ * buffer B (16-byte transfer). The descriptor holds the four scatter pointers
+ * into the chosen buffer, the transfer length at +0x10, and zeroed status
+ * words. Any other selector is rejected with 0x8021101d.
+ */
+static s32 umdManSetupDataRequest(s32 sel, void *req)
+{
+    u32 *r = (u32 *)req;
+    u8 *buf;
+    s32 len;
+
+    if (sel == 4) {
+        buf = (u8 *)umdManGetCmdDataBufA();
+        len = 8;
+    } else if (sel == 5) {
+        buf = (u8 *)umdManGetCmdDataBufB();
+        len = 16;
+    } else {
+        return 0x8021101d;
+    }
+    r[4] = (u32)len;              /* +0x10 transfer length */
+    r[7] = 0;                     /* +0x1C */
+    r[0] = (u32)buf;              /* four scatter pointers into buf */
+    r[1] = (u32)(buf + 4);
+    r[2] = (u32)(buf + 8);
+    r[3] = (u32)(buf + 12);
+    r[5] = 0;                     /* +0x14 */
+    r[6] = 0;                     /* +0x18 */
+    return 0;
+}
+
+/*
+ * 0x12e8/0x136c/0x141c/0x16c4 - issue one fixed DMA command, identified by its
+ * dispatcher selector, and wait for completion. Each gates the ATA bus clock,
+ * refuses to run while the drive is mid-transfer (interrupt-state bit 2), arms
+ * the DMA control register, then dispatches / issues / waits. The selector-4
+ * and -5 variants first stage a data-request descriptor; selector 5 also
+ * writes back buffer B before the transfer; selector 9 pulls its descriptor
+ * from the SPK contexts inside the dispatcher.
+ */
+
+/* 0x12e8 - selector 3. */
+static s32 umdManIssueDmaSel3(void)
+{
+    u32 out[8];
+    s32 r;
+
+    sceSysregAtaBusClockEnable();
+    sceUmdManGetUmdDrive(0);
+    if ((sceUmdManGetIntrStateFlag() & 4) != 0)
+        return 0x80211017;
+    umdManDmaOrCtrl(0xF0003);
+    umdManDmaReset();
+    r = umdManDmaIssue(3);
+    if (r != 0)
+        return r;
+    return umdManDmaWait(3, out, 0);
+}
+
+/* 0x136c - selector 4. */
+static s32 umdManIssueDmaSel4(void)
+{
+    u32 req[8];
+    u32 out[8];
+    s32 r;
+
+    sceSysregAtaBusClockEnable();
+    sceUmdManGetUmdDrive(0);
+    if ((sceUmdManGetIntrStateFlag() & 4) != 0)
+        return 0x80211017;
+    umdManDmaOrCtrl(0xF0003);
+    r = umdManSetupDataRequest(4, req);
+    if (r != 0)
+        return r;
+    r = umdManDmaDispatch(4, 8, req);
+    if (r != 0)
+        return r;
+    r = umdManDmaIssue(4);
+    if (r != 0)
+        return r;
+    return umdManDmaWait(4, out, 0);
+}
+
+/* 0x141c - selector 5. */
+static s32 umdManIssueDmaSel5(void)
+{
+    u32 req[8];
+    u32 out[8];
+    s32 r;
+
+    sceSysregAtaBusClockEnable();
+    sceUmdManGetUmdDrive(0);
+    if ((sceUmdManGetIntrStateFlag() & 4) != 0)
+        return 0x80211017;
+    umdManDmaOrCtrl(0xF0003);
+    r = umdManSetupDataRequest(5, req);
+    if (r != 0)
+        return r;
+    r = umdManDmaDispatch(5, 16, req);
+    if (r != 0)
+        return r;
+    sceKernelDcacheWritebackInvalidateRange(g_cmdDataBufB, 16);
+    r = umdManDmaIssue(5);
+    if (r != 0)
+        return r;
+    return umdManDmaWait(5, out, 0);
+}
+
+/* 0x16c4 - selector 9 (SPK). */
+static s32 umdManIssueDmaSel9(void)
+{
+    u32 desc[12] = {0};   /* populated by the selector-9 preparer in the dispatcher */
+    u32 out[8];
+    s32 r;
+
+    sceSysregAtaBusClockEnable();
+    umdManDmaOrCtrl(0xF0003);
+    if ((sceUmdManGetIntrStateFlag() & 4) != 0)
+        return 0x80211017;
+    r = umdManDmaDispatch(9, 0, desc);
+    if (r != 0)
+        return r;
+    r = umdManDmaIssue(9);
+    if (r != 0)
+        return r;
+    return umdManDmaWait(9, out, 0);
+}
+
+/*
+ * 0x14dc - read the media key information off the disc with sense-driven retry.
+ * Builds the ATAPI command block from the caller's parameters, arms the 10 s
+ * command-timeout alarm, clears the SPK staging buffer, then loops issuing
+ * READ MKI until it succeeds or a terminal sense comes back. On a timeout the
+ * loop soft-resets the drive and re-arms before retrying. NOT READY / medium
+ * not present (sense 2, ASC 0x3A) yields 0x802110A0 (and records 16/32 in the
+ * request); a decryption fault (sense 9, ASC 0x05) yields 0xC0210004.
+ */
+static s32 umdManReadMKIRetry(void *req, u16 cdbWord0, u16 count, u8 b4, u8 b5, u8 b6)
+{
+    u8 params[8];
+    u8 sense[20];
+    SceUID alarmId;
+    s32 r;
+    s32 senseKey;
+
+    if (req == NULL)              /* g_spkCtx is a fixed buffer, never NULL */
+        return 0x80010016;
+    *(u16 *)&params[0] = cdbWord0;
+    *(u16 *)&params[2] = count;
+    params[4] = b4;
+    params[5] = b5;
+    params[6] = b6;
+    sceSysregAtaBusClockEnable();
+    umdManDmaOrCtrl(0xF0013);
+    if ((sceUmdManGetIntrStateFlag() & 4) != 0)
+        return 0x80211017;
+    alarmId = umdManDmaSetAlarm(10000000);
+    g_discInfoWord = 0;
+    memset(g_spkCtx, 0, 0x8000);
+    sceKernelDcacheWritebackInvalidateRange(g_spkCtx, (u32)count << 11);
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            umdManDmaReset();
+            sceAtaDoSoftResetBit();
+            alarmId = umdManDmaSetAlarm(10000000);
+        }
+        if (sceUmdManMediaPresent() == 0)
+            return 0x80210003;             /* leaves the alarm armed, as retail */
+        r = sceUmdExecReadMKICmd(req, params, count, g_spkCtx);
+        if (r == 0)
+            break;
+        sceUmdExecReqSenseCmd(req, sense, 18);
+        senseKey = sense[2] & 0xf;
+        if (senseKey == 9) {
+            if (sense[12] == 5) {
+                r = 0xC0210004;
+                break;
+            }
+        } else if (senseKey == 2) {
+            if (sense[12] == 0x3A) {
+                *(s32 *)((u8 *)req + 12) = 16;
+                *(s32 *)((u8 *)req + 16) = 32;
+                r = 0x802110A0;
+                break;
+            }
+        }
+        sceKernelDelayThread(1000);
+    }
+    umdManDmaCancelAlarm(alarmId);
+    return r;
+}
+
+/*
+ * 0x4d3c - map an ATAPI opcode to its packet-format class (1/2/4/8), or 0 for
+ * an unknown opcode. Opcodes below 240 index the standard table; the vendor
+ * UMD opcodes (>= 240) index the second table.
+ */
+static s32 umdManClassifyOpcode(s32 opcode)
+{
+    const u8 (*tbl)[2];
+    s32 n, i;
+
+    if (opcode < 240) {
+        tbl = g_packetClass16;
+        n = 16;
+    } else {
+        tbl = g_packetClass240;
+        n = 11;
+    }
+    for (i = 0; i < n; i++) {
+        if (tbl[i][0] == opcode)
+            return tbl[i][1];
+    }
+    return 0;
+}
+
+/*
+ * 0x5230 - build the CDB for the READ-family packet commands (0x28 READ(10),
+ * 0x34 (pre)fetch, 0xAD read structure). The 32-bit LBA at param[0..3] is laid
+ * out big-endian in cdb[2..5]; the per-opcode tails place the transfer length
+ * and flags. READ(10) ORs the streaming bit into cdb[9] when the request's
+ * mode word (+0x08) is 176.
+ */
+static s32 umdManFormatReadPacket(s32 opcode, void *req, const u8 *param)
+{
+    void *sub;
+    u8 *cdb;
+
+    if (req == NULL)
+        return 0x80010016;
+    sub = *(void **)((u8 *)req + 0x1C);
+    if (sub == NULL)
+        return 0x80010016;
+    cdb = *(u8 **)((u8 *)sub + 0x0C);
+    if (cdb == NULL || param == NULL)
+        return 0x80010016;
+
+    cdb[0] = (u8)opcode;
+    cdb[2] = param[3];            /* big-endian LBA from param[0..3] */
+    cdb[3] = param[2];
+    cdb[4] = param[1];
+    cdb[5] = param[0];
+
+    if (opcode == 0x34) {
+        cdb[6] = 0;
+        cdb[1] = param[10];
+        cdb[7] = param[9];
+        cdb[8] = param[8];
+    } else if (opcode == 0x28) {
+        cdb[6] = 0;
+        cdb[1] = param[10];
+        cdb[7] = param[9];
+        cdb[8] = param[8];
+        if (*(s32 *)((u8 *)req + 8) == 176)
+            cdb[9] = param[11] | 0x80;
+    } else if (opcode == 0xAD) {
+        cdb[6] = param[14];
+        cdb[7] = param[12];
+        cdb[8] = param[9];
+        cdb[9] = param[8];
+        cdb[10] = param[13];
+        cdb[11] = param[11];
+    } else {
+        return 0x8021101d;
+    }
+    return 0;
+}
+
+/*
+ * 0x53f0 - class-1 packet formatter: the short mandatory commands plus the
+ * SET CD SPEED / SEEK / vendor passthroughs. 'req' is the outer request whose
+ * +0x1C sub-object carries the 0x0C CDB pointer.
+ */
+static s32 umdManFormatPacketClass1(s32 opcode, void *req, const u8 *param)
+{
+    void *sub;
+    u8 *cdb;
+    s32 r;
+
+    switch (opcode) {
+    case 0x00:
+    case 0x25:
+        return umdManFormatOpcodeByte(opcode, *(void **)((u8 *)req + 0x1C));
+    case 0x34:
+        r = umdManFormatReadPacket(0x34, req, param);
+        return (r != 0) ? r : 0;
+    case 0xF3:
+    case 0xF6:
+    case 0xF7:
+    case 0xF8:
+        r = umdManFormatVendorPacket(opcode, req, param);
+        return (r != 0) ? r : 0;
+    case 0x1B:
+        sub = *(void **)((u8 *)req + 0x1C);
+        if (sub == NULL)
+            return 0x80010016;
+        cdb = *(u8 **)((u8 *)sub + 0x0C);
+        if (cdb == NULL || param == NULL)
+            return 0x80010016;
+        cdb[0] = (u8)opcode;
+        cdb[1] = param[0];
+        cdb[4] = param[1];
+        cdb[5] = param[2];
+        return 0;
+    case 0x1E:
+        sub = *(void **)((u8 *)req + 0x1C);
+        if (sub == NULL)
+            return 0x80010016;
+        cdb = *(u8 **)((u8 *)sub + 0x0C);
+        if (cdb == NULL || param == NULL)
+            return 0x80010016;
+        cdb[0] = (u8)opcode;
+        cdb[4] = param[0];
+        return 0;
+    case 0x2B: {
+        u32 lba;
+        sub = *(void **)((u8 *)req + 0x1C);
+        lba = *(const u32 *)param;
+        if (sub == NULL)
+            return 0x80010016;
+        cdb = *(u8 **)((u8 *)sub + 0x0C);
+        if (cdb == NULL)
+            return 0x80010016;
+        cdb[0] = (u8)opcode;
+        cdb[2] = (u8)(lba >> 24);
+        cdb[3] = (u8)(lba >> 16);
+        cdb[4] = (u8)(lba >> 8);
+        cdb[5] = (u8)lba;
+        return 0;
+    }
+    case 0xBB:
+        sub = *(void **)((u8 *)req + 0x1C);
+        if (sub == NULL)
+            return 0x80010016;
+        cdb = *(u8 **)((u8 *)sub + 0x0C);
+        if (cdb == NULL || param == NULL)
+            return 0x80010016;
+        cdb[0] = 0xBB;
+        cdb[1] = param[0] & 1;
+        cdb[2] = param[3];
+        cdb[3] = param[2];
+        cdb[4] = param[5];
+        cdb[5] = param[4];
+        cdb[11] = (u8)(param[1] << 6);
+        return 0;
+    default:
+        return 0x8021101d;
+    }
+}
+
+/*
+ * 0x4e88 - class-2 packet formatter: the data-in commands (sense/inquiry/mode
+ * sense/event status/read structures) routed to their dedicated builders, with
+ * the vendor opcodes handed to the vendor-packet builder.
+ */
+static s32 umdManFormatPacketClass2(s32 opcode, void *req, const u8 *param)
+{
+    void *sub = *(void **)((u8 *)req + 0x1C);
+    s32 r;
+
+    switch (opcode) {
+    case 0x03:
+        r = umdManFormatRequestSense(sub, *(const s32 *)param);
+        break;
+    case 0x12:
+        r = umdManFormatInquiry(sub, param);
+        break;
+    case 0x23:
+        r = umdManFormatReadFormatCapacities(sub, *(const s32 *)param);
+        break;
+    case 0x25:
+        return umdManFormatOpcodeByte(0x25, sub);
+    case 0x28:
+    case 0xAD:
+        r = umdManFormatReadPacket(opcode, req, param);
+        break;
+    case 0x4A:
+        r = umdManFormatGetEventStatus(sub, param);
+        break;
+    case 0x51:
+        r = umdManFormatReadDiscInfo(sub, *(const s32 *)param);
+        break;
+    case 0x5A:
+        r = umdManFormatModeSense10(sub, param);
+        break;
+    case 0xBD:
+        r = umdManFormatMechanismStatus(sub, *(const s32 *)param);
+        break;
+    case 0xF0:
+    case 0xF2:
+    case 0xF4:
+    case 0xF5:
+    case 0xF9:
+    case 0xFA:
+    case 0xFC:
+        r = umdManFormatVendorPacket(opcode, req, param);
+        break;
+    default:
+        return 0x8021101d;
+    }
+    return (r != 0) ? r : 0;
+}
+
+/*
+ * 0x4dbc - class-4 packet formatter: MODE SELECT(10) and the class-4 vendor
+ * opcodes.
+ */
+static s32 umdManFormatPacketClass4(s32 opcode, void *req, const u8 *param)
+{
+    s32 r;
+
+    switch (opcode) {
+    case 0x55:
+        r = umdManFormatModeSelect10(*(void **)((u8 *)req + 0x1C), param);
+        break;
+    case 0xF5:
+    case 0xFB:
+    case 0xFD:
+        r = umdManFormatVendorPacket(opcode, req, param);
+        break;
+    default:
+        return 0x8021101d;
+    }
+    return (r != 0) ? r : 0;
+}
+
+/*
+ * 0x4e30 - class-8 packet formatter: READ(10) and the one class-8 vendor
+ * opcode.
+ */
+static s32 umdManFormatPacketClass8(s32 opcode, void *req, const u8 *param)
+{
+    s32 r;
+
+    switch (opcode) {
+    case 0x28:
+        r = umdManFormatReadPacket(0x28, req, param);
+        break;
+    case 0xF1:
+        r = umdManFormatVendorPacket(0xF1, req, param);
+        break;
+    default:
+        return 0x8021101d;
+    }
+    return (r != 0) ? r : 0;
+}
+
+/*
+ * 0x4c54 - format an ATAPI packet command: classify 'opcode', then hand the
+ * request off to the matching class formatter. Unknown opcodes yield
+ * 0x8021101d; the (unused) class-16 slot formats nothing and returns 0.
+ */
+static s32 umdManFormatPacket(void *req, s32 opcode, const u8 *param)
+{
+    s32 cls = umdManClassifyOpcode(opcode);
+
+    switch (cls) {
+    case 1:
+        return umdManFormatPacketClass1(opcode, req, param);
+    case 2:
+        return umdManFormatPacketClass2(opcode, req, param);
+    case 4:
+        return umdManFormatPacketClass4(opcode, req, param);
+    case 8:
+        return umdManFormatPacketClass8(opcode, req, param);
+    case 16:
+        return 0;
+    default:
+        return 0x8021101d;
+    }
+}
+
+/*
+ * 0xde8c - once the drive is activated, spin resetting the DMA engine every
+ * millisecond. Runs as a dedicated thread; returns immediately if the drive is
+ * not active.
+ */
+static s32 umdManDmaResetThread(SceSize args, void *argp)
+{
+    (void)args;
+    (void)argp;
+    if (umdManGetActivated() != 1)
+        return 0;
+    for (;;) {
+        umdManDmaReset();
+        sceKernelDelayThread(1000);
+    }
+}
+
+/*
+ * 0xdf8c - the "SceUmdManMount" callback thread. It blocks on g_cbEventFlag,
+ * then, if the drive is settled (not busy, media cached, no pending ATA
+ * interrupt), takes the drive semaphore and dispatches a pending insert/eject
+ * transition, reporting the resulting drive and error status.
+ */
+static s32 umdManCallbackThread(SceSize args, void *argp)
+{
+    u32 outBits;
+    s32 ret;
+
+    (void)args;
+    (void)argp;
+    for (;;) {
+        if (sceKernelWaitEventFlag(g_cbEventFlag, 1, 0x21, &outBits, NULL) < 0) {
+            umdManClearAtaIntrState(32);
+            continue;
+        }
+        if ((sceUmdGetDriveStatus() & 0x21) ||
+            umdManGetCachedDriveStatus() == 0 ||
+            (sceUmdManGetIntrStateFlag() & 0xd) ||
+            sceUmdManWaitSema() < 0) {
+            umdManClearAtaIntrState(32);
+            continue;
+        }
+        if ((sceUmdGetDriveStatus() & 0x21) ||
+            umdManGetCachedDriveStatus() == 0 ||
+            (sceUmdManGetIntrStateFlag() & 0xf)) {
+            sceUmdManSignalSema();
+            umdManClearAtaIntrState(32);
+            continue;
+        }
+        ret = umdManDispatchInsEject(32, g_discChanged);
+        if (ret >= 0) {
+            sceUmdClearDriveStatus(9);
+            g_discChanged = 0;
+            umdManNotifyDriveStatus(sceKernelGetCompiledSdkVersion() == 0 ? 34 : 50);
+            sceUmdSetErrorStatus(ret);
+            umdManSetErrorStatus(ret);
+        } else {
+            sceUmdClearDriveStatus(48);
+            if (!(sceUmdManGetIntrStateFlag() & 0xf) &&
+                umdManQueryMediaPresent() != 0) {
+                umdManNotifyDriveStatus(8);
+                sceUmdSetErrorStatus(0x80210001);
+                umdManSetErrorStatus(ret);
+            } else {
+                sceUmdSetDriveStatus(8);
+                umdManSetErrorStatus(ret);
+            }
+        }
+        sceUmdManSignalSema();
+        umdManClearAtaIntrState(32);
+    }
+    return 0; /* not reached */
+}
+
+/*
+ * 0xdecc - create the "SceUmdManMount" event flag and callback thread and start
+ * it. On any failure the partially created objects are torn down.
+ */
+static s32 umdManStartCallbackThread(void)
+{
+    SceUID evid;
+    SceUID thid;
+
+    g_cbThreadPrio = 15;
+    evid = sceKernelCreateEventFlag("SceUmdManMount", 0x201, 0, NULL);
+    if (evid < 0)
+        return evid;
+    g_cbEventFlag = evid;
+    thid = sceKernelCreateThread("SceUmdManMount", umdManCallbackThread,
+                                 g_cbThreadPrio, 3072, 0x100001, NULL);
+    g_cbThreadId = thid;
+    if (thid < 0) {
+        sceKernelDeleteEventFlag(g_cbEventFlag);
+        return thid;
+    }
+    sceKernelStartThread(thid, 0, NULL);
+    return 0;
+}
+
+/*
+ * 0xe100 - tear down the callback thread and its event flag.
+ */
+static void umdManDeleteCallbackThread(void)
+{
+    sceKernelDeleteThread(g_cbThreadId);
+    sceKernelDeleteEventFlag(g_cbEventFlag);
+}
+
+/*
+ * 0xe130 - arm the ATA interrupt state and kick the callback thread.
+ */
+static void umdManKickCallbackThread(void)
+{
+    umdManSetAtaIntrState(32);
+    sceKernelSetEventFlag(g_cbEventFlag, 1);
+}
+
+/*
+ * 0xa748 - power down / deactivate the drive. When lepton power is already
+ * pending it just stops the SPK engine and powers the drive controller off;
+ * otherwise it performs the full tear-down (reset ATA, disable the clock I/O,
+ * power the lepton rail and clock off for a UMD drive), clears the activated
+ * and cached-presence flags, and marks lepton power pending.
+ */
+static s32 umdManDeactivateDrive(void)
+{
+    if (umdManGetLeptonPowerPending() != 0) {
+        umdManSpkStart(0);
+        if (sceAtaIsUmdDrive() != 0)
+            sceKernelSetQTGP2(NULL);
+        umdManDrivePowerCtrl(0, 0);
+        return 0;
+    }
+
+    if (sceAtaIsUmdDrive() != 0) {
+        umdManSetPort25GpioMode();
+        umdManSetDoorGpioMode();
+    }
+    sceAta_driver_4222D6F3();
+    sceAtaDisableClkIo(128);
+    if (sceAtaIsUmdDrive() != 0) {
+        sceSysconResetDevice(2, 1);
+        sceClockgenLeptonClkDisable();
+        sceSysconCtrlLeptonPower(0);
+    }
+    umdManSetActivated(0);
+    umdManSetCachedPresence(0);
+    umdManSetLeptonPowerPending(1);
+    return 0;
+}
+
+/*
+ * 0xa830 - react to a drive status change. Re-selects the ATA bus clock from
+ * the AHB ATA register block. If 'activated' is non-zero it queues a power-off
+ * command (0x100, -1); otherwise, for a DVD drive it clears the pending ATA
+ * interrupt (unless a type-4 task is already queued) and the dispatch flag, and
+ * finally notifies drive-present status 2 when the medium is present.
+ */
+static s32 umdManDispatchDriveStatus(s32 activated)
+{
+    u32 *block = sceAtaAhbGetAtaBlock(activated);
+
+    sceSysregAtaClkSelect((s32)block[0]);
+    if (activated != 0) {
+        umdManDispatchPower(256, -1);
+        return 0;
+    }
+    if (sceAtaIsDvdDrive() != 0) {
+        if (sceUmdManTaskIsInQueue(4) == 0)
+            umdManClearAtaIntrState(4);
+        g_dispatchFlag = 0;
+    }
+    if (umdManQueryMediaPresent() == 1)
+        umdManNotifyDriveStatus(2);
+    return 0;
+}
+
+/*
+ * 0xa8d4 - one iteration of the drive-status-change worker: reset DMA, and if
+ * the drive is currently activated deactivate it; then block on the drive-
+ * status event flag (bit 2, 0x21 wait mode), clear the dispatch flag, and
+ * dispatch the new status. Finally, on a game (sceKernelApplicationType()==256)
+ * with a late SDK, a present medium and sceUmdMan_driver_0F648A61()==2, it
+ * reports a "medium changed" error (clear status 54, notify 1, error 0x80210003).
+ */
+static s32 umdManDriveStatusWorker(void)
+{
+    SceUID evf = umdManGetDriveStatEvf();
+    s32    activated;
+    u32    outBits;
+
+    umdManDmaReset();
+    activated = umdManGetActivated();
+    if (activated == 1)
+        umdManDeactivateDrive();
+
+    sceKernelWaitEventFlag(evf, 2, 0x21, &outBits, NULL);
+    g_dispatchFlag = 0;
+    if (activated == 1)
+        umdManDmaReset();
+
+    umdManDispatchDriveStatus(activated);
+
+    if (sceUmdManTaskIsInQueue(4) == 0)
+        umdManClearAtaIntrState(4);
+
+    if (sceKernelGetCompiledSdkVersion() > 0x2060010
+        && umdManQueryMediaPresent() != 0
+        && sceKernelApplicationType() == 256
+        && sceUmdMan_driver_0F648A61() == 2) {
+        sceUmdClearDriveStatus(54);
+        umdManNotifyDriveStatus(1);
+        umdManSetErrorStatus(0x80210003);
+    }
+    g_dispatchFlag = 0;
+    return 0;
+}
+
+/* 0x4bbc - set the LPN wakeup-hold flag (v0xA260). */
+static void umdManSetLpnWakeupHold(s32 hold)
+{
+    g_lpnWakeupHold = hold;
+}
+
+/*
+ * 0x9fd0 - handle a media-present status change. Marks the cached drive status
+ * as present (1) and, with interrupts masked, notifies the appropriate drive
+ * status depending on activation state, the processing task, media presence,
+ * the ready flag and the interrupt-state flag. 'insert' non-1 while the drive
+ * is inactive just reports present/absent; insert==1 queues a power-on.
+ */
+static s32 umdManHandleMediaPresent(s32 insert)
+{
+    s32 oldCached = umdManGetCachedDriveStatus();
+    s32 intrState, activated;
+    int notifyPath = 1;
+
+    umdManSetCachedDriveStatus(1);
+    intrState = sceKernelCpuSuspendIntr();
+    activated = umdManGetActivated();
+
+    if (activated == 1) {
+        if (sceUmdManGetProcessingTaskId() != 512) {
+            notifyPath = 0;
+            if (oldCached == 0) {
+                g_discChanged = 1;
+                if (sceUmdManGetReadyFlag() == 1) {
+                    umdManKickCallbackThread();
+                } else if (umdManQueryMediaPresent() == 0) {
+                    sceUmdClearDriveStatus(54);
+                    umdManNotifyDriveStatus(1);
+                } else if ((sceUmdManGetIntrStateFlag() & 0xd2) == 0) {
+                    sceUmdClearDriveStatus(48);
+                    umdManNotifyDriveStatus(8);
+                }
+            } else {
+                if (umdManQueryMediaPresent() == 0) {
+                    sceUmdClearDriveStatus(54);
+                    umdManNotifyDriveStatus(1);
+                } else if (sceUmdManGetReadyFlag() != 1) {
+                    if ((sceUmdManGetIntrStateFlag() & 0xd2) == 0) {
+                        sceUmdClearDriveStatus(48);
+                        umdManNotifyDriveStatus(8);
+                    }
+                } else {
+                    sceUmdClearDriveStatus(9);
+                    if ((sceUmdGetDriveStatus() & 0x20) != 0) {
+                        umdManNotifyDriveStatus(
+                            sceKernelGetCompiledSdkVersion() == 0 ? 34 : 50);
+                    } else if ((sceUmdManGetIntrStateFlag() & 0x20) == 0) {
+                        umdManKickCallbackThread();
+                    }
+                }
+            }
+        }
+        /* else: processing task 512 -> fall through to the notify path */
+    }
+
+    if (notifyPath) {
+        if (insert == 1) {
+            g_discChanged = 1;
+            umdManDispatchPower(256, -1);
+        } else {
+            umdManNotifyDriveStatus(umdManQueryMediaPresent() == 1 ? 2 : 1);
+        }
+    }
+
+    sceKernelCpuResumeIntr(intrState);
+    return 0;
+}
+
+/*
+ * 0xa170 - handle a media-absent status change. Clears the cached drive status
+ * (0) and notifies/clears the drive status according to the activation state
+ * and the reason code 'reason'. When active, reason 0 or 0x12 powers the drive
+ * off (0x200); otherwise it reports the ready/not-ready status. When inactive,
+ * reports status 8 and, for reason 1, queues a power-on (0x100).
+ */
+static s32 umdManHandleMediaAbsent(s32 reason)
+{
+    umdManSetCachedDriveStatus(0);
+    if (umdManGetActivated() == 1) {
+        if (reason == 0 || reason == 0x12) {
+            sceUmdClearDriveStatus(48);
+            umdManNotifyDriveStatus(8);
+            umdManDispatchPower(512, -1);
+        } else {
+            sceUmdClearDriveStatus(32);
+            if (sceUmdManGetReadyFlag() == 1)
+                umdManNotifyDriveStatus(18);
+            else
+                umdManNotifyDriveStatus(8);
+        }
+    } else {
+        sceUmdClearDriveStatus(48);
+        umdManNotifyDriveStatus(8);
+        if (reason == 1)
+            umdManDispatchPower(256, -1);
+    }
+    return 0;
+}
+
+/*
+ * 0xa390 - spin-wait for the UMD/DVD drive to become ready after a media
+ * change. Arms a ~60ms command alarm, then polls sceUmdManCheckDeviceReady,
+ * issuing REQUEST SENSE between tries and mapping the sense key/ASC to a UMD
+ * error status (0x802110a0 not-ready, 0x802110b1 medium error, 0x80211014 bad
+ * interrupt state). Returns 0 once ready, or the error status otherwise.
+ */
+static s32 umdManWaitDeviceReady(s32 arg)
+{
+    UmdManDrive *drive;
+    u32 senseWords[5];
+    u8 *sense = (u8 *)senseWords;
+    s32 alarmId;
+    s32 status = 0x80010016;
+
+    if (arg != 0)
+        return 0x80010016;
+
+    drive = sceUmdManGetUmdDrive(0);
+    senseWords[0] = 0;
+    senseWords[1] = 0;
+    senseWords[2] = 0;
+    senseWords[3] = 0;
+    *(u16 *)(sense + 16) = 0;
+
+    if (sceAtaIsUmdDrive() != 0 && sceUmdManMediaPresent() == 0) {
+        sceUmdManLPNNegateWakeup();
+        *(s32 *)((u8 *)drive + 12) = 16;
+        *(s32 *)((u8 *)drive + 16) = 32;
+        return 0x802110a0;
+    }
+
+    alarmId = sceUmdManSetAlarm(0x3938700);
+
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            umdManSetErrorStatus(0x802110b1);
+            status = 0x802110b1;
+            break;
+        }
+        if (sceAtaIsUmdDrive() != 0) {
+            if (sceUmdManMediaPresent() == 0) {
+                sceUmdManLPNNegateWakeup();
+                *(s32 *)((u8 *)drive + 12) = 16;
+                *(s32 *)((u8 *)drive + 16) = 32;
+                sceAtaDoSoftResetBit();
+                status = 0x802110a0;
+                break;
+            }
+            *(s32 *)((u8 *)drive + 16) = 16;
+            *(s32 *)((u8 *)drive + 12) = 32;
+        } else {
+            if ((sceUmdManGetIntrStateFlag() & 0xc) != 0) {
+                status = 0x80211014;
+                break;
+            }
+        }
+
+        status = sceUmdManCheckDeviceReady(drive);
+        if (status == 0)
+            break;
+
+        sceKernelDelayThread(0xc350);
+        if (sceUmdExecReqSenseCmd(drive, sense, 18) == 0) {
+            s32 senseKey = sense[2] & 0xf;
+            s32 asc = sense[12];
+
+            if (senseKey == 2) {
+                if (asc == 58) {
+                    *(s32 *)((u8 *)drive + 12) = 16;
+                    *(s32 *)((u8 *)drive + 16) = 32;
+                    status = 0x802110a0;
+                    break;
+                }
+            } else if (senseKey == 9) {
+                if (asc == 5) {
+                    status = 0x802110b1;
+                    break;
+                }
+            }
+        }
+        sceKernelDelayThread(0xc350);
+    }
+
+    sceUmdManCancelAlarm(alarmId);
+    return status;
+}
+
+/*
+ * 0xabd0 - invoke the registered "detect" callback (registered by 0x3A6DE7D6)
+ * with the registrant module's gp active, then reconcile drive status. On a
+ * callback failure it reports status 8 / sets error 0x80210001 and the
+ * callback's own error. When the callback argument's first word is set or the
+ * registrant flag is negative it latches a pending disc change. Returns the
+ * callback's result, or 0x80010016 when no callback is registered.
+ */
+static s32 umdManInvokeDetectCb(void)
+{
+    s32 ret;
+
+    if (g_detectCb == NULL) {
+        sceUmdClearDriveStatus(48);
+        umdManNotifyDriveStatus(8);
+        umdManClearAtaIntrState(64);
+        return 0x80010016;
+    }
+
+    sceUmdClearDriveStatus(8);
+    {
+        s32 savedGp;
+
+        /* Same volatile-save idiom as umdManDispatchInsEject. */
+        __asm__ __volatile__ ("move %0, $gp" : "=r" (savedGp));
+        pspSetGp(g_detectCbGp);
+        ret = ((s32 (*)(void *))g_detectCb)(g_detectCbArg);
+        pspSetGp(savedGp);
+    }
+
+    if (ret != 0) {
+        sceUmdClearDriveStatus(48);
+        if (sceUmdManMediaPresent() != 0)
+            umdManNotifyDriveStatus(8);
+        else
+            sceUmdSetDriveStatus(8);
+        sceUmdSetErrorStatus(0x80210001);
+        umdManSetErrorStatus(ret);
+    } else {
+        umdManSetAtaIntrState(128);
+    }
+
+    if (*(s32 *)g_detectCbArg != 0 || g_detectCbFlag < 0) {
+        g_pendingEject = 1;
+        g_discChanged = 1;
+    } else {
+        g_discChanged = 0;
+        g_pendingEject = 0;
+    }
+    umdManClearAtaIntrState(64);
+    return ret;
+}
+
+/*
+ * 0xae90 - issue the SET CD SPEED command (fastest speed) to the drive and
+ * retry until it succeeds or the ~60ms command alarm expires. Returns 0 on
+ * success, 0x80010016 if there is no drive, or 0x80010074 on timeout.
+ */
+static s32 umdManSetDriveSpeed(s32 device)
+{
+    void *drive = sceUmdManGetUmdDrive(device);
+    u32 cmdWords[2];
+    u8 *cmd = (u8 *)cmdWords;
+    SceUID alarmId;
+    s32 result;
+
+    if (drive == NULL)
+        return 0x80010016;
+
+    sceKernelDipsw(18);
+
+    cmd[0] = 0;
+    cmd[1] = 1;
+    *(u16 *)(cmd + 2) = 0xffff;
+    *(u16 *)(cmd + 4) = 0xffff;
+
+    alarmId = sceUmdManSetAlarm(0x3938700);
+    for (;;) {
+        result = sceUmdExecSetCDSpeedCmd(drive, cmd);
+        if (result == 0)
+            break;
+        sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            result = 0x80010074;
+            break;
+        }
+    }
+    sceUmdManCancelAlarm(alarmId);
+    return result;
+}
+
+/*
+ * 0xce44 - wait for the medium to become lockable: arm a ~40s alarm and loop
+ * issuing SET LOCK LENGTH (0x40) until it succeeds or times out. If the medium
+ * disappears it soft-resets the ATA bus and returns 0x802110a0. Returns 0 on
+ * success, 0x80010074 on timeout.
+ */
+static s32 umdManWaitMediaLock(void)
+{
+    void *drive = sceUmdManGetUmdDrive(0);
+    SceUID alarmId = sceUmdManSetAlarm(0x2625a00);
+    s32 status = 0x80010074;
+
+    for (;;) {
+        if (sceUmdManMediaPresent() == 0) {
+            *(s32 *)((u8 *)drive + 16) = 32;
+            *(s32 *)((u8 *)drive + 12) = 16;
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            status = 0x802110a0;
+            break;
+        }
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            status = 0x80010074;
+            break;
+        }
+        status = sceUmdExecSetLockLengthCmd(drive, 64);
+        if (status == 0)
+            break;
+        sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        sceKernelDelayThread(1000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    return status;
+}
+
+/*
+ * 0xadfc - activate the drive for a command: if the Lepton power is not already
+ * held, start the sceAta device, scan/select it and mark the power held; then
+ * prime the ATA command buffer, wait for the drive to be ready and set its
+ * speed. Returns the set-speed result, or 0x80010016 if the drive won't start.
+ */
+static s32 umdManActivateDrive(s32 device)
+{
+    void *drive;
+    s32 result;
+
+    if (umdManGetLeptonPowerPending() == 0) {
+        drive = sceUmdManStart(device);
+        if (drive == NULL)
+            return 0x80010016;
+        sceAtaScanDevice();
+        sceAtaSelectDevice(*(s8 *)(*(void **)drive));
+        umdManSetLeptonPowerPending(1);
+    }
+    sceAta_driver_C144826E((void *)umdManFormatPacket);   /* retail v0x4C54 */
+    umdManWaitDeviceReady(device);
+    result = umdManSetDriveSpeed(device);
+    umdManSetLeptonPowerPending(1);
+    return result;
+}
+
+/*
+ * 0xb550 - poll GET EVENT STATUS to detect a DVD media-presence change. Loops
+ * the command (re-issuing REQUEST SENSE on 0x8021100d/0x8021100f) under a ~25s
+ * alarm, then extracts the presence bit. On a change it updates the cached
+ * flags and, when 'notify' is set and no blocking interrupt state is pending,
+ * queues the matching power command and (on removal) reports a media error.
+ */
+static s32 umdManDetectDvdMedia(void *drive, s32 notify)
+{
+    u8 cdb[16];
+    u8 buf[32] = { 0 };
+    SceUID alarmId;
+    s32 result;
+    s32 present;
+    s32 intrState;
+
+    cdb[0] = 8;
+    cdb[1] = 0;
+    cdb[2] = 16;
+    cdb[3] = 1;
+    *(u8 *)(*(void **)drive) = 0;
+
+    alarmId = sceUmdManSetAlarm(0x17d7840);
+    for (;;) {
+        result = sceUmdExecGetEventStatusCmd(drive, cdb, buf);
+        if (result == 0)
+            break;
+        if ((u32)result == 0x8021100d || (u32)result == 0x8021100f)
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        sceKernelDelayThread(1000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    if (result != 0)
+        return result;
+
+    present = (buf[5] >> 1) & 1;
+    intrState = sceKernelCpuSuspendIntr();
+
+    if (g_dvdPrevPresent >= 0 && present == g_dvdPrevPresent) {
+        sceKernelCpuResumeIntr(intrState);
+        return 0;
+    }
+    g_dvdPrevPresent = present;
+
+    if (present != 0) {
+        g_dvdDiscPresent = 1;
+        if (notify != 0 && (sceUmdManGetIntrStateFlag() & 0xd) == 0) {
+            umdManSetAtaIntrState(2);
+            umdManDispatchPower(2, -1);
+        }
+    } else {
+        g_dvdDiscPresent = 0;
+        if (notify != 0 && (sceUmdManGetIntrStateFlag() & 0xc) == 0) {
+            sceUmdClearDriveStatus(54);
+            umdManNotifyDriveStatus(1);
+            sceUmdSetErrorStatus(0x80210003);
+            umdManSetAtaIntrState(1);
+            umdManDispatchPower(1, -1);
+        }
+    }
+
+    sceKernelCpuResumeIntr(intrState);
+    return 0;
+}
+
+/*
+ * 0xc5f0 - firmware work-around: for drives whose version string is neither
+ * "1.020" nor "1.090", read the vendor mode page (MODE SENSE) and, if the
+ * target bit does not already match 'enable', rewrite it with MODE SELECT.
+ * Each command is retried under an alarm while media is present. Returns 0 on
+ * success/no-op, or a UMD error status.
+ */
+static s32 umdManApplyVendorModePage(void *drive, s32 enable)
+{
+    u8 *fwVer = umdManGetDriveFwVerBuf();
+    u8 cdb[16];
+    u8 buf[32];
+    SceUID alarmId;
+    s32 result;
+    s32 page;
+
+    if (drive == NULL || enable >= 2 || fwVer == NULL)
+        return 0x80010016;
+
+    if (strncmp((char *)fwVer, "1.020", 5) == 0)
+        return 0;
+    if (strncmp((char *)fwVer, "1.090", 5) == 0)
+        return 0;
+
+    cdb[0] = 8;
+    cdb[1] = 8;
+    cdb[4] = 22;
+    cdb[5] = 0;
+    alarmId = sceUmdManSetAlarm(0x2625a00);
+    for (;;) {
+        if (sceUmdManMediaPresent() == 0) {
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            result = 0x802110a0;
+            break;
+        }
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            result = 0x80010074;
+            break;
+        }
+        result = sceUmdExecModSenseCmd(drive, cdb, buf);
+        if (result == 0)
+            break;
+        sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        sceKernelDelayThread(1000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    if (result != 0)
+        return result;
+
+    page = buf[20] >> 3;
+    if ((page == 1 && enable == 1) || (page == 0 && enable == 0))
+        return 0;
+
+    buf[20] = (u8)(enable << 3);
+    cdb[0] = 16;
+    cdb[1] = 0;
+    cdb[4] = 22;
+    cdb[5] = 0;
+    alarmId = sceUmdManSetAlarm(0x1c9c380);
+    for (;;) {
+        if (sceUmdManMediaPresent() == 0) {
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            result = 0x802110a0;
+            break;
+        }
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            result = 0x80010074;
+            break;
+        }
+        result = sceUmdExecModSelectCmd(drive, cdb, buf);
+        if (result == 0)
+            break;
+        sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        sceKernelDelayThread(1000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    return result;
+}
+
+/*
+ * 0x4758 - read-modify-write the drive's vendor mode page in three alarm-gated
+ * stages: MODE SENSE the 8-byte header to learn the page length, MODE SENSE the
+ * full page, then set bytes 15/23/27 and MODE SELECT it back. Each command is
+ * retried while media is present. Returns 0 on success or a UMD error status.
+ */
+static s32 umdManRewriteModePage(void *drive)
+{
+    u8 cdb[16];
+    u8 buf[80];
+    SceUID alarmId;
+    s32 result;
+    s32 pageLen;
+
+    if (drive == NULL)
+        return 0x80010016;
+
+    /* Stage 1: read the 8-byte mode header. */
+    cdb[0] = 8;
+    cdb[1] = 26;
+    cdb[4] = 8;
+    cdb[5] = 0;
+    alarmId = sceUmdManSetAlarm(0x2625a00);
+    for (;;) {
+        if (sceUmdManMediaPresent() == 0) {
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            result = 0x802110a0;
+            break;
+        }
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            result = 0x80010074;
+            break;
+        }
+        result = sceUmdExecModSenseCmd(drive, cdb, buf);
+        if (result == 0)
+            break;
+        sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        sceKernelDelayThread(3000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    if (result != 0)
+        return result;
+
+    /* Stage 2: read the full page using the returned length + 2. */
+    pageLen = ((buf[0] << 8) | buf[1]) + 2;
+    cdb[0] = 8;
+    cdb[1] = 26;
+    cdb[4] = (u8)pageLen;
+    cdb[5] = (u8)(pageLen >> 8);
+    alarmId = sceUmdManSetAlarm(0x2625a00);
+    for (;;) {
+        if (sceUmdManMediaPresent() == 0) {
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            result = 0x802110a0;
+            break;
+        }
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            result = 0x80010074;
+            break;
+        }
+        result = sceUmdExecModSenseCmd(drive, cdb, buf);
+        if (result == 0)
+            break;
+        sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        sceKernelDelayThread(3000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    if (result != 0)
+        return result;
+
+    /* Stage 3: patch the page bytes and write it back. */
+    buf[15] = 6;
+    buf[23] = 4;
+    buf[27] = 4;
+    cdb[0] = 16;
+    cdb[1] = 0;
+    cdb[4] = (u8)pageLen;
+    cdb[5] = (u8)(pageLen >> 8);
+    alarmId = sceUmdManSetAlarm(0x1c9c380);
+    for (;;) {
+        if (sceUmdManMediaPresent() == 0) {
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            result = 0x802110a0;
+            break;
+        }
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            result = 0x80010074;
+            break;
+        }
+        result = sceUmdExecModSelectCmd(drive, cdb, buf);
+        if (result == 0)
+            break;
+        sceKernelDelayThread(3000);
+        sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    return result;
+}
+
+/*
+ * 0xaa28 - power up and detect media on device 0. If the Lepton power is not
+ * already pending, start the drive, scan/select it, reset its state byte and
+ * re-run the servo calibration, then mark power pending. Then poll
+ * umdManDetectDvdMedia() under a 60s alarm until it reports media (0) or the
+ * command timer fires. Returns 0 or a UMD error status.
+ */
+static s32 umdManRunDvdDetect(s32 device, s32 notify)
+{
+    void *drive;
+    SceUID alarmId;
+    s32 result;
+
+    if (device != 0)
+        return 0x80010013;
+
+    if (umdManGetLeptonPowerPending() == 0) {
+        drive = sceUmdManStart(0);
+        if (drive == NULL)
+            return 0x80010016;
+        sceAtaScanDevice();
+        sceAtaSelectDevice(0);
+        *(u8 *)(*(void **)drive) = 0;
+        sceAta_driver_C144826E((void *)umdManFormatPacket);
+        umdManSetLeptonPowerPending(1);
+    }
+
+    drive = sceUmdManGetUmdDrive(device);
+    if (drive == NULL)
+        return 0x80010016;
+
+    alarmId = sceUmdManSetAlarm(0x3938700);
+    for (;;) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            result = 0x80010074;
+            break;
+        }
+        result = umdManDetectDvdMedia(drive, notify);
+        if (result == 0)
+            break;
+    }
+    sceUmdManCancelAlarm(alarmId);
+    g_dvdDetectDone = 1;
+    return result;
+}
+
+/*
+ * 0x2188 - issue an "allocate from read" command (opcode 5 or 6) for the disc
+ * structure. The transfer length is derived from the disc-info block; opcode 5
+ * forces the default length. The command is retried under a 28s alarm. If media
+ * disappears mid-sequence the Lepton wake-up is toggled (for 1.090/1.020
+ * firmware) or simply negated and the drive is soft-reset.
+ */
+static s32 umdManReadDiscStructure(s32 cmd)
+{
+    void *drive;
+    u8 *info;
+    u32 cdbBuf[2];
+    u8 *cdb = (u8 *)cdbBuf;
+    SceUID alarmId;
+    s32 result;
+    s32 capacity;
+
+    drive = sceUmdManGetUmdDrive(0);
+    if (drive == NULL)
+        return 0x80010016;
+
+    info = (u8 *)sceUmdManGetUmdDiscInfo();
+    if (info[104] == 0)
+        capacity = 0x30000;
+    else if (info[102] == 0)
+        capacity = ~(*(s32 *)(info + 120)) & 0x00fffff0;
+    else
+        capacity = *(s32 *)(info + 124) & 0x000ffff0;
+
+    if (cmd == 5) {
+        capacity = 0x30000;
+        *(u16 *)(cdb + 4) = 1;
+    } else if (cmd == 6) {
+        *(u16 *)(cdb + 4) = 2;
+    } else {
+        return 0;
+    }
+    *(s32 *)cdb = capacity;
+    cdb[6] = 0;
+
+    alarmId = sceUmdManSetAlarm(0x1ab3f00);
+    for (;;) {
+        if (sceUmdManMediaPresent() == 0) {
+            if ((sceUmdManGetIntrStateFlag() & 4) == 0) {
+                u8 *fwVer = umdManGetDriveFwVerBuf();
+                if (strncmp((char *)fwVer, "1.090", 5) == 0 ||
+                    strncmp((char *)fwVer, "1.020", 5) == 0) {
+                    sceKernelDelayThread(0x1e8480);
+                    umdManSetLpnWakeupHold(1);
+                    sceKernelDelayThread(10000);
+                    sceUmdManLPNAssertWakeup();
+                    sceKernelDelayThread(10000);
+                    umdManSetLpnWakeupHold(0);
+                }
+            }
+            sceUmdManLPNNegateWakeup();
+            *(s32 *)((u8 *)drive + 12) = 16;
+            *(s32 *)((u8 *)drive + 16) = 32;
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            result = 0x802110a0;
+            break;
+        }
+        *(s32 *)((u8 *)drive + 16) = 16;
+        *(s32 *)((u8 *)drive + 12) = 32;
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            result = 0x802110b1;
+            break;
+        }
+        result = sceUmdExecAllocateFromReadCmd(drive, cdb, cmd);
+        if (result == 0)
+            break;
+        if (result == (s32)0x8021100f) {
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+            if ((*((u8 *)drive + 42) & 0xf) == 9 && *((u8 *)drive + 52) == 5) {
+                result = 0x802110b1;
+                break;
+            }
+        } else {
+            sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
+        }
+        sceKernelDelayThread(1000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    return result;
+}
+
+/*
+ * 0xad0c - drive-status monitor thread. Waits on the drive-status event flag
+ * (bit 16) with a timeout. On each wake-up (or timeout) it re-checks the ATA
+ * interrupt state and, while the drive is activated and a detect callback is
+ * registered, runs a media-detect pass. The poll interval is stretched to 3.3s
+ * once settled and tightened to 1s while no callback is registered.
+ */
+static s32 umdManDetectThread(SceSize args, void *argp)
+{
+    SceUID evf;
+    u32 outBits;
+    SceUInt timeout = 0;
+    s32 ret;
+
+    (void)args;
+    (void)argp;
+    evf = umdManGetDriveStatEvf();
+    for (;;) {
+        ret = sceKernelWaitEventFlag(evf, 16,
+                                     SCE_KERNEL_EW_OR | SCE_KERNEL_EW_CLEAR_PAT,
+                                     &outBits, &timeout);
+        if (ret < 0 && ret != (s32)0x800201a8)   /* != WAIT_TIMEOUT */
+            continue;
+        if ((sceUmdManGetIntrStateFlag() & 4) != 0) {
+            timeout = 3300000;
+            continue;
+        }
+        if (sceUmdManWaitSema() < 0) {
+            timeout = 3300000;
+            continue;
+        }
+        if (g_detectCb == NULL) {
+            sceUmdManSignalSema();
+            timeout = 1000000;
+            continue;
+        }
+        if (umdManGetActivated() == 1)
+            umdManRunDvdDetect(0, 1);
+        sceUmdManSignalSema();
+        timeout = 3300000;
+    }
+    return 0; /* not reached */
+}
+
+/*
+ * 0xb360 - create and start the DVD drive-status monitor thread (priority 13,
+ * 2KB stack). Only done on a DVD drive; returns 0 otherwise or on success, or
+ * the negative thread-create error.
+ */
+static s32 umdManStartDvdThread(void)
+{
+    SceUID thid;
+
+    g_dvdThreadPrio = 13;
+    if (sceAtaIsDvdDrive() == 0)
+        return 0;
+    thid = sceKernelCreateThread("SceUmdManDvd", umdManDetectThread,
+                                 g_dvdThreadPrio, 2048, 0x100001, NULL);
+    if (thid < 0)
+        return thid;
+    g_dvdThreadId = thid;
+    sceKernelStartThread(thid, 0, NULL);
+    return 0;
+}
+
+/*
+ * 0xbc24 - power on the drive and run the Lepton wake-up / spin-up sequence.
+ * Starts (or re-fetches) the drive, asserts the wake-up line, then polls an ATA
+ * "class 1" packet command under a 5s alarm, inspecting REQUEST SENSE after each
+ * attempt. Media that is still spinning up (key 2, ASC 0x3a/0x04) keeps the loop
+ * going; other sense keys end it. On success the ID storage is reloaded and the
+ * firmware version cached. Returns 0 or a UMD error status.
+ */
+static s32 umdManPowerOnDrive(s32 device)
+{
+    void *drive;
+    u8 senseBuf[18];
+    SceUID alarmId;
+    s32 status;
+
+    if (umdManGetLeptonPowerPending() == 0) {
+        drive = sceUmdManStart(device);
+        if (drive == NULL || *(void **)drive == NULL)
+            return 0x8021100B;
+        sceAtaScanDevice();
+        sceAtaSelectDevice((s8)device);
+        sceAta_driver_C144826E((void *)umdManFormatPacket);   /* retail v0x4C54 */
+        *(u8 *)(*(void **)drive) = (u8)device;
+    } else {
+        drive = sceUmdManGetUmdDrive(device);
+        if (drive == NULL || *(void **)drive == NULL)
+            return 0x80010016;
+    }
+
+    /* v0xbccc: refuse while the ATA interrupt state is unsettled. */
+    if (sceUmdManGetIntrStateFlag() & 1) {
+        *(u32 *)((u8 *)drive + 0x0C) = 16;
+        *(u32 *)((u8 *)drive + 0x10) = 32;
+        return 0x802110A0;
+    }
+    if (sceUmdManGetIntrStateFlag() & 0xc)
+        return 0x80010001;
+
+    /* v0xbcf8: pulse the Lepton wake-up line and reset the bus. */
+    umdManSetLpnWakeupHold(1);
+    sceAtaWaitBusBusyIE();
+    (void)*(volatile u8 *)0xBD70000E;
+    sceAtaDoSoftResetBit();
+    sceKernelDelayThread(10000);
+    sceUmdManLPNAssertWakeup();
+    sceKernelDelayThread(10000);
+    umdManSetLpnWakeupHold(0);
+    alarmId = sceUmdManSetAlarm(0x4c4b40);
+
+    for (;;) {
+        memset(senseBuf, 0, 18);
+        status = 0x80211009;
+
+        if (sceUmdManGetIntrStateFlag() & 0xd) {
+            /* v0xbecc: interrupt state went bad - bail out. */
+            sceUmdManLPNNegateWakeup();
+            status = 0x802110A0;
+            *(u32 *)((u8 *)drive + 0x10) = 32;
+            *(u32 *)((u8 *)drive + 0x0C) = 16;
+            break;
+        }
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            /* v0xbea8: timed out - reset and extend the alarm, then retry. */
+            sceAtaWaitBusBusyIE();
+            (void)*(volatile u8 *)0xBD70000E;
+            sceAtaDoSoftResetBit();
+            alarmId = sceUmdManSetAlarm(0x4c4b40);
+        }
+
+        umdManAtaExecPacketClass1IE(drive);
+        sceKernelDelayThread(0xc350);
+        umdManExecReqSenseIE(drive, senseBuf, 18);
+        {
+            s32 key = senseBuf[2] & 0xf;
+            s32 asc = senseBuf[12];
+
+            if (key == 9 && asc == 5)
+                break;                      /* status stays 0x80211009 */
+            if (key == 4 && asc == 8) {
+                status = 0x802110B1;
+                break;
+            }
+            if (key != 2) {
+                status = 0;
+                break;
+            }
+            if (asc != 0x3a && asc != 4) {
+                status = 0;
+                break;
+            }
+            /* key 2, ASC 0x3a/0x04: medium still becoming ready. */
+            if (sceUmdManMediaPresent() != 0) {
+                *(u32 *)((u8 *)drive + 0x10) = 16;
+                *(u32 *)((u8 *)drive + 0x0C) = 32;
+                sceKernelDelayThread(0xc350);
+                continue;
+            }
+            sceUmdManLPNNegateWakeup();
+            *(u32 *)((u8 *)drive + 0x10) = 32;
+            status = 0x802110A0;
+            *(u32 *)((u8 *)drive + 0x0C) = 16;
+            break;
+        }
+    }
+
+    sceUmdManCancelAlarm(alarmId);
+    sceAtaWaitBusBusyIE();
+    (void)*(volatile u8 *)0xBD70000E;
+    sceAtaDoSoftResetBit();
+    if (umdManGetLeptonPowerPending() != 0)
+        return status;
+    if (umdManSpkLoadIdStorage() != 0)
+        return 0xC0212007;
+    umdManCacheFwVer(drive);
+    umdManSetLeptonPowerPending(1);
+    return 0;
+}
+
+/*
+ * 0xa5a0 - spin up device 0 for a read. Only device 0 is valid. A DVD drive is
+ * handled by the monitor thread, so nothing is done and 0 is returned;
+ * otherwise the drive is powered on. Returns 0, a power-on status, or
+ * 0x80010016 for a bad device.
+ */
+static s32 umdManSpinUpDrive(s32 device)
+{
+    if (device != 0)
+        return 0x80010016;
+    if (sceAtaIsDvdDrive() != 0)
+        return 0;
+    return umdManPowerOnDrive(0);
+}
+
+/*
+ * 0x3280 - bring the drive up from cold: set up the ATA bus, wait for the drive
+ * to leave BUSY, then start it and scan/select the device, retrying through bus
+ * resets within a 5-second budget. On a UMD drive the ID storage is loaded, the
+ * firmware version cached and the DVD monitor thread started. Returns 0, or a
+ * UMD/ATA error status.
+ */
+static s32 umdManBringUpDrive(void)
+{
+    void *drive;
+    u32 startTime;
+    s32 scanRet;
+    s32 selRet;
+
+    if (sceAtaIsUmdDrive() != 0)
+        umdManEnableDriveSubIntr26();
+
+    sceAta_driver_4D225674();
+    sceAtaAhbSetupBus();
+    if (sceAtaIsUmdDrive() == 0) {
+        do {
+            sceKernelDelayThread(2000);
+        } while ((s8)(*(volatile u8 *)0xBD70000E) < 0);
+    } else {
+        sceKernelDelayThread(0x493e0);
+    }
+
+    sceAtaWaitBusBusy1();
+    drive = sceUmdManStart(0);
+    if (drive == NULL)
+        return 0x8021100B;
+    startTime = sceKernelGetSystemTimeLow();
+
+    for (;;) {
+        scanRet = sceAtaScanDevice();
+        if (scanRet >= 0) {
+            selRet = sceAtaSelectDevice(*(s8 *)(*(void **)drive));
+            if (selRet >= 0)
+                break;
+            /* v0x3414: soft-reset and retry scan+select once. */
+            sceAtaDoSoftResetBit();
+            sceAtaScanDevice();
+            selRet = sceAtaSelectDevice(*(s8 *)(*(void **)drive));
+            if (selRet < 0)
+                return selRet;
+            break;
+        }
+        /* v0x3440: scan failed - reset, wait for !BUSY, honour the 5s budget. */
+        sceAtaDoSoftResetBit();
+        while ((s8)(*(volatile u8 *)0xBD70000E) < 0)
+            sceKernelDelayThread(10);
+        sceAtaWaitBusBusy1();
+        {
+            u32 now = sceKernelGetSystemTimeLow();
+            sceAta_driver_4222D6F3();
+            if ((u32)(now - startTime) > 0x4c4b3f)
+                return 0x80211022;
+        }
+        sceAta_driver_4D225674();
+        sceAtaAhbSetupBus();
+    }
+
+    sceAta_driver_C144826E((void *)umdManFormatPacket);   /* retail v0x4C54 */
+
+    if (sceAtaIsUmdDrive() != 0 && (sceUmdManGetIntrStateFlag() & 4) == 0) {
+        s32 idRet = umdManSpkLoadIdStorage();
+        if (idRet != 0)
+            return idRet;
+        if (umdManQueryMediaPresent() != 0) {
+            g_lpnWakeupHold = 1;
+            sceKernelDelayThread(10000);
+            sceUmdManLPNAssertWakeup();
+            sceKernelDelayThread(10000);
+            if (umdManWaitDeviceReady(0) != 0)
+                sceUmdManMediaPresent();
+            g_lpnWakeupHold = 0;
+        }
+        umdManCacheFwVer(drive);
+    }
+
+    g_leptonPowerPending = 1;
+    umdManStartDvdThread();
+    if (umdManQueryMediaPresent() == 0)
+        sceSysregAtaBusClockDisable();
+    return 0;
+}
+
+/*
+ * 0xc900 - read the UMD disc structure (lead-in), parse its geometry into the
+ * disc-info context, then run a read command over the first session to confirm
+ * the medium. Returns 0, or a UMD/ATA error status.
+ */
+static s32 umdManLoadDiscLeadIn(void)
+{
+    void *drive;
+    u8 *info;
+    u8 cdb[16];
+    u8 cdb2[8];
+    u8 buf[40];
+    SceUID alarmId;
+    s32 result;
+    s32 lba1315;
+
+    info = (u8 *)sceUmdManGetUmdDiscInfo();
+    drive = sceUmdManGetUmdDrive(0);
+
+    memset(cdb, 0, sizeof(cdb));
+    cdb[8] = 40;
+    memset(buf, 0, sizeof(buf));
+
+    alarmId = sceUmdManSetAlarm(0x1312d00);   /* 20s */
+
+    for (;;) {
+        if (sceUmdManMediaPresent() == 0) {
+            *(u32 *)(drive + 12) = 16;
+            *(u32 *)(drive + 16) = 32;
+            sceUmdManCancelAlarm(alarmId);
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            return 0x802110a0;
+        }
+        *(u32 *)(drive + 16) = 16;
+        *(u32 *)(drive + 12) = 32;
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            return 0x802110b1;
+        }
+        result = sceUmdExecReadUMDStructureCmd(drive, cdb, buf);
+        if (result != 0) {
+            if (result == (s32)0xc0212004)
+                continue;
+            if (result != (s32)0x8021100f) {
+                sceKernelDelayThread(1000);
+                continue;
+            }
+            sceKernelDelayThread(100);
+            umdManExecReqSenseIE(drive, drive + 40, 18);
+            {
+                s32 key = *(u8 *)(drive + 42) & 0xf;
+                if (key == 9 && *(u8 *)(drive + 52) == 5) {
+                    sceUmdManCancelAlarm(alarmId);
+                    sceAtaWaitBusBusyIE();
+                    sceAtaDoSoftResetBit();
+                    return 0x80210001;
+                }
+                if (key == 2 && *(u8 *)(drive + 52) == 58) {
+                    *(u32 *)(drive + 12) = 16;
+                    *(u32 *)(drive + 16) = 32;
+                    sceUmdManCancelAlarm(alarmId);
+                    sceAtaWaitBusBusyIE();
+                    sceAtaDoSoftResetBit();
+                    return 0x802110a0;
+                }
+                if (sceUmdManMediaPresent() != 0) {
+                    sceKernelDelayThread(1000);
+                    continue;
+                }
+                *(u32 *)(drive + 12) = 16;
+                *(u32 *)(drive + 16) = 32;
+                sceUmdManCancelAlarm(alarmId);
+                sceAtaWaitBusBusyIE();
+                sceAtaDoSoftResetBit();
+                return 0x802110a0;
+            }
+        }
+        if ((s8)buf[4] >= 0) {
+            sceKernelDelayThread(1000);
+            continue;
+        }
+        break;   /* lead-in valid - parse it */
+    }
+    sceUmdManCancelAlarm(alarmId);
+
+    info[100] = buf[4] & 0xf;
+    info[101] = buf[4] >> 4;
+    info[102] = (buf[6] >> 4) & 1;
+    info[103] = buf[7];
+    info[104] = (buf[6] >> 5) & 3;
+    *(u32 *)(info + 108) = (buf[22] << 8) | buf[17];
+
+    memset(cdb2, 0, sizeof(cdb2));
+    lba1315 = (buf[13] << 16) | (buf[14] << 8) | buf[15];
+    if (info[104] == 0) {
+        *(u32 *)(info + 112) = lba1315 - 0x30000;
+        *(u32 *)(info + 116) = lba1315 - 0x30000;
+        *(u32 *)(info + 120) = lba1315;
+        *(u32 *)(info + 124) = lba1315;
+        cdb2[6] = 1;
+    } else {
+        s32 base;
+        if (info[102] == 0) {
+            base = lba1315;
+            cdb2[6] = 2;
+        } else {
+            base = (buf[17] << 16) | (buf[18] << 8) | buf[19];
+            cdb2[6] = 4;
+        }
+        *(u32 *)(info + 120) = base;
+        *(u32 *)(info + 112) = base - 0x30000;
+        *(u32 *)(info + 116) = (base - 0x30000) + (lba1315 - ((~base) & 0x00ffffff)) + 1;
+        *(u32 *)(info + 124) = lba1315;
+    }
+
+    alarmId = sceUmdManSetAlarm(0x1ab3f00);   /* 28s */
+    for (;;) {
+        if (sceUmdManMediaPresent() == 0) {
+            if ((sceUmdManGetIntrStateFlag() & 4) == 0) {
+                char *fwVer = (char *)umdManGetDriveFwVerBuf();
+                if (strncmp(fwVer, "1.090", 5) == 0 || strncmp(fwVer, "1.020", 5) == 0) {
+                    sceKernelDelayThread(0x1e8480);
+                    umdManSetLpnWakeupHold(1);
+                    sceKernelDelayThread(10000);
+                    sceUmdManLPNAssertWakeup();
+                    sceKernelDelayThread(10000);
+                    umdManSetLpnWakeupHold(0);
+                }
+            }
+            sceUmdManLPNNegateWakeup();
+            *(u32 *)(drive + 12) = 16;
+            result = 0x802110a0;
+            *(u32 *)(drive + 16) = 32;
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            break;
+        }
+        *(u32 *)(drive + 16) = 16;
+        *(u32 *)(drive + 12) = 32;
+        if (sceUmdManGetCommandTimerFlag() == 1) {
+            sceAtaWaitBusBusyIE();
+            sceAtaDoSoftResetBit();
+            result = 0x802110b1;
+            break;
+        }
+        result = sceUmdExecAllocateFromReadCmd(drive, cdb2, 2);
+        if (result == 0)
+            break;
+        if (result == (s32)0x8021100f) {
+            sceUmdExecReqSenseCmd(drive, drive + 40, 18);
+            if ((*(u8 *)(drive + 42) & 0xf) == 9 && *(u8 *)(drive + 52) == 5) {
+                result = 0x802110b1;
+                break;
+            }
+        }
+        sceKernelDelayThread(1000);
+    }
+    sceUmdManCancelAlarm(alarmId);
+    return result;
+}
+
+/*
+ * 0xd560 - power-state dispatch worker thread. Pulls queued transitions off
+ * g_taskQueue one at a time, bumps its own priority to the task's requested
+ * level, invokes the per-task callback (passed as the first word of argp) with
+ * the task type, then returns the node to the free pool. An eject/insert task
+ * (type 2) additionally reconciles the ATA interrupt-state flags and notifies
+ * the host of the resulting drive status. Sleeps on g_taskEvf when idle.
+ */
+static s32 umdManDispatchThread(SceSize args, void *argp)
+{
+    s32 (*cbFn)(s32, s32) = *(s32 (**)(s32, s32))argp;
+    UmdTaskNode *node;
+    s32 intr;
+    s32 savedPrio = 0;
+    s32 err;
+
+    (void)args;
+
+    for (;;) {
+        if (g_taskQueue.busy == 0) {
+            s32 ret = sceKernelWaitEventFlag(g_taskEvf, 1, SCE_KERNEL_EW_OR, NULL, NULL);
+            if (ret < 0)
+                continue;
+            if (umdManGetLeptonPowerPending() != 0)
+                sceKernelStartThread(g_dispatchThreadId, 0, NULL);
+            {
+                s32 lockRet = sceKernelLockMutex(g_umdManMutex, 1, NULL);
+                s32 doProcess;
+                if (lockRet >= 0) {
+                    doProcess = 1;
+                } else if (lockRet == (s32)0x800201a9 &&
+                           (sceUmdManGetIntrStateFlag() & 8) != 0) {
+                    doProcess = 1;
+                } else {
+                    if (umdManGetLeptonPowerPending() != 0)
+                        sceKernelTerminateThread(g_dispatchThreadId);
+                    continue;
+                }
+                if (doProcess && umdManGetLeptonPowerPending() != 0)
+                    sceKernelTerminateThread(g_dispatchThreadId);
+            }
+        }
+
+        /* dequeue (0xd5b8) */
+        intr = sceKernelCpuSuspendIntr();
+        node = g_taskQueue.head;
+        if (node == NULL) {
+            sceKernelClearEventFlag(g_taskEvf, 0xFFFFFFFE);
+            sceKernelUnlockMutex(g_umdManMutex, 1);
+            g_taskQueue.busy = 0;
+            sceKernelCpuResumeIntr(intr);
+            continue;
+        }
+        if (node->next == NULL)
+            g_taskQueue.tail = NULL;
+        g_taskQueue.busy = 1;
+        g_taskQueue.count--;
+        g_taskQueue.head = node->next;
+        g_queuedTasks &= ~node->type;
+        sceKernelCpuResumeIntr(intr);
+        g_taskQueue.current = node;
+
+        /* bump the worker's priority to the task's requested level */
+        if ((u32)(node->param - 5) < 118) {
+            savedPrio = sceKernelGetThreadCurrentPriority();
+            sceKernelChangeThreadPriority(g_taskThreadId, node->param);
+        }
+
+        /* run the task callback (0xd634) */
+        sceAtaSetIntrFlag(node->type);
+        sceAtaClearDriveStat(0, 16);
+        cbFn(node->type, g_taskCbArg);
+        sceAtaSetDriveStat(0, 16);
+        sceAtaSetIntrFlag(0);
+        sceKernelTerminateThread(g_dispatchThreadId);
+
+        if ((u32)(node->param - 5) < 118)
+            sceKernelChangeThreadPriority(g_taskThreadId, savedPrio);
+
+        /* eject/insert task - reconcile interrupt-state flags (0xd7e0) */
+        if (node->type == 2) {
+            if ((sceUmdManGetIntrStateFlag() & 0x40) != 0) {
+                if (sceAtaIsDvdDrive())
+                    umdManInvokeDetectCb();
+            }
+            if ((sceUmdManGetIntrStateFlag() & 0x80) != 0) {
+                sceUmdClearDriveStatus(8);
+                err = umdManDispatchInsEject(16, g_pendingEject);
+                if (err >= 0) {
+                    s32 cached = umdManGetCachedDriveStatus();
+                    g_pendingEject = 0;
+                    if (cached == 1)
+                        umdManSetAtaIntrState(32);
+                    sceUmdClearDriveStatus(41);
+                    umdManNotifyDriveStatus(18);
+                    umdManClearAtaIntrState(128);
+                } else {
+                    sceUmdClearDriveStatus(48);
+                    if (sceUmdManMediaPresent() != 0) {
+                        umdManNotifyDriveStatus(8);
+                        if (err != (s32)0x80210007)
+                            sceUmdSetErrorStatus(0x80210001);
+                    } else {
+                        sceUmdSetDriveStatus(8);
+                    }
+                    umdManSetErrorStatus(err);
+                    umdManClearAtaIntrState(128);
+                }
+            }
+            if ((sceUmdManGetIntrStateFlag() & 0x20) != 0) {
+                err = umdManDispatchInsEject(32, g_discChanged);
+                if (err >= 0) {
+                    sceUmdClearDriveStatus(9);
+                    g_discChanged = 0;
+                    umdManNotifyDriveStatus(sceKernelGetCompiledSdkVersion() == 0 ? 34 : 50);
+                    sceUmdSetErrorStatus(err);
+                    umdManSetErrorStatus(err);
+                    umdManClearAtaIntrState(32);
+                } else {
+                    sceUmdClearDriveStatus(48);
+                    if (sceUmdManMediaPresent() != 0) {
+                        umdManNotifyDriveStatus(8);
+                        sceUmdSetErrorStatus(0x80210001);
+                    } else {
+                        sceUmdSetDriveStatus(8);
+                    }
+                    umdManSetErrorStatus(err);
+                    umdManClearAtaIntrState(32);
+                }
+            }
+        }
+
+        /* return the node to the pool, re-arm or sleep (0xd69c) */
+        if (sceUmdGetSuspendResumeMode() == 1) {
+            s32 kick = 0;
+            intr = sceKernelCpuSuspendIntr();
+            umdManTaskListAppend(&g_taskPool, node);
+            g_taskQueue.current = NULL;
+            if (g_taskQueue.head == NULL) {
+                sceKernelClearEventFlag(g_taskEvf, 0xFFFFFFFE);
+                sceKernelUnlockMutex(g_umdManMutex, 1);
+                g_taskQueue.busy = 0;
+            } else if (node->type == 256 && g_taskQueue.head->type == 2) {
+                sceKernelUnlockMutex(g_umdManMutex, 1);
+                kick = 1;
+            }
+            sceKernelCpuResumeIntr(intr);
+            if (kick != 0) {
+                sceKernelStartThread(g_dispatchThreadId, 0, NULL);
+                sceKernelLockMutex(g_umdManMutex, 1, NULL);
+                sceKernelTerminateThread(g_dispatchThreadId);
+            }
+        } else {
+            intr = sceKernelCpuSuspendIntr();
+            umdManTaskListAppend(&g_taskPool, node);
+            g_taskQueue.current = NULL;
+            if (g_taskQueue.head == NULL) {
+                sceKernelClearEventFlag(g_taskEvf, 0xFFFFFFFE);
+                sceKernelUnlockMutex(g_umdManMutex, 1);
+                g_taskQueue.busy = 0;
+            }
+            sceKernelCpuResumeIntr(intr);
+        }
+    }
+    return 0;   /* not reached */
+}
+
+/*
+ * 0xb830 - full DVD-drive bring-up and disc identification. Powers and selects
+ * the drive, loads the ID storage and firmware, reads the lead-in and media-key
+ * information, installs/validates the QTGP media keys against the disc, and
+ * finally applies the vendor mode page. Returns 0 or a UMD/ATA error status.
+ */
+static s32 umdManBringUpDvdDrive(s32 device)
+{
+    void *drive = NULL;
+    s32 s0 = 0;
+
+    do {
+        if (umdManGetLeptonPowerPending() != 0) {
+            drive = sceUmdManGetUmdDrive(device);
+            if (drive == NULL) { s0 = 0x80010016; break; }
+            s0 = umdManWaitDeviceReady(device);
+            if (s0 != 0) break;
+        } else {
+            drive = sceUmdManStart(device);
+            if (drive == NULL) { s0 = 0x8021100b; break; }
+            sceAtaWaitBusBusyIE();
+            (void)*(volatile u8 *)0xBD70000E;
+            sceAtaDoSoftResetBit();
+            sceAtaScanDevice();
+            sceAtaSelectDevice((s8)device);
+            sceAta_driver_C144826E((void *)umdManFormatPacket);   /* retail v0x4C54 */
+            *(u8 *)(*(void **)drive) = (u8)device;
+            if (umdManSpkLoadIdStorage() != 0) { s0 = 0xc0212007; break; }
+            umdManSetLeptonPowerPending(1);
+            s0 = umdManWaitDeviceReady(device);
+            if (s0 != 0) break;
+            umdManCacheFwVer(drive);
+        }
+
+        /* 0xb8dc - require a disc */
+        if (sceUmdManMediaPresent() == 0) {
+            sceUmdManLPNNegateWakeup();
+            *(u32 *)(drive + 16) = 32;
+            *(u32 *)(drive + 12) = 16;
+            s0 = 0x802110a0;
+            sceAtaWaitBusBusyIE();
+            (void)*(volatile u8 *)0xBD70000E;
+            sceAtaDoSoftResetBit();
+            break;
+        }
+        *(u32 *)(drive + 16) = 16;
+        *(u32 *)(drive + 12) = 32;
+        sceAtaWaitBusBusyIE();
+        (void)*(volatile u8 *)0xBD70000E;
+        sceAtaDoSoftResetBit();
+        sceKernelDelayThread(100);
+        s0 = umdManLoadDiscLeadIn();
+        if (s0 != 0) break;
+        sceKernelDelayThread(100);
+        s0 = umdManIssueDmaSel3();
+        if (s0 != 0) break;
+        sceKernelDelayThread(100);
+        s0 = umdManIssueDmaSel4();
+        if (s0 != 0) break;
+        sceKernelDelayThread(100);
+        s0 = umdManReadMKIRetry(sceUmdManGetUmdDrive(0), 0, 8, 0, 16, 0);
+        if (s0 != 0) break;
+        sceKernelDelayThread(100);
+        s0 = umdManReadDiscStructure(5);
+        if (s0 != 0) break;
+        sceKernelDelayThread(100);
+        s0 = umdManIssueDmaSel5();
+        if (s0 != 0) break;
+
+        /* 0xb9b4 - install or validate the QTGP media keys */
+        {
+            u32 *bufA = umdManGetCmdDataBufA();
+            u32 *bufB = umdManGetCmdDataBufB();
+            s32 intr;
+            if (g_qtgpInstalled == 0) {
+                intr = sceKernelCpuSuspendIntr();
+                sceKernelSetQTGP2((char *)bufA);
+                sceKernelSetQTGP3((char *)bufB);
+                g_qtgpInstalled = 1;
+                g_pendingEject = 1;
+                g_discChanged = 1;
+                sceKernelCpuResumeIntr(intr);
+            } else {
+                char qtgp3[16];
+                sceKernelGetQTGP3(qtgp3);
+                if (memcmp(bufB, qtgp3, 16) == 0) {
+                    sceKernelSetQTGP2((char *)bufA);
+                } else {
+                    intr = sceKernelCpuSuspendIntr();
+                    if (g_powerState == 1) {
+                        sceUmdSetErrorStatus(0x80210007);
+                        sceKernelCpuResumeIntr(intr);
+                        s0 = 0x80210007;
+                        break;
+                    }
+                    sceKernelSetQTGP2((char *)bufA);
+                    sceKernelSetQTGP3((char *)bufB);
+                    g_discChanged = 1;
+                    g_pendingEject = 1;
+                    sceKernelCpuResumeIntr(intr);
+                }
+            }
+        }
+
+        /* 0xba34 - re-read the key with the new context, then validate */
+        sceKernelDelayThread(100);
+        s0 = umdManReadMKIRetry(sceUmdManGetUmdDrive(0), 0, 8, 0, 16, 0);
+        if (s0 != 0) break;
+        sceKernelDelayThread(100);
+        s0 = umdManIssueDmaSel9();
+        if (s0 != 0) break;
+        {
+            s32 appType = sceKernelApplicationType();
+            s32 discWord = umdManGetDiscInfoWord();
+            if (appType == 512 && (discWord & 0x1010) == 0) {
+                s0 = 0x80211002;
+                break;
+            }
+        }
+        sceKernelDelayThread(100);
+        s0 = umdManWaitMediaLock();
+        if (s0 != 0) break;
+        s0 = umdManApplyVendorModePage(drive, (sceKernelApplicationType() == 256) ? 1 : 0);
+    } while (0);
+
+    /* 0xbae0 - rewrite the mode page if still dirty, then re-arm the power gate */
+    if (g_modePagePending != 0) {
+        s32 r = umdManRewriteModePage(drive);
+        if (r < 0)
+            s0 = r;
+        else
+            g_modePagePending = 0;
+    }
+    umdManSetLeptonPowerPending(1);
+    return s0;
+}
+
+/*
+ * 0xa640 - activate the drive selected by 'cmd': 176 brings up the DVD drive,
+ * 192 activates the UMD drive. 'flag' must be 0. Returns 0x80010016 for a bad
+ * flag or command, otherwise the activation status.
+ */
+static s32 umdManActivateByCmd(s32 cmd, s32 flag)
+{
+    if (flag != 0)
+        return 0x80010016;
+    if (cmd == 176)
+        return umdManBringUpDvdDrive(0);
+    if (cmd == 192)
+        return umdManActivateDrive(0);
+    return 0x80010016;
+}
+
+/*
+ * 0xcf2c - initialise the power-state task system: record the per-task callback,
+ * create the worker event flag, driver mutex, dispatch worker thread (0xd560)
+ * and the SPK DMA-reset thread (0xde8c), build the free node pool, and start the
+ * worker. Returns 0, 0x80000103 for a NULL callback, or the first failing
+ * create call's error (unwinding anything already created).
+ */
+static s32 umdManTaskInit(s32 (*cb)(s32, s32), s32 cbArg)
+{
+    void *threadArg;
+    s32 mutexOpt[2];
+    SceUID evid;
+    SceUID mutexId;
+    SceUID thid1;
+    SceUID thid2;
+    s32 i;
+
+    mutexOpt[0] = 8;
+    mutexOpt[1] = 15;
+    g_taskThreadPrio = 14;
+
+    if (cb == NULL)
+        return 0x80000103;
+    threadArg = (void *)cb;
+    g_taskCbArg = cbArg;
+
+    evid = sceKernelCreateEventFlag("SceUmdManTask", 513, 0, NULL);
+    if (evid < 0)
+        return evid;
+    g_taskEvf = evid;
+
+    mutexId = sceKernelCreateMutex("SceUmdManTask", 1537, 0, (void *)mutexOpt);
+    if (mutexId < 0) {
+        sceKernelDeleteEventFlag(g_taskEvf);
+        return mutexId;
+    }
+    g_umdManMutex = mutexId;
+
+    thid1 = sceKernelCreateThread("SceUmdManTask", umdManDispatchThread,
+                                  g_taskThreadPrio, 3072, 0x100001, NULL);
+    if (thid1 < 0) {
+        sceKernelDeleteMutex(g_umdManMutex);
+        sceKernelDeleteEventFlag(g_taskEvf);
+        return thid1;
+    }
+    g_taskThreadId = thid1;
+
+    thid2 = sceKernelCreateThread("SceUmdManTaskSPK", umdManDmaResetThread,
+                                  g_taskThreadPrio, 3072, 0x100001, NULL);
+    if (thid2 < 0) {
+        sceKernelDeleteThread(g_taskThreadId);
+        sceKernelDeleteMutex(g_umdManMutex);
+        sceKernelDeleteEventFlag(g_taskEvf);
+        return thid2;
+    }
+    g_dispatchThreadId = thid2;
+
+    /* build the free node pool */
+    for (i = 0; i < 15; i++)
+        g_taskNodes[i].next = &g_taskNodes[i + 1];
+    g_taskNodes[15].next = NULL;
+    g_taskPool.head = &g_taskNodes[0];
+    g_taskPool.tail = &g_taskNodes[15];
+    g_taskPool.count = 16;
+
+    g_taskQueue.tail = NULL;
+    g_taskQueue.busy = 0;
+    g_taskQueue.current = NULL;
+    g_taskQueue.head = NULL;
+    g_queuedTasks = 0;
+    g_taskQueue.count = 0;
+
+    sceKernelStartThread(g_taskThreadId, 4, &threadArg);
+    return 0;
+}
+
+/*
+ * 0xaf58 - power/media task handler, invoked by the dispatch worker for each
+ * queued task. 'type' selects the operation (power up/down, media detect, drive
+ * activation, re-init); 'arg' is the worker's cached callback argument. Records
+ * any resulting UMD error status and publishes it before returning.
+ */
+static s32 umdManProcessTask(s32 type, s32 arg)
+{
+    SceUID evf = umdManGetDriveStatEvf();
+    s32 s2 = 0;
+
+    (void)arg;
+
+    if (type == 8) {
+        /* worker shutdown: ack via the status event flag and exit */
+        sceKernelClearEventFlag(evf, ~4);
+        sceKernelSetEventFlag(evf, 4);
+        sceKernelExitDeleteThread(0);
+        return 0; /* not reached */
+    }
+
+    switch (type) {
+    case 1: {
+        sceUmdSetErrorStatus(0x80210003);
+        if (sceUmdManTaskIsInQueue(1) == 0)
+            umdManClearAtaIntrState(1);
+        if (g_imposeCb != NULL) {
+            s32 savedGp;
+
+            __asm__ __volatile__ ("move %0, $gp" : "=r" (savedGp));
+            pspSetGp(g_imposeCbGp);
+            ((void (*)(s32))g_imposeCb)(1);
+            pspSetGp(savedGp);
+        }
+        break;
+    }
+    case 2: {
+        s32 key;
+        s32 notifyArg;
+
+        sceUmdClearDriveStatus(13);
+        if (umdManGetActivated() != 0)
+            notifyArg = 2;
+        else
+            notifyArg = (sceKernelApplicationType() == 256) ? 1 : 2;
+        umdManNotifyDriveStatus(notifyArg);
+
+        key = sceKernelCpuSuspendIntr();
+        if (g_powerState == 0) {
+            sceUmdClearDriveStatus(48);
+            if (sceUmdManMediaPresent() != 0) {
+                umdManNotifyDriveStatus(8);
+                sceUmdSetErrorStatus(0x80210001);
+            } else {
+                sceUmdSetDriveStatus(8);
+            }
+            sceKernelCpuResumeIntr(key);
+        } else {
+            sceKernelCpuResumeIntr(key);
+            s2 = umdManActivateByCmd(192, 0);
+            if (s2 == 0) {
+                umdManSetAtaIntrState(64);
+            } else {
+                sceUmdClearDriveStatus(48);
+                if (sceUmdManMediaPresent() != 0) {
+                    umdManNotifyDriveStatus(8);
+                    sceUmdSetErrorStatus(0x80210001);
+                } else {
+                    sceUmdSetDriveStatus(8);
+                }
+            }
+        }
+        if (sceUmdManTaskIsInQueue(2) == 0)
+            umdManClearAtaIntrState(2);
+        break;
+    }
+    case 4: {
+        g_dvdPresentLatch = g_dvdDiscPresent;
+        umdManDriveStatusWorker();
+        g_dvdDetectDone = 0;
+        break;
+    }
+    case 16: {
+        umdManBringUpDrive();
+        s2 = umdManWaitDeviceReady(0);
+        if (sceKernelApplicationType() != 256 && g_dvdDetectDone == 0) {
+            umdManRunDvdDetect(0, 0);
+            if (g_dvdDiscPresent != 0)
+                g_dvdPrevPresent = -1;
+        }
+        if (sceUmdManTaskIsInQueue(16) == 0)
+            umdManClearAtaIntrState(16);
+        break;
+    }
+    case 256: {
+        if (umdManGetActivated() == 0) {
+            s2 = umdManDrivePowerCtrl(1, 0);
+            if (s2 != 0) {
+                sceUmdClearDriveStatus(48);
+                umdManNotifyDriveStatus(8);
+                break;
+            }
+        }
+        if (g_dvdDetectDone == 0) {
+            umdManActivateByCmd(192, 0);
+            umdManRunDvdDetect(0, 0);
+        }
+        if (umdManQueryMediaPresent() != 0) {
+            umdManSetAtaIntrState(2);
+            umdManDispatchPower(2, -1);
+        } else {
+            umdManNotifyDriveStatus(1);
+            if (g_dvdPresentLatch == 1 && g_imposeCb != NULL) {
+                s32 savedGp;
+
+                __asm__ __volatile__ ("move %0, $gp" : "=r" (savedGp));
+                pspSetGp(g_imposeCbGp);
+                ((void (*)(s32))g_imposeCb)(1);
+                pspSetGp(savedGp);
+            }
+        }
+        break;
+    }
+    case 512: {
+        if (umdManGetActivated() == 1)
+            s2 = umdManDrivePowerCtrl(0, 0);
+        sceUmdClearDriveStatus(48);
+        g_dvdDetectDone = 0;
+        if (sceKernelApplicationType() == 256 && umdManQueryMediaPresent() == 1) {
+            sceUmdClearDriveStatus(2);
+            umdManNotifyDriveStatus(9);
+        } else {
+            umdManNotifyDriveStatus(8);
+        }
+        break;
+    }
+    case 1024:
+        s2 = sceUmdManInit(192);
+        break;
+    default:
+        break;
+    }
+
+    umdManSetErrorStatus(s2);
+    return s2;
+}
+
+/*
+ * 0xc1b8 - UMD-drive power/media task handler, the counterpart to
+ * umdManProcessTask for the UMD (as opposed to DVD) drive. Same task-type
+ * dispatch; performs the full UMD spin-up / firmware-fixup chain and records
+ * the resulting error status before returning.
+ */
+static s32 umdManProcessTaskUmd(s32 type, s32 arg)
+{
+    SceUID evf = umdManGetDriveStatEvf();
+    s32 s2 = 0;
+
+    (void)arg;
+
+    if (type == 8) {
+        sceKernelClearEventFlag(evf, ~4);
+        sceKernelSetEventFlag(evf, 4);
+        sceKernelExitDeleteThread(0);
+        return 0; /* not reached */
+    }
+
+    switch (type) {
+    case 1: {
+        sceUmdSetErrorStatus(0x80210003);
+        if (umdManGetActivated() != 0) {
+            umdManSpkStart(0);
+            sceKernelSetQTGP2((char *)0);
+        }
+        if (sceUmdManTaskIsInQueue(1) == 0)
+            umdManClearAtaIntrState(1);
+        break;
+    }
+    case 2: {
+        s32 key;
+        s32 notifyArg;
+
+        sceUmdClearDriveStatus(13);
+        if (umdManGetActivated() != 0)
+            notifyArg = 2;
+        else
+            notifyArg = (sceKernelApplicationType() == 256) ? 1 : 2;
+        umdManNotifyDriveStatus(notifyArg);
+
+        if (umdManGetActivated() == 0) {
+            if (sceUmdManTaskIsInQueue(2) == 0)
+                umdManClearAtaIntrState(2);
+            s2 = 0xC0210006;
+            break;
+        }
+
+        key = sceKernelCpuSuspendIntr();
+        if (g_powerState == 0) {
+            sceUmdClearDriveStatus(48);
+            if (sceUmdManMediaPresent() != 0) {
+                umdManNotifyDriveStatus(8);
+                sceUmdSetErrorStatus(0x80210001);
+            } else {
+                sceUmdSetDriveStatus(8);
+            }
+            sceKernelCpuResumeIntr(key);
+        } else {
+            sceKernelCpuResumeIntr(key);
+            s2 = umdManSpinUpDrive(0);
+            if (s2 != 0) {
+                sceUmdClearDriveStatus(48);
+                if (sceUmdManMediaPresent() != 0) {
+                    umdManNotifyDriveStatus(8);
+                    sceUmdSetErrorStatus(0x80210001);
+                } else {
+                    sceUmdSetDriveStatus(8);
+                }
+            } else {
+                s2 = umdManActivateByCmd(176, 0);
+                if (s2 != 0) {
+                    sceUmdClearDriveStatus(48);
+                    if (sceUmdManMediaPresent() != 0) {
+                        umdManNotifyDriveStatus(8);
+                        if (s2 != (s32)0x80210007)
+                            sceUmdSetErrorStatus(0x80210001);
+                    } else {
+                        sceUmdSetDriveStatus(8);
+                    }
+                } else {
+                    void *drive = sceUmdManGetUmdDrive(0);
+
+                    s2 = umdManDriveFwFixup(252, drive);
+                    if (s2 != 0) {
+                        sceUmdClearDriveStatus(48);
+                        if (sceUmdManMediaPresent() != 0) {
+                            umdManNotifyDriveStatus(8);
+                            sceUmdSetErrorStatus(0x80210001);
+                        } else {
+                            sceUmdSetDriveStatus(8);
+                        }
+                        g_driveFixupNeeded = 0;
+                    } else {
+                        umdManSetAtaIntrState(128);
+                        g_driveFixupNeeded = 1;
+                    }
+                }
+            }
+        }
+        if (sceUmdManTaskIsInQueue(2) == 0)
+            umdManClearAtaIntrState(2);
+        break;
+    }
+    case 4:
+        s2 = umdManDriveStatusWorker();
+        break;
+    case 16: {
+        umdManBringUpDrive();
+        s2 = sceUmdManTaskIsInQueue(16);
+        if (s2 != 0)
+            break;
+        umdManClearAtaIntrState(16);
+        break;
+    }
+    case 256: {
+        if (umdManGetActivated() == 0) {
+            s2 = umdManDrivePowerCtrl(1, 0);
+            if (s2 != 0) {
+                sceUmdClearDriveStatus(48);
+                umdManNotifyDriveStatus(8);
+                break;
+            }
+        }
+        if (umdManQueryMediaPresent() == 0) {
+            umdManNotifyDriveStatus(1);
+        } else {
+            umdManSetAtaIntrState(2);
+            umdManDispatchPower(2, -1);
+        }
+        break;
+    }
+    case 512: {
+        if (umdManGetActivated() == 1) {
+            s2 = umdManDrivePowerCtrl(0, 0);
+            g_driveFixupNeeded = 0;
+        }
+        sceUmdClearDriveStatus(48);
+        if (sceKernelApplicationType() == 256 && umdManQueryMediaPresent() == 1) {
+            sceUmdClearDriveStatus(2);
+            umdManNotifyDriveStatus(9);
+        } else {
+            umdManNotifyDriveStatus(8);
+        }
+        break;
+    }
+    case 1024:
+        s2 = sceUmdManInit(176);
+        break;
+    default:
+        break;
+    }
+
+    umdManSetErrorStatus(s2);
+    return s2;
+}
+
+/* <<< MSFN INSERT POINT >>> */
 
