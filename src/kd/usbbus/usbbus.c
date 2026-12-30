@@ -21,7 +21,9 @@
 #include <common_imp.h>
 #include <interruptman.h>
 #include <sysmem_kernel.h>
+#include <sysmem_suspend_kernel.h>
 #include <sysmem_sysclib.h>
+#include <sysmem_sysevent.h>
 #include <sysmem_utils_kernel.h>
 #include <threadman_kernel.h>
 #include <usbbus.h>
@@ -207,6 +209,14 @@ typedef struct {
 #define USB_RING_FPL  (*(SceUID *)((char *)&g_ctrl + 0x474))
 #define USB_ALARM_ID  (*(SceUID *)((char *)&g_ctrl + 0x478))
 #define USB_HW_TAG    (*(u32 *)((char *)&g_ctrl + 0x47C))
+/* The suspend worker saves the pre-suspend value of unkF0 here. */
+#define USB_SAVED_F0  (*(s32 *)((char *)&g_ctrl + 0x484))
+/* The module's internal EP0 control-response request, overlaid on the pool-queue
+   memory (its endp field is poolQueue.self). sub_2000 fills and sends it. */
+#define USB_EP0_REQ   (*(struct UsbdDeviceReq *)((char *)&g_ctrl + 0x148))
+/* Uncached pointer to the controller's DMA descriptor block (built by sub_598c);
+   the bus-reset/configure path hands its physical address to the controller. */
+#define USB_DMA_DESC0 (*(u32 **)((char *)&g_ctrl + 0x480))
 
 /* Tachyon system-register block (distinct from the USB controller at 0xBD80xxxx). */
 #define USB_TACHYON_CTRL  0xBC1000B8
@@ -251,7 +261,7 @@ typedef struct {
                                                     driver found here with DRIVER_IS_SYSTEM */
     u8  reserved_4[0xDC - 0x4];
     /* 0x0DC */ s32 started;                 /* non-zero once the bus driver is started */
-    u8  reserved_e0[0xE4 - 0xE0];
+    /* 0x0E0 */ s32 unkE0;                    /* current speed/descriptor-set selector (==2 => high speed) */
     /* 0x0E4 */ s32 unkE4;                    /* connection state, checked by sub_3304 */
     /* 0x0E8 */ s32 unkE8;                    /* USB state word, OR'd by sceUsbGetState */
     /* 0x0EC */ s32 unkEC;                    /* USB state word, OR'd by sceUsbGetState */
@@ -272,7 +282,8 @@ typedef struct {
     /* 0x120 */ void *unk120;                /* points at descState (0x19C) once built, else NULL */
     /* 0x124 */ void *cfgSecPtr[3];          /* inferred: string-descriptor section pointers */
     /* 0x130 */ s32 unk130;                  /* string-descriptor index; cleared on deactivate */
-    u8  reserved_134[0x13C - 0x134];
+    /* 0x134 */ struct DeviceRequest setup;   /* the EP0 control setup packet currently being served
+                                                 (bmRequestType, bRequest, wValue, wIndex, wLength) */
     /* 0x13C */ UsbPoolQueue poolQueue;      /* 0x13C..0x16B */
     u8  reserved_16c[0x170 - 0x16C];
     /* 0x170 */ SceUID sema;                 /* "SceUsb" semaphore */
@@ -287,7 +298,10 @@ typedef struct {
     /* 0x194 */ s32 chargingEnabled;         /* charging flag from sceUsbActivateWithCharging */
     /* 0x198 */ SceUID notifyCbId;           /* state-change callback UID, -1 when none */
     /* 0x19C */ s32 descState;               /* inferred: descriptor-table state; unk120 points here */
-    u8  reserved_1a0[0x244 - 0x1a0];
+    u8  reserved_1a0[0x1DC - 0x1a0];
+    /* 0x1DC */ SceSysEventHandler sysEvent;  /* registered by sub_7564 on suspend power-up (0x1DC..0x21C) */
+    u8  reserved_21c[0x244 - 0x21C];         /* built-in accessory/bus-driver vtables (reached only via
+                                                .data function pointers; a separate reconstruction stage) */
     /* 0x244 */ const char *gpsDebugName;    /* "USBGpsDebug_Driver" (init data) */
     u8  reserved_248[0x640 - 0x248];
     /* 0x640 */ struct UsbDriver *driverList; /* head of the registered driver list */
@@ -300,7 +314,30 @@ typedef struct {
     u8  reserved_6c0[0x6c4 - 0x6c0];
 } UsbBusCtrl;
 
-static UsbBusCtrl g_ctrl = { .gpsDebugName = "USBGpsDebug_Driver" };
+static UsbBusCtrl g_ctrl = {
+    .gpsDebugName = "USBGpsDebug_Driver",
+    /* The system-event handler the suspend path registers. Its .handler points,
+       in the retail .data image, at the built-in sysevent worker (sub_75a4),
+       which belongs to the same deferred cluster as the accessory/bus vtables
+       and is reconstructed in a separate stage; it is left NULL here. */
+    .sysEvent = { .size = sizeof(SceSysEventHandler), .name = "SceUsb",
+                  .typeMask = 0x00FFFF00 },
+};
+
+/* Compile-time guard: the control block must keep the exact retail layout, or
+   every absolute-offset access in the engine silently reads the wrong field. */
+typedef char usbbus_ctrl_layout_check[
+    (__builtin_offsetof(UsbBusCtrl, started)      == 0xDC  &&
+     __builtin_offsetof(UsbBusCtrl, unkE0)        == 0xE0  &&
+     __builtin_offsetof(UsbBusCtrl, totalEndpoints) == 0xF8 &&
+     __builtin_offsetof(UsbBusCtrl, setup)        == 0x134 &&
+     __builtin_offsetof(UsbBusCtrl, poolQueue)    == 0x13C &&
+     __builtin_offsetof(UsbBusCtrl, sema)         == 0x170 &&
+     __builtin_offsetof(UsbBusCtrl, unk190)       == 0x190 &&
+     __builtin_offsetof(UsbBusCtrl, sysEvent)     == 0x1DC &&
+     __builtin_offsetof(UsbBusCtrl, gpsDebugName) == 0x244 &&
+     __builtin_offsetof(UsbBusCtrl, driverList)   == 0x640 &&
+     sizeof(UsbBusCtrl)                           == 0x6C4) ? 1 : -1];
 
 /* Empty reserved hook invoked at module start (retail: returns 0, no side effects).
    noipa keeps the (otherwise side-effect-free) call from being optimised away so the
@@ -1978,6 +2015,13 @@ extern s32 sceSysregUsbBusClockDisable(void);
 extern s32 sceSysregUsbClkEnable(s32 clk);
 extern s32 sceSysregUsbClkDisable(s32 clk);
 extern s32 sceSysreg_driver_9275DD37(void);   /* inferred: sceSysregUsbDplusOpen */
+extern s32 sceSysreg_driver_1561BCD2(void);   /* inferred: sceSysregUsbDplusPullUp */
+extern s32 sceSysregUsbhostBusClockDisable(void);
+extern s32 sceSysreg_driver_6F3B6D7D(void);
+extern s32 sceSysregUsbGetConnectStatus(void);
+extern s32 _sceSysconGetUsbPowerType(void);
+extern s32 scePowerBatteryEnableUsbCharging(void);
+extern s32 sceDdrFlush(s32 arg);
 extern s32 sceGpioPortSet(s32 bits);
 extern s32 sceGpioPortClear(s32 bits);
 extern s32 sceGpioSetPortMode(s32 port, s32 mode);
@@ -3244,4 +3288,1952 @@ s32 module_reboot_before(void)
     sceKernelDeleteSema(g_ctrl.sema);
     g_ctrl.sema = 0;
     return 0;
+}
+
+/* ====================================================================== *
+ *  USB interrupt-handler engine (suspend/resume).                        *
+ *                                                                        *
+ *  Reconstructed from retail usb.prx. This whole tree is reached only    *
+ *  from the two suspend/resume exports (sceUsb_driver_46EA407B /         *
+ *  _1582F0A2) at the end of the file; until those are wired up the       *
+ *  functions here are not otherwise referenced, so the development       *
+ *  scaffold macro below keeps -Wunused-function quiet. At the final      *
+ *  build (exports present) USB_ISR_USED drops the "used" attribute.      *
+ * ====================================================================== */
+#define USB_ISR_DEV_SCAFFOLD 0
+#if USB_ISR_DEV_SCAFFOLD
+#define USB_ISR_USED __attribute__((used, noinline))
+#else
+#define USB_ISR_USED __attribute__((noinline))
+#endif
+
+static void sub_1dd0(void) USB_ISR_USED;
+static s32  sub_1b90(void) USB_ISR_USED;
+static s32  sub_2000(void) USB_ISR_USED;
+static s32  sub_3950(struct DeviceRequest *req) USB_ISR_USED;
+static void sub_57fc(s32 enable) USB_ISR_USED;
+static void sub_5dd4(s32 ep) USB_ISR_USED;
+static s32  sub_2234(void) USB_ISR_USED;
+static s32  sub_30d8(s32 ep) USB_ISR_USED;
+static s32  sub_7564(void) USB_ISR_USED;
+static void sub_89cc(void) USB_ISR_USED;
+static void sub_8b74(void) USB_ISR_USED;
+static s32  sub_1b0c(void) USB_ISR_USED;
+static void sub_74c4(void) USB_ISR_USED;
+static void sub_7584(void) USB_ISR_USED;
+static s32  sub_5cb4(void) USB_ISR_USED;
+static s32  sub_736c(void) USB_ISR_USED;
+static s32  sub_73f4(void) USB_ISR_USED;
+static SceUInt sub_51ac(void *common) USB_ISR_USED;
+static s32  sub_5ec0(s32 arg) USB_ISR_USED;
+static s32  sub_39c4(struct EndpointDescriptor *epDesc) USB_ISR_USED;
+static s32  sub_6148(void) USB_ISR_USED;
+static void sub_6530(void) USB_ISR_USED;
+static s32  sub_65f8(UsbEpRing *ring) USB_ISR_USED;
+static s32  sub_671c(UsbEpRing *ring) USB_ISR_USED;
+static void sub_61e8(void) USB_ISR_USED;
+static s32  sub_6900(UsbEpRing *ring) USB_ISR_USED;
+static s32  sub_71b4(void) USB_ISR_USED;
+static s32  sub_7254(void) USB_ISR_USED;
+static void sub_741c(void) USB_ISR_USED;
+static s32  sub_1e5c(s32 interfaceNum, s32 altSetting,
+                     struct ConfigDescriptor *confDesc) USB_ISR_USED;
+static s32  sub_302c(struct ConfigDescriptor *confDesc) USB_ISR_USED;
+static s32  sub_5394(s32 ep) USB_ISR_USED;
+static s32  sub_54dc(s32 ep) USB_ISR_USED;
+static SceUInt sub_4fec(void *arg) USB_ISR_USED;
+static SceUInt sub_5094(void *arg) USB_ISR_USED;
+static void sub_4b60(void) USB_ISR_USED;
+static s32  sub_6cf0(void) USB_ISR_USED;
+static s32  sub_5a98(void) USB_ISR_USED;
+s32 sceUsb_driver_46EA407B(void);
+s32 sceUsb_driver_1582F0A2(void);
+
+/* Broadcast an EP0 control setup packet to every started driver's recvctl hook
+   when the device is suspended-pending (unkF0 == 2); results are discarded. */
+// Subroutine sub_1DD0 - Address 0x00001DD0
+static void sub_1dd0(void)
+{
+    struct UsbDriver *drv;
+
+    if (g_ctrl.unkF0 != 2)
+        return;
+    for (drv = g_ctrl.sysDriverList; drv != NULL; drv = drv->link)
+        if (drv->recvctl)
+            drv->recvctl(g_ctrl.setup.bmRequestType & 0x1f, -1, &g_ctrl.setup);
+}
+
+/*
+ * Dispatch the current EP0 control setup packet to the driver that owns the
+ * addressed recipient (device / interface / endpoint), returning that driver's
+ * recvctl result (or -1 if nobody handled it). Non-owning drivers are notified
+ * with an index of -1 so they can drop any state for the request.
+ */
+// Subroutine sub_1B90 - Address 0x00001B90
+static s32 sub_1b90(void)
+{
+    struct UsbDriver *drv = g_ctrl.sysDriverList;
+    s32 recip = g_ctrl.setup.bmRequestType & 0x1f;
+    s32 ret = -1;
+
+    if (recip == 1) {
+        /* Interface recipient: find the driver whose assigned interface range
+           contains the addressed interface and hand it the relative index. */
+        s32 iface = (u8)g_ctrl.setup.wIndex;
+
+        for (; drv != NULL; drv = drv->link) {
+            s32 end = drv->intp->alternateSetting + drv->intp->numInterfaces;
+
+            if (iface < end) {
+                if (drv->recvctl)
+                    ret = drv->recvctl(1, iface - drv->intp->alternateSetting,
+                                       &g_ctrl.setup);
+                for (drv = drv->link; drv != NULL; drv = drv->link)
+                    if (drv->recvctl)
+                        drv->recvctl(recip, -1, &g_ctrl.setup);
+                return ret;
+            }
+            if (drv->recvctl)
+                drv->recvctl(recip, -1, &g_ctrl.setup);
+        }
+        return ret;
+    }
+
+    if (recip == 2) {
+        /* Endpoint recipient: find the driver that owns the addressed hardware
+           endpoint and hand it the driver-relative endpoint number. */
+        s32 epnum = g_ctrl.setup.wIndex & 0xf;
+
+        for (; drv != NULL; drv = drv->link) {
+            struct UsbEndpoint *found = NULL;
+            s32 i;
+
+            for (i = 0; i < drv->endpoints; i++) {
+                if (drv->endp[i].busEndpNumber == epnum) {
+                    found = &drv->endp[i];
+                    break;
+                }
+            }
+            if (found != NULL) {
+                if (drv->recvctl)
+                    ret = drv->recvctl(2, found->endpNumber, &g_ctrl.setup);
+                for (drv = drv->link; drv != NULL; drv = drv->link)
+                    if (drv->recvctl)
+                        drv->recvctl(2, -1, &g_ctrl.setup);
+                return ret;
+            }
+            if (drv->recvctl)
+                drv->recvctl(2, -1, &g_ctrl.setup);
+        }
+        return ret;
+    }
+
+    /* Device recipient (0) or any other: offer the request to every driver. */
+    for (; drv != NULL; drv = drv->link) {
+        if (drv->recvctl) {
+            s32 r = drv->recvctl(recip, 0, &g_ctrl.setup);
+            if (r >= 0)
+                ret = r;
+        }
+    }
+    return ret;
+}
+
+/*
+ * GET_DESCRIPTOR handler: build or point the EP0 response at the descriptor the
+ * host asked for (device / configuration / string / device-qualifier /
+ * other-speed-configuration) and queue it for transmission. Falls back to the
+ * standard-request path (sub_1b90) for descriptor types it does not serve.
+ */
+// Subroutine sub_2000 - Address 0x00002000
+static s32 sub_2000(void)
+{
+    u32 wValue = g_ctrl.setup.wValue;
+    s32 descType = wValue >> 8;
+    s32 descIdx = wValue & 0xff;
+    s32 wLen = g_ctrl.setup.wLength;
+
+    switch (descType) {
+    case 1: {   /* DEVICE */
+        USB_EP0_REQ.data = (g_ctrl.unkE0 == 2) ? g_ctrl.hsDevDescBuf
+                                               : g_ctrl.devDescBuf;
+        if (wLen >= 19)
+            wLen = 18;
+        break;
+    }
+    case 2:     /* CONFIGURATION */
+    config_refetch:
+        USB_EP0_REQ.data = (g_ctrl.unkE0 == 2) ? g_ctrl.hsGetDescBuf
+                                               : g_ctrl.fsGetDescBuf;
+        ((u8 *)USB_EP0_REQ.data)[1] = 2;
+    config_tail:
+        if (descIdx >= 2) {
+            sub_1dd0();
+            return -1;
+        }
+        {
+            u16 total = ((u16 *)USB_EP0_REQ.data)[1];   /* wTotalLength */
+            if (total < wLen)
+                wLen = total;
+        }
+        sceKernelDcacheWritebackRange(USB_EP0_REQ.data, 64);
+        break;
+    case 3: {   /* STRING */
+        void *p;
+
+        if (descIdx == 0xEE) {
+            sub_1b90();
+            return -1;
+        }
+        if (g_ctrl.unk120 == NULL) {
+            sub_1dd0();
+            return -1;
+        }
+        if (descIdx == 0) {
+            p = g_ctrl.unk120;
+        } else if ((u32)descIdx <= (u32)g_ctrl.unk130) {
+            p = *(void **)((char *)&g_ctrl + descIdx * 4 + 0x120);
+        } else {
+            char *base = g_ctrl.serialTmp;
+            s32 k = (descIdx - g_ctrl.unk130) - 1;
+            s32 j;
+
+            if (base == NULL) {
+                sub_1dd0();
+                return -1;
+            }
+            for (j = 0; j < k; j++) {
+                if (base[0] == 0) {
+                    sub_1dd0();
+                    return -1;
+                }
+                base += 64;
+            }
+            if (base[0] == 0) {
+                sub_1dd0();
+                return -1;
+            }
+            p = base;
+        }
+        {
+            s32 bLen = *(u8 *)p;
+            if (bLen < wLen)
+                wLen = bLen;
+        }
+        USB_EP0_REQ.data = p;
+        break;
+    }
+    case 6: {   /* DEVICE_QUALIFIER */
+        if (g_ctrl.hsDevDescBuf == NULL) {
+            sub_1dd0();
+            return -1;
+        }
+        USB_EP0_REQ.data = (g_ctrl.unkE0 == 2) ? g_ctrl.fsQualDst
+                                               : g_ctrl.hsQualDst;
+        if (wLen >= 11)
+            wLen = 10;
+        break;
+    }
+    case 7: {   /* OTHER_SPEED_CONFIGURATION */
+        void *osc;
+
+        if (g_ctrl.unk100 == NULL) {
+            sub_1dd0();
+            return -1;
+        }
+        osc = (g_ctrl.unkE0 == 2) ? g_ctrl.fsGetDescBuf : g_ctrl.hsGetDescBuf;
+        USB_EP0_REQ.data = osc;
+        ((u8 *)osc)[1] = 7;
+        if (osc != NULL)
+            goto config_tail;
+        goto config_refetch;
+    }
+    default:
+        sub_1b90();
+        return -1;
+    }
+
+    {
+        s32 ret;
+        USB_EP0_REQ.size = wLen;
+        ret = sceUsbbdReqSend(&USB_EP0_REQ);
+        sub_1dd0();
+        return ret;
+    }
+}
+
+/* EP0 standard-request classifier: GET_DESCRIPTOR (bRequest 6) is served by
+   sub_2000, every other request is stalled through sub_1dd0. */
+// Subroutine sub_3950 - Address 0x00003950
+static s32 sub_3950(struct DeviceRequest *req)
+{
+    if (req->bRequest == 6) {
+        if (sceUsbbdAccessoryGetAuthStat() == 0)
+            sub_8afc();
+        return sub_2000();
+    }
+    sub_1dd0();
+    return -1;
+}
+
+/*
+ * Enable or disable the Tachyon USB-host bus clock. On the affected Tachyon
+ * revisions (version field 0x80xxxx, baryon minor 50..63) a hardware control
+ * bit must be toggled alongside the clock gate.
+ */
+// Subroutine sub_57FC - Address 0x000057FC
+static void sub_57fc(s32 enable)
+{
+    u32 baryon = _sceSysconGetBaryonVersion();
+    s32 intr = sceKernelCpuSuspendIntr();
+    u32 minor = (baryon >> 16) & 0xff;
+
+    if (enable) {
+        if ((sceSysregGetTachyonVersion() & 0xFFE00000) == 0x800000
+            && (u32)(minor - 50) >= 14)
+            HW(0xBC1000C4) |= 1;
+        sceSysreg_driver_6F3B6D7D();
+    } else {
+        sceSysregUsbhostBusClockDisable();
+        if ((sceSysregGetTachyonVersion() & 0xFFE00000) == 0x800000
+            && (u32)(minor - 50) >= 14)
+            HW(0xBC1000C4) &= ~1u;
+    }
+    sceKernelCpuResumeIntr(intr);
+}
+
+/* Reset one endpoint's descriptor ring to the idle/halted state. */
+// Subroutine sub_5DD4 - Address 0x00005DD4
+static void sub_5dd4(s32 ep)
+{
+    UsbEpRing *r = &USB_EPRING(ep);
+
+    r->flags = 0;
+    r->ctx->state = 255;
+    r->r12 = 0;
+}
+
+/* Re-attach: re-enable USB charging if requested, then call every started
+   driver's attach hook with the current speed selector. Returns the last
+   attach hook's result (the new device state, stored into unkF0 by sub_74c4). */
+// Subroutine sub_2234 - Address 0x00002234
+static s32 sub_2234(void)
+{
+    struct UsbDriver *drv;
+    s32 ret = 0;
+
+    if (g_ctrl.chargingEnabled == 1)
+        scePowerBatteryEnableUsbCharging();
+    for (drv = g_ctrl.sysDriverList; drv != NULL; drv = drv->link)
+        if (drv->attach) {
+            /* Retail passes only the speed selector (a0); launder through void*
+               so the one-argument call does not trip -Wcast-function-type. */
+            void *attachFn = (void *)drv->attach;
+            ret = ((s32 (*)(s32))attachFn)(g_ctrl.unkE0);
+        }
+    return ret;
+}
+
+/* Cancel every queued request on an endpoint (completion code -2). */
+// Subroutine sub_30D8 - Address 0x000030D8
+static s32 sub_30d8(s32 ep)
+{
+    UsbEpQueue *q = &USB_REQQ(ep);
+    s32 intr = sceKernelCpuSuspendIntr();
+
+    while (q->head != NULL)
+        sub_27f4(q, -2);
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/* Register the module's system-event handler (suspend/resume notifications). */
+// Subroutine sub_7564 - Address 0x00007564
+static s32 sub_7564(void)
+{
+    return sceKernelRegisterSysEventHandler(&g_ctrl.sysEvent);
+}
+
+/* Select the accessory host-power back-end from the connected power type and
+   reset its state, then invoke its probe entry (vtable slot 0). */
+// Subroutine sub_89CC - Address 0x000089CC
+static void sub_89cc(void)
+{
+    if (g_ctrl.acc648 == NULL) {
+        if (_sceSysconGetUsbPowerType() != 0)
+            g_ctrl.acc648 = (char *)&g_ctrl + 0x230;
+        else
+            g_ctrl.acc648 = (char *)&g_ctrl + 0x21C;
+    }
+    g_ctrl.accHostPowerStat = 0;
+    g_ctrl.accAuthStat = 0;
+    (*(void (**)(void))g_ctrl.acc648)();
+}
+
+/* Accessory host-power back-end: drop host power if it was taken (vtable slot
+   3) and run the detach entry (vtable slot 1). */
+// Subroutine sub_8B74 - Address 0x00008B74
+static void sub_8b74(void)
+{
+    if (g_ctrl.accHostPowerStat != 0) {
+        (*(void (**)(void))((char *)g_ctrl.acc648 + 12))();
+        g_ctrl.accHostPowerStat = 0;
+    }
+    (*(void (**)(void))((char *)g_ctrl.acc648 + 4))();
+}
+
+/* USB interrupt 58 handler: the controller signalled bus suspend. */
+// Subroutine sub_71B4 - Address 0x000071B4 (intr 58)
+static s32 sub_71b4(void)
+{
+    sceSysregUsbAcquireIntr(1);
+    g_ctrl.unkEC = 32;
+    sub_79c();
+    if (g_ctrl.unkE8 != 512)
+        return -1;
+    if (g_ctrl.unkE4 != 16)
+        return -1;
+    sub_8a68();
+    sceSysregUsbResetDisable();
+    if (sceSysregUsbQueryIntr() & 4)
+        sceSysregUsbAcquireIntr(4);
+    pspSync();
+    sceKernelEnableIntr(57);
+    return -1;
+}
+
+/* USB interrupt 59 handler: the controller signalled bus resume. */
+// Subroutine sub_7254 - Address 0x00007254 (intr 59)
+static s32 sub_7254(void)
+{
+    sceSysregUsbAcquireIntr(2);
+    g_ctrl.unkEC = 16;
+    if (g_ctrl.unkE8 == 512 && g_ctrl.unkE4 == 16) {
+        sub_38bc();
+        sub_8a68();
+        sub_8aa8();
+        if (g_ctrl.unkF0 == 2) {
+            s32 intr = sceKernelCpuSuspendIntr();
+            s32 i;
+
+            sub_22b0();
+            for (i = 0; i <= 9; i++) {
+                UsbEpRing *r = &USB_EPRING(i);
+                r->flags = 0;
+                r->ctx->state = 255;
+                r->r12 = 0;
+            }
+            for (i = 0; i < g_ctrl.totalEndpoints; i++)
+                sub_26d4(i);
+            sceKernelCpuResumeIntr(intr);
+        }
+    }
+    g_ctrl.unkF0 = 1;
+    sub_79c();
+    return -1;
+}
+
+/* Tear down the active configuration for suspend: quiesce the driver tree,
+   zero the controller bookkeeping and reset every endpoint ring. */
+// Subroutine sub_741C - Address 0x0000741C
+static void sub_741c(void)
+{
+    s32 oldF0 = g_ctrl.unkF0;
+    s32 ep;
+
+    if (oldF0 == 4)
+        return;
+    g_ctrl.unkF0 = 4;
+    USB_SAVED_F0 = oldF0;
+    if (oldF0 == 2)
+        sub_22b0();
+    sub_79c();
+    USB_CLEARFIFO_MASK = 0;
+    USB_DMA_BUSY = 0;
+    USB_EP0_PKT = 0;
+    for (ep = 0; ep < g_ctrl.totalEndpoints; ep++) {
+        USB_EPRING(ep).flags = 0;
+        USB_EPRING(ep).r12 = 0;
+        sub_26d4(ep);
+    }
+}
+
+/* EP0 control-request classifier by request type: standard requests go to the
+   descriptor engine (sub_3950), class/vendor requests to the driver dispatch
+   (sub_1b90, result floored at -1), reserved type rejected. */
+// Subroutine sub_1B0C - Address 0x00001B0C
+static s32 sub_1b0c(void)
+{
+    s32 type = g_ctrl.setup.bmRequestType & 0x60;
+
+    if (type == 0x20 || type == 0x40) {         /* class or vendor */
+        s32 r = sub_1b90();
+        return (r >= 0) ? r : -1;
+    }
+    if (type == 0)                              /* standard */
+        return sub_3950(&g_ctrl.setup);
+    return -1;                                  /* reserved */
+}
+
+/* Re-activate the configuration on resume: pick the new device state (re-attach
+   drivers if the pre-suspend state was 2) and re-arm every endpoint. */
+// Subroutine sub_74C4 - Address 0x000074C4
+static void sub_74c4(void)
+{
+    s32 ep;
+
+    if (g_ctrl.unkF0 != 4)
+        return;
+    if (USB_SAVED_F0 == 2)
+        g_ctrl.unkF0 = sub_2234();
+    else
+        g_ctrl.unkF0 = 1;
+    sub_79c();
+    for (ep = 0; ep < g_ctrl.totalEndpoints; ep++)
+        sub_3c10(ep);
+}
+
+/* Unregister the module's system-event handler. */
+// Subroutine sub_7584 - Address 0x00007584
+static void sub_7584(void)
+{
+    sceKernelUnregisterSysEventHandler(&g_ctrl.sysEvent);
+}
+
+/* Stop the interrupt engine: disable and release every USB interrupt, drop the
+   host bus clock, unregister the sysevent handler and detach the accessory. */
+// Subroutine sub_5CB4 - Address 0x00005CB4
+static s32 sub_5cb4(void)
+{
+    if (g_ctrl.unk190 == 0)
+        return 0;
+    sceKernelPowerLock(0);
+    sceKernelDisableIntr(59);
+    sceKernelDisableIntr(58);
+    sub_57fc(0);
+    sub_58d8(0);
+    sub_7584();
+    sceKernelPowerUnlock(0);
+    sceKernelReleaseIntrHandler(56);
+    sceKernelReleaseIntrHandler(57);
+    sceKernelReleaseIntrHandler(59);
+    sceKernelReleaseIntrHandler(58);
+    sceKernelReleaseIntrHandler(26);
+    sub_8b74();
+    return 0;
+}
+
+/* USB interrupt 57 handler: VBUS/connect change. Debounce through a 0.25s alarm
+   on older Tachyon revisions, or handle immediately (sub_51ac) on newer ones. */
+// Subroutine sub_736C - Address 0x0000736C (intr 57)
+static s32 sub_736c(void)
+{
+    sceSysregUsbAcquireIntr(4);
+    if (g_ctrl.unkEC == 16)
+        return -1;
+    /* USB_HW_TAG (@0x47C) is really the connect-debounce alarm delay in us. */
+    if (sceSysregGetTachyonVersion() > 0x4FFFFF)
+        sub_51ac(&USB_EPRING(0));
+    else
+        USB_ALARM_ID = sceKernelSetAlarm(USB_HW_TAG, sub_51ac, &USB_EPRING(0));
+    return -1;
+}
+
+/* USB interrupt 56 handler: controller requested a full reconfigure. */
+// Subroutine sub_73F4 - Address 0x000073F4 (intr 56)
+static s32 sub_73f4(void)
+{
+    sceSysregUsbAcquireIntr(8);
+    sub_74c4();
+    return -1;
+}
+
+/*
+ * Bus-reset handler: once the controller reports a reset, invalidate the speed
+ * selector, quiesce all ten endpoint rings (force each descriptor word's
+ * ownership bits, halt the queue, cancel any pending ring alarm), then program
+ * the controller's global/DMA registers, re-enable the EP0 and reconfigure
+ * interrupts, raise the D+ pull-up and arm the connect poll. Registered as the
+ * connect-debounce alarm handler, so it takes (and ignores) the alarm common.
+ */
+// Subroutine sub_51AC - Address 0x000051AC
+static SceUInt sub_51ac(void *common)
+{
+    s32 i;
+
+    (void)common;
+    if (g_ctrl.unkEC == 16)
+        return 0;
+    g_ctrl.unkE0 = -1;
+    USB_PKT_READY = 0;
+    USB_CLEARFIFO_MASK = 0;
+    USB_DMA_BUSY = 0;
+    USB_EP0_PKT = 0;
+    for (i = 0; i <= 9; i++) {
+        UsbEpRing *r = &USB_EPRING(i);
+
+        *(u32 *)r->r16 |= 0xC0000000u;
+        *(u32 *)r->r16 |= 0x08000000u;
+        *(u32 *)r->r20 |= 0xC0000000u;
+        *(u32 *)r->r20 |= 0x08000000u;
+        r->r24 = 0;
+        r->flags = 0;
+        r->ctx->state = 255;
+        r->r12 = 0;
+        if (r->r32 > 0) {
+            sceKernelCancelAlarm(r->r32);
+            r->r32 = 0;
+        }
+    }
+    {
+        s32 ctrl = (g_ctrl.chargingEnabled == 0) ? 168 : 160;
+
+        if (g_ctrl.hsDevDescBuf == NULL)
+            ctrl |= 1;
+        HW(USB_HW_BASE + 0x400) = ctrl;
+    }
+    HW(USB_HW_x404) = 0x610;
+    HW(USB_HW_BASE + 0x41C) = 0;
+    HW(USB_HW_DMA_ARM) = HW(USB_HW_DMA_ARM);
+    HW(USB_HW_REQ_START) = HW(USB_HW_REQ_START);
+    HW(USB_HW_DMA_FLAG) = -73;
+    HW(USB_HW_DMA_ENABLE) = -1;
+    pspSync();
+    sceKernelEnableIntr(26);
+    if (sceSysregUsbQueryIntr() & 8)
+        sceSysregUsbAcquireIntr(8);
+    pspSync();
+    sceKernelEnableIntr(56);
+    sceSysreg_driver_1561BCD2();   /* inferred: sceSysregUsbDplusPullUp */
+    HW(USB_HW_x404) = 528;
+    if (g_ctrl.hsDevDescBuf == NULL)
+        sub_5ec0(1);
+    USB_ALARM_ID = -1;
+    return 0;
+}
+
+/*
+ * Program one endpoint's hardware from its descriptor: reset the request queue,
+ * record the transfer type / direction / max packet size, and load the TX
+ * (EP_A) or RX (EP_B) register bank accordingly. Isochronous IN endpoints
+ * double-buffer and carry the polling interval in the ring's r28 slot.
+ */
+// Subroutine sub_39C4 - Address 0x000039C4
+static s32 sub_39c4(struct EndpointDescriptor *epDesc)
+{
+    s32 ep     = epDesc->bEndpointAddress & 0xf;
+    s32 dir    = epDesc->bEndpointAddress & 0x80;
+    s32 type   = epDesc->bmAttributes & 3;
+    s32 maxpkt = epDesc->wMaxPacketSize;
+    UsbEpQueue *q    = &USB_REQQ(ep);
+    UsbEpRing  *ring = &USB_EPRING(ep);
+    UsbEpDma   *dma  = &USB_DMACUR(ep);
+
+    sub_26d4(ep);
+    q->active = type;
+    q->state  = dir;
+    q->q12    = maxpkt;
+    q->tail   = NULL;
+    q->head   = NULL;
+    if (dma->descBase != NULL)
+        dma->descBase->buf = dma->d0;
+
+    if (dir == 128) {
+        /* IN endpoint: program the TX register bank. */
+        ring->r4 = (type == 1) ? maxpkt * 2 : maxpkt;   /* iso double-buffers */
+        if (type == 1)
+            ring->r28 = type << (epDesc->bInterval - 1);
+        HW(USB_HW_EP_A(ep))       = type * 16 | 0x102;
+        ring->flags |= 0x8;
+        HW(USB_HW_EP_A(ep) + 8)   = (u32)ring->r4 >> 2;
+        HW(USB_HW_EP_A(ep) + 0xC) = q->q12;
+        HW(USB_HW_EP_A(ep) + 4)   = HW(USB_HW_EP_A(ep) + 4);
+    } else {
+        /* OUT endpoint: program the RX register bank. */
+        ring->r4 = maxpkt;
+        HW(USB_HW_EP_B(ep))       = type * 16 | 0x80;
+        ring->flags &= ~0x8;
+        HW(USB_HW_EP_B(ep) + 0xC) = q->q12;
+        HW(USB_HW_EP_B(ep) + 4)   = HW(USB_HW_EP_B(ep) + 4);
+        pspSync();
+        HW(USB_HW_DMA_ENABLE) &= ~(1u << (ep + 16));
+    }
+    return 0;
+}
+
+/*
+ * Enable the combined configuration in hardware: record the active speed,
+ * program the EP0 register bank from the device descriptor's bMaxPacketSize0,
+ * then walk the serialized configuration tree writing one packed endpoint
+ * descriptor word per endpoint into the controller's descriptor table at
+ * 0xBD800504+, and finally arm the global DMA/endpoint registers.
+ */
+// Subroutine sub_5EC0 - Address 0x00005EC0
+static s32 sub_5ec0(s32 arg)
+{
+    struct UsbConfiguration *cfg;
+    struct ConfigDescriptor *cd;
+    struct UsbInterfaces *ia;
+    struct UsbIfDesc *id;
+    struct EndpointDescriptor *ep;
+    u8 *devDesc;
+    u8 maxp0;
+    s32 ig, hwIdx;
+
+    g_ctrl.unkE0 = arg;
+    if (arg == 2) {
+        cfg = (struct UsbConfiguration *)g_ctrl.unk100;    /* HS combined config */
+        devDesc = (u8 *)g_ctrl.hsDevDescBuf;
+    } else {
+        cfg = (struct UsbConfiguration *)g_ctrl.fsConfigBuf;    /* FS combined config */
+        devDesc = (u8 *)g_ctrl.devDescBuf;
+    }
+
+    if (USB_DMACUR(0).descBase != NULL)
+        USB_DMACUR(0).descBase->buf = USB_DMACUR(0).d0;
+
+    maxp0 = devDesc[7];                                     /* bMaxPacketSize0 */
+    *(s32 *)((char *)USB_REQQ(0).q0 + 8) = 0;
+    HW(USB_HW_BASE + 0x504) = (u32)maxp0 << 19;
+    HW(USB_HW_BASE + 0x000) = 2;
+    *(s32 *)((char *)&g_ctrl + 0x10) = maxp0;
+    HW(USB_HW_BASE + 0x008) = maxp0 >> 2;
+    USB_EP0RING->r4 = maxp0;
+    HW(USB_HW_BASE + 0x00C) = maxp0;
+    USB_EPRING(0).r4 = maxp0;
+    HW(USB_HW_BASE + 0x200) = 0;
+    HW(USB_HW_BASE + 0x20C) = maxp0;
+
+    cd = cfg->confDesc;
+    ia = cfg->interfaces;
+    id = (struct UsbIfDesc *)cfg->infp;
+    ep = cfg->endp;
+    hwIdx = 1;
+    for (ig = 0; ig < cd->bNumInterfaces; ig++) {
+        s32 setting;
+        s32 numSettings = ia->num;
+        for (setting = 0; setting < numSettings; setting++) {
+            s32 e;
+            s32 numEp = id->bNumEndpoints;
+            for (e = 0; e < numEp; e++) {
+                s32 type = ep->bmAttributes & 3;
+                u32 word = (ep->bEndpointAddress & 0xf)
+                         | (((ep->bEndpointAddress >> 7) & 1) << 4)
+                         | ((u32)type << 5)
+                         | 0x80u
+                         | ((u32)ig << 11)
+                         | ((u32)setting << 15)
+                         | ((u32)ep->wMaxPacketSize << 19)
+                         | ((type == 1) ? (1u << 30) : 0u);
+                HW(USB_HW_BASE + 0x504 + hwIdx * 4) = word;
+                hwIdx++;
+                ep++;
+            }
+            id++;
+        }
+        ia++;
+    }
+
+    HW(USB_HW_BASE + 0x004) = HW(USB_HW_BASE + 0x004);
+    HW(USB_HW_BASE + 0x204) = HW(USB_HW_BASE + 0x204);
+    pspSync();
+    HW(USB_HW_DMA_FLAG) = (u32)-92;
+    HW(USB_HW_DMA_ENABLE) = 0xFFFEFFFFu;
+    *USB_DMA_DESC0 &= ~0xC0000000u;
+    *USB_DMA_DESC0 &= ~0x30000000u;
+    HW(USB_HW_BASE + 0x210) = (u32)USB_DMA_DESC0 & 0x1FFFFFFF;
+    HW(USB_HW_x404) |= 0xC;
+    USB_EPRING(0).flags |= 0x8;
+    USB_EP0RING->flags &= ~0x8;
+    HW(USB_HW_BASE + 0x200) |= 0x100;
+    return 0;
+}
+
+/*
+ * Harvest a completed EP0 SETUP packet from the controller's DMA descriptor:
+ * when the descriptor word shows the SETUP-received status (0x80000000) and no
+ * ClearFIFO is pending, copy the 8 setup bytes out of the descriptor into the
+ * control scratch buffer. Always clears the descriptor's ownership/status bits.
+ */
+// Subroutine sub_6148 - Address 0x00006148
+static s32 sub_6148(void)
+{
+    u32 *desc = USB_DMA_DESC0;
+    s32 ret;
+
+    if ((*desc & 0xF0000000) == 0x80000000) {
+        ret = 0;
+        if ((USB_CLEARFIFO_MASK & 1) == 0)
+            sceKernelMemcpy((void *)((char *)&g_ctrl + 0x134), desc + 2, 8);
+        else
+            ret = -1;
+    } else {
+        ret = -1;
+    }
+
+    *USB_DMA_DESC0 &= ~0xC0000000u;
+    *USB_DMA_DESC0 &= ~0x30000000u;
+    return ret;
+}
+
+/*
+ * When the controller is idle (no DMA busy and no pending EP0 packet), re-arm
+ * the RX side of every OUT endpoint whose ring is flagged ready (flags bit3) by
+ * setting the EP_B kick bit; EP0 is handled first, then endpoints 1..N-1.
+ */
+// Subroutine sub_6530 - Address 0x00006530
+static void sub_6530(void)
+{
+    s32 busy = (USB_DMA_BUSY | USB_EP0_PKT) & 0xffff;
+    s32 ep;
+
+    if (busy == 0) {
+        if ((USB_EPRING(0).flags >> 3) & 1)
+            HW(USB_HW_EP_B(0)) |= 0x100;
+    }
+    for (ep = 1; ep < g_ctrl.totalEndpoints; ep++) {
+        if (((USB_EPRING(ep).flags >> 3) & 1)
+                && USB_REQQ(ep).state != 128
+                && busy == 0)
+            HW(USB_HW_EP_B(ep)) |= 0x100;
+    }
+}
+
+/*
+ * Arm one DMA descriptor for a ring: pull the pending request from the queue
+ * context, compute this chunk's length (min of the remaining bytes and the
+ * per-transfer max), fill the controller's descriptor word (ownership bit27,
+ * length, and for isochronous transfers the next frame number), publish the
+ * buffer address, then hand the descriptor's physical address to the endpoint's
+ * TX register bank and kick it. Returns the chunk length, or -1 if nothing to do.
+ */
+// Subroutine sub_65F8 - Address 0x000065F8
+static s32 sub_65f8(UsbEpRing *ring)
+{
+    UsbEpQueue *ctx = ring->ctx;
+    char *req  = (char *)ctx->q0;
+    char *xfer = (char *)ctx->head;
+    volatile u32 *desc = (volatile u32 *)ring->r16;
+    s32 maxChunk = ctx->q12;
+    s32 ep = *(s32 *)(req + 4);
+    s32 offset, total, rem, len;
+    char *bufp;
+
+    if (xfer == NULL)
+        return -1;
+    if ((ring->flags >> 10) & 1)
+        return -1;
+    ring->flags = (ring->flags | 0x400) & ~0x2;
+
+    offset = *(s32 *)(xfer + 20);
+    total  = *(s32 *)(xfer + 8);
+    rem = total - offset;
+    len = (maxChunk < rem) ? maxChunk : rem;
+    bufp = *(char **)(xfer + 36) + offset;
+
+    if (len == 0 && *(s32 *)(xfer + 12) != 1)
+        return 0;
+
+    *desc = (*desc & ~0xF0000000u) | 0x08000000u;
+    *(volatile u16 *)desc = (u16)len;
+    if (ctx->active == 1) {                         /* isochronous: stamp the frame */
+        u32 status = HW(USB_HW_STATUS);
+        s32 interval = ring->r28;
+        u32 fnum = ((((status >> 18) & 0x7FF) + 1) | (u32)(interval - 1)) & 0x7FF;
+        *desc = (*desc & ~(0x7FFu << 16)) | (fnum << 16);
+    }
+    *(volatile u32 *)((char *)desc + 8) = (u32)bufp;
+    (void)*(volatile u32 *)((char *)desc + 8);
+    if (len == 0)
+        ring->flags |= 0x2;
+    HW(USB_HW_EP_A(ep) + 0x14) = (u32)desc & 0x1FFFFFFF;
+    pspSync();
+    HW(USB_HW_EP_A(ep)) |= 0x8;
+    return len;
+}
+
+/*
+ * Service a completed DMA descriptor on a ring. Accounts the bytes transferred,
+ * marks the descriptor consumed, then either re-arms the next chunk (more data
+ * or a terminating zero-length packet), unwinds a halted/cancelled endpoint, or
+ * reports the whole request complete (and re-primes EP0 RX). Returns 0 on a
+ * handled completion, -1 when the descriptor was not ready.
+ */
+// Subroutine sub_671C - Address 0x0000671C
+static s32 sub_671c(UsbEpRing *ring)
+{
+    UsbEpQueue *ctx = ring->ctx;
+    s32 flags = ring->flags;
+    volatile u32 *desc = (volatile u32 *)ring->r16;
+    char *req  = (char *)ctx->q0;
+    char *xfer = (char *)ctx->head;
+    s32 ep = *(s32 *)(req + 4);
+    u32 word, status;
+    s32 f, total, off;
+
+    if (xfer == NULL)
+        return -1;
+    ring->flags = flags & ~0x400;           /* no longer in flight */
+
+    word = *desc;
+    status = word & 0xF0000000;
+    if (status == 0x40000000)
+        return -1;                          /* still owned by the controller */
+    if (status == 0x80000000) {
+        if ((flags & 0x300) == 0)
+            *(s32 *)(xfer + 20) += (u16)*desc;   /* advance by bytes received */
+    }
+    *desc = word | 0xC0000000u;             /* mark consumed */
+
+    f = ring->flags;
+    if (f & 0xc0) {
+        if ((f >> 9) & 1)
+            sub_26d4(ep);
+        if ((ring->flags >> 6) & 1)
+            sub_3c10(ep);
+        else
+            sub_3e34(ep);
+        return 0;
+    }
+    if ((f >> 9) & 1) {
+        sub_26d4(ep);
+        return 0;
+    }
+    if ((f >> 8) & 1) {
+        sceUsbbdReqCancel((struct UsbdDeviceReq *)xfer);
+        return 0;
+    }
+
+    total = *(s32 *)(xfer + 8);
+    off   = *(s32 *)(xfer + 20);
+    if ((u32)total < (u32)off)
+        goto done;
+    if (total != off) {
+        sub_65f8(ring);                     /* more data to transfer */
+        return 0;
+    }
+    /* whole buffer sent: append a terminating zero-length packet when the size
+       is an exact multiple of the max packet and the request asked for one. */
+    if ((total % ctx->q12) == 0 && *(s32 *)(xfer + 12) != 0 && ((f >> 1) & 1) == 0) {
+        sub_65f8(ring);
+        return 0;
+    }
+
+done:
+    if (ep != 0) {
+        sub_27f4(ctx, 0);
+        return 0;
+    }
+    if (USB_DMA_BUSY != 0 || USB_EP0_PKT != 0)
+        return 0;
+    USB_EPRING(0).flags |= 0x8;
+    HW(USB_HW_EP_B(0)) |= 0x100;
+    return 0;
+}
+
+/*
+ * Bus state-change sweep, driven by the controller-active bit (STATUS 0x8000).
+ * When the bus comes active it finishes any EP0 control phase, re-arms the live
+ * descriptors, and completes pending requests; when the bus drops it tears down
+ * each endpoint's in-flight descriptor and completes its request. Each endpoint
+ * whose ring still owns a descriptor is finalized (ownership bits -> 3) and its
+ * request handed to the detach (sub_4328) or normal (sub_40b8) completion path.
+ */
+// Subroutine sub_61E8 - Address 0x000061E8
+static void sub_61e8(void)
+{
+    s32 ep;
+
+    if ((HW(USB_HW_STATUS) & 0x8000) != 0) {
+        /* --- bus active --- */
+        s32 pkt = USB_EP0_PKT;
+        USB_CLEARFIFO_MASK = 0;
+        USB_DMA_BUSY = 0;
+        if (pkt != 0) {
+            HW(USB_HW_GLOBAL) |= 0x100;
+            if (pkt == 1) {
+                HW(USB_HW_REQ_START) = 1;
+                pspSync();
+                HW(USB_HW_DMA_ENABLE) &= ~0x1u;
+            }
+            USB_EP0_PKT = 0;
+            USB_EP0RING->flags |= 0x8;
+        }
+
+        for (ep = 0; ep < g_ctrl.totalEndpoints; ep++) {
+            UsbEpRing *r = &USB_EPRING(ep);
+            UsbEpRing *rr;
+            UsbEpQueue *c2;
+            s32 fl = r->flags;
+            char *xfer;
+
+            if ((fl & 0xc0) == 0)
+                continue;
+
+            if (r->ctx->state != 128) {        /* finalize the live OUT descriptor */
+                u32 *d;
+                s32 sel;
+                if ((fl >> 7) & 1)
+                    HW(USB_HW_EP_B(ep)) |= 0x1;
+                sel = r->r24;
+                d = (u32 *)*(s32 *)((char *)r + 16 + sel * 4);
+                *d |= 0xC0000000u;
+                r->flags &= ~0x400;
+            }
+
+            if (ep == 0) {
+                r->flags &= ~0xC0;
+                rr = USB_EP0RING;
+            } else {
+                rr = r;
+            }
+            c2 = rr->ctx;
+            if (c2->state != 0) {
+                HW(USB_HW_EP_A(ep)) |= 0x2;
+                if ((rr->flags >> 7) & 1)
+                    HW(USB_HW_EP_A(ep)) |= 0x1;
+            }
+            rr->flags &= ~0xC0;
+            xfer = (char *)c2->head;
+            if (xfer != NULL) {
+                if (*(s32 *)(xfer + 24) == 2)
+                    sub_4328(ep);
+                else
+                    sub_40b8(ep);
+            }
+        }
+    } else {
+        /* --- bus inactive (disconnect / suspend) --- */
+        for (ep = 0; ep < g_ctrl.totalEndpoints; ep++) {
+            UsbEpRing *r = &USB_EPRING(ep);
+            UsbEpRing *rr;
+            UsbEpQueue *c;
+            s32 n, sel;
+            u32 *d;
+            char *xfer;
+
+            if (((r->flags >> 6) & 1) == 0)
+                continue;
+            n = r->r12 - 1;
+            r->r12 = n;
+            if (n != 0)
+                continue;
+
+            USB_CLEARFIFO_MASK &= ~(1 << ep);
+            sel = r->r24;
+            d = (u32 *)*(s32 *)((char *)r + 16 + sel * 4);
+            *d |= 0xC0000000u;
+            r->flags &= ~0x400;
+            if (ep == 0) {
+                r->flags &= ~0x40;
+                rr = USB_EP0RING;
+            } else {
+                rr = r;
+            }
+            c = rr->ctx;
+            if (c->state == 255)
+                HW(USB_HW_EP_A(ep)) |= 0x2;
+            rr->flags &= ~0x40;
+            xfer = (char *)c->head;
+            if (xfer != NULL) {
+                if (*(s32 *)(xfer + 24) == 2)
+                    sub_4328(ep);
+                else
+                    sub_40b8(ep);
+            }
+        }
+    }
+}
+
+/*
+ * Service a DMA transfer completion on one ring (the double-buffered TX/RX
+ * engine). If the live descriptor is not yet owned by software, try to re-arm
+ * from the partner buffer. Otherwise mark the descriptor consumed, harvest the
+ * transferred byte count, and advance the request: re-arm the next chunk, emit a
+ * terminating short/zero packet, or report the whole request complete (handing
+ * EP0 back to the control-setup path). Halt, cancel and error states unwind the
+ * endpoint via the matching helper. Returns 0 when handled, -1 when not ready.
+ */
+// Subroutine sub_6900 - Address 0x00006900
+static s32 sub_6900(UsbEpRing *ring)
+{
+    UsbEpQueue *ctx = ring->ctx;
+    s32 flags = ring->flags;
+    s32 sel = ring->r24;
+    char *req = (char *)ctx->q0;
+    volatile u32 *desc = (volatile u32 *)*(s32 *)((char *)ring + 16 + sel * 4);
+    s32 ep = *(s32 *)(req + 4);
+    char *xfer = (char *)ctx->head;
+    u32 word, status;
+    s32 v1len;
+
+    ring->flags = flags & ~0x400;
+    word = *desc;
+    status = word >> 30;
+
+    if (status != 2) {
+        /* live descriptor not complete: re-arm from the partner slot */
+        volatile u32 *other =
+            (volatile u32 *)*(s32 *)((char *)ring + (sel ? 16 : 20));
+        if ((*other >> 30) != 2)
+            return -1;
+        if (status != 0)
+            return 0;
+        *desc &= ~0xF0000000u;
+        *(volatile u16 *)desc = 0;
+        *desc |= 0x08000000u;
+        (void)*desc;
+        HW(USB_HW_EP_A(ep) + 0x14) = (u32)desc & 0x1FFFFFFF;
+        ring->flags |= 0x400;
+        return 0;
+    }
+
+    /* live descriptor complete (status == 2). */
+    if (((word >> 28) & 3) != 0) {
+        /* error / stall status in the descriptor */
+        s32 b2829 = (word >> 28) & 3;
+        if (b2829 == 1 && (word & 0xc0) != 0) {
+            *desc = word | 0xC8000000u;
+            return 0;
+        }
+        if (b2829 == 1 && xfer == NULL) {
+            /* no request: quiesce the endpoint and let sub_4a88 reclaim it */
+            ring->flags = flags & ~0x408;
+            HW(USB_HW_EP_B(ep)) |= 0x80;
+            if ((u32)ctx->active == 0xC0000000u) {
+                sub_4a88(ring, 1);
+            } else {
+                ring->flags |= 0x10;
+                sub_4a88(ring, 0);
+            }
+            return 0;
+        }
+        *desc = word | 0xC0000000u;
+        v1len = ctx->q12;
+        goto complete;
+    }
+
+    *desc = word | 0xC0000000u;         /* mark consumed */
+
+    if ((((USB_CLEARFIFO_MASK | USB_DMA_BUSY) & 0xffff) >> ep) & 1) {
+        sub_4a88(ring, 1);              /* this endpoint is busy: defer */
+        return 0;
+    }
+
+    flags = ring->flags;
+    if (flags & 0xc0) {
+        if ((flags >> 9) & 1)
+            sub_26d4(ep);
+        if ((ring->flags >> 6) & 1)
+            sub_3c10(ep);
+        else
+            sub_3e34(ep);
+        return 0;
+    }
+
+    if ((flags >> 4) & 1) {
+        /* harvest the completed byte count into the endpoint's DMA ring */
+        UsbEpDma *dma = &USB_DMACUR(ep);
+        s32 produced = dma->produced;
+        UsbDmaCompDesc *cd = &dma->descBase[produced];
+        cd->len = (u16)*desc;
+        dma->produced = produced + 1;
+        if (produced + 1 < 16)
+            cd[1].buf = (void *)((char *)cd->buf + ((cd->len - 1) | 3) + 1);
+
+        if (xfer == NULL)
+            return 0;
+        flags = ring->flags;
+        if ((flags >> 9) & 1) {
+            sub_26d4(ep);
+            return 0;
+        }
+        if ((flags >> 8) & 1) {
+            sceUsbbdReqCancel((struct UsbdDeviceReq *)xfer);
+            return 0;
+        }
+        if (sub_4480(ep) == 0)
+            return 0;
+        sub_4328(ep);
+        return 0;
+    }
+
+    /* flags bit4 clear */
+    if (ep == 0 && ((flags >> 2) & 1)) {
+        sub_27f4(ctx, 0);
+        ring->flags &= ~0x4;
+        return 0;
+    }
+    v1len = (u16)*desc;
+    if ((flags & 0x300) == 0) {
+        if (xfer == NULL)
+            return -1;
+        *(s32 *)(xfer + 20) += v1len;
+    }
+
+complete:
+    flags = ring->flags;
+    if ((flags >> 9) & 1) {
+        sub_26d4(ep);
+        return 0;
+    }
+    if ((flags >> 8) & 1) {
+        sceUsbbdReqCancel((struct UsbdDeviceReq *)xfer);
+        return 0;
+    }
+    if ((u32)v1len < (u32)ctx->q12) {
+        sub_27f4(ctx, 0);              /* short packet: request complete */
+    } else {
+        s32 total = *(s32 *)(xfer + 8);
+        s32 off   = *(s32 *)(xfer + 20);
+        if ((u32)total < (u32)off) {
+            sub_27f4(ctx, 0);
+        } else if (total != off) {
+            sub_4930(ring);           /* more data to transfer */
+            return 0;
+        } else if (*(s32 *)(xfer + 12) != 0) {
+            sub_4930(ring);           /* terminating zero-length packet */
+            return 0;
+        } else {
+            sub_27f4(ctx, 0);
+        }
+    }
+
+    if (ep != 0)
+        return 0;
+    /* EP0: hand control back to the setup-receive path */
+    ring->flags |= 0x8;
+    HW(USB_HW_GLOBAL) |= 0x100;
+    if ((HW(USB_HW_GLOBAL) & 0x40) == 0)
+        return 0;
+    sub_405c();
+    USB_EP0_PKT = 2;
+    return 0;
+}
+
+/*
+ * SET_INTERFACE handler for one interface group. Tears the group's current
+ * alternate setting down (unless altSetting is negative) and brings altSetting
+ * up, walking the interface-descriptor groups of confDesc to find the one whose
+ * bInterfaceNumber matches interfaceNum. The current alternate setting is stored
+ * in the group's infp[1] slot, repurposed at runtime as an integer.
+ */
+static s32 sub_1e5c(s32 interfaceNum, s32 altSetting,
+                    struct ConfigDescriptor *confDesc)
+{
+    s32 numGroups = confDesc->bNumInterfaces;
+    struct UsbInterfaces *grp;
+    s32 g;
+
+    if (numGroups == 0)
+        return -1;
+
+    grp = confDesc->interfaces;
+    g = 0;
+    for (;;) {
+        struct UsbIfDesc *base = (struct UsbIfDesc *)grp->infp[0];
+        if (base->bInterfaceNumber == interfaceNum) {
+            s32 numSettings = grp->num;
+            s32 alt = altSetting;
+            struct UsbIfDesc *id;
+            s32 i;
+
+            if (alt >= 0) {
+                /* tear the current alternate setting down */
+                id = base;
+                for (i = 0; i < numSettings;
+                     i++, id = (struct UsbIfDesc *)((char *)id + 24)) {
+                    if (id->bAlternateSetting == *(s32 *)&grp->infp[1]) {
+                        struct EndpointDescriptor *ep = id->endpoints;
+                        s32 e;
+                        for (e = 0; e < id->bNumEndpoints;
+                             e++, ep = (struct EndpointDescriptor *)((char *)ep + 16)) {
+                            s32 epnum = ep->bEndpointAddress & 0xf;
+                            sub_5dd4(epnum);
+                            sub_26d4(epnum);
+                            sub_3c10(epnum);
+                        }
+                        break;
+                    }
+                }
+                base = (struct UsbIfDesc *)grp->infp[0];
+                numSettings = grp->num;
+            } else {
+                alt = 0;
+            }
+
+            /* bring the requested alternate setting up */
+            id = base;
+            for (i = 0; i < numSettings;
+                 i++, id = (struct UsbIfDesc *)((char *)id + 24)) {
+                if (id->bAlternateSetting == alt) {
+                    struct EndpointDescriptor *ep = id->endpoints;
+                    s32 e;
+                    *(s32 *)&grp->infp[1] = alt;
+                    for (e = 0; e < id->bNumEndpoints;
+                         e++, ep = (struct EndpointDescriptor *)((char *)ep + 16)) {
+                        if (sub_39c4(ep) < 0)
+                            return -1;
+                    }
+                    return 0;
+                }
+            }
+            /* no matching alternate setting in this group; keep scanning */
+        }
+        g++;
+        if (g >= (numGroups & 0xff))
+            return -1;
+        grp++;
+    }
+}
+
+/* Reset every interface of confDesc to alternate setting 0 (altSetting < 0). */
+static s32 sub_302c(struct ConfigDescriptor *confDesc)
+{
+    s32 count = confDesc->bNumInterfaces;
+    s32 i;
+
+    for (i = 0; i < count; i++) {
+        if (sub_1e5c(i, -1, confDesc) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+/*
+ * TX-bank (EP_A) descriptor-completion worker. Services the status bits of the
+ * endpoint's EP_A control word: NAK (0x200), stall (0x80), forced disconnect
+ * (0x400) or ordinary completion (0x40), then cancels any pending watchdog
+ * alarm. ep 0 uses the dedicated EP0 harvest ring.
+ */
+static s32 sub_5394(s32 ep)
+{
+    volatile u32 *regA4 = (volatile u32 *)(USB_HW_EP_A(ep) + 4);
+    u32 st = *regA4;
+    u32 base = st & ~0x6c0u;
+    UsbEpRing *ring = (ep == 0) ? USB_EP0RING : &USB_EPRING(ep);
+
+    if (st & 0x6c0) {
+        if (st & 0x200)
+            *regA4 = base | 0x200;
+        if (st & 0x80)
+            *regA4 = base | 0x80;
+        if (st & 0x400) {
+            *regA4 = base | 0x400;
+            sub_671c(ring);
+            *regA4 = base | 0x40;
+        } else if (st & 0x40) {
+            if (ring->ctx->active != 1)
+                sub_65f8(ring);
+            *regA4 = base | 0x40;
+        }
+    }
+    if (ring->r32 > 0) {
+        sceKernelCancelAlarm(ring->r32);
+        ring->r32 = 0;
+    }
+    return 0;
+}
+
+/*
+ * RX-bank (EP_B) descriptor-completion worker. Handles the SETUP token (0x10)
+ * and the data/OUT completion (0x20) for the endpoint; for EP0 it also advances
+ * the control-transfer state machine (fetch the next setup packet, kick a status
+ * stage, or queue a data stage). Cancels the endpoint's watchdog alarm on exit.
+ */
+static s32 sub_54dc(s32 ep)
+{
+    volatile u32 *regB4 = (volatile u32 *)(USB_HW_EP_B(ep) + 4);
+    u32 st = *regB4;
+    u32 base = st & ~0x2b0u;
+    UsbEpRing *r0  = &USB_EPRING(0);
+    UsbEpRing *re0 = USB_EP0RING;
+    UsbEpRing *rep = &USB_EPRING(ep);
+
+    if ((st & 0x2b0) == 0)
+        goto cleanup;
+    if (st & 0x200)
+        *regB4 = base | 0x200;
+    if (st & 0x80)
+        *regB4 = base | 0x80;
+    if (st & 0x10) {
+        *regB4 = base | 0x10;
+    rearm:
+        sub_6900(rep);
+        if (((USB_CLEARFIFO_MASK | USB_DMA_BUSY | USB_EP0_PKT) & 0xffff) != 0)
+            sub_61e8();
+    }
+    if ((st & 0x20) == 0)
+        goto cleanup;
+    if ((*USB_DMA_DESC0 >> 30) != 2) {
+        s32 sel = rep->r24;
+        volatile u32 *adesc = (volatile u32 *)((u32 **)&rep->r16)[sel];
+        if ((*adesc >> 30) == 2)
+            goto rearm;
+        st &= ~0x20u;
+    }
+    /* EP0 data/OUT completion */
+    *regB4 = base | 0x20;
+    sub_26d4(ep);
+    USB_EP0_PKT = 0;
+    HW(USB_HW_EP_A(ep)) |= 2;
+    USB_DMACUR(ep).produced = 0;
+    USB_DMACUR(ep).consumed = 0;
+    r0->flags &= ~0x5;
+    re0->flags &= ~0x1;
+    {
+        u32 f0 = (u32)r0->flags;
+        if ((f0 & 0xc0) == 0x80) {
+            USB_DMA_BUSY &= ~(1 << ep);
+            r0->flags = (s32)(f0 & ~0x80u);
+            re0->flags &= ~0x80;
+        }
+        if (sub_6148() < 0)
+            goto drain;
+        if (sub_1b0c() < 0) {
+            sub_3e34(ep);
+            goto drain;
+        }
+        if (g_ctrl.setup.wLength != 0) {
+            if ((s8)g_ctrl.setup.bmRequestType < 0) {
+                r0->flags |= 0x4;
+                sub_4930(r0);
+            }
+            goto drain;
+        }
+        re0->flags |= 0x8;
+        HW(USB_HW_EP_A(ep)) |= 0x100;
+        if (HW(USB_HW_EP_A(ep)) & 0x40) {
+            sub_405c();
+            USB_EP0_PKT = 2;
+        }
+    drain:
+        if (((USB_CLEARFIFO_MASK | USB_DMA_BUSY | USB_EP0_PKT) & 0xffff) != 0)
+            sub_61e8();
+        r0->flags |= 0x8;
+    }
+cleanup:
+    if (rep->r32 > 0) {
+        sceKernelCancelAlarm(rep->r32);
+        rep->r32 = 0;
+    }
+    return 0;
+}
+
+/*
+ * Watchdog alarm for a TX-bank (EP_A) transfer that the controller never
+ * finished. Re-checks the endpoint's completion bits and descriptor ownership:
+ * reschedules (500us) while the transfer is still in flight, or forces the
+ * descriptor to be harvested once it has drained.
+ */
+static SceUInt sub_4fec(void *arg)
+{
+    UsbEpRing *ring = (UsbEpRing *)arg;
+    UsbEpQueue *ctx = ring->ctx;
+    s32 ep = *(s32 *)((char *)ctx->q0 + 4);
+
+    if ((HW(USB_HW_EP_A(ep) + 4) & 0x680) == 0) {
+        ring->r32 = 0;
+        return 0;
+    }
+    if ((*(volatile u32 *)ring->r16 >> 30) != 2)
+        return 500;
+    if (HW(USB_HW_EP_A(ep)) & 8)
+        return 500;
+    if ((HW(USB_HW_REQ_START) >> ep) & 1)
+        return 0;
+    sub_5394(ep);
+    ring->r32 = 0;
+    return 0;
+}
+
+/*
+ * Watchdog alarm for an RX-bank (EP_B) transfer. Mirrors sub_4fec but works on
+ * the double-buffered descriptor pair (selected by ring->r24) and on the EP_B
+ * status bits, and completes the transfer through sub_54dc when it has drained.
+ */
+static SceUInt sub_5094(void *arg)
+{
+    UsbEpRing *ring = (UsbEpRing *)arg;
+    UsbEpQueue *ctx = ring->ctx;
+    s32 ep = *(s32 *)((char *)ctx->q0 + 4);
+    u32 x404;
+    s32 sel;
+
+    if ((HW(USB_HW_EP_B(ep) + 4) & 0x2b0) == 0) {
+        ring->r32 = 0;
+        return 0;
+    }
+    x404 = HW(USB_HW_x404);
+    sel = ring->r24;
+    if ((*(volatile u32 *)((u32 **)&ring->r16)[sel] >> 30) != 2) {
+        if (!(ep == 0 && (*USB_DMA_DESC0 >> 30) == 2)) {
+            if ((*(volatile u32 *)((u32 **)&ring->r16)[sel ? 0 : 1] >> 30) != 2)
+                return 500;
+        }
+    }
+    if (x404 & 4)
+        return 500;
+    if ((HW(USB_HW_REQ_START) >> (ep + 16)) & 1)
+        return 0;
+    ring->r32 = 0;
+    sub_54dc(ep);
+    HW(USB_HW_x404) |= 4;
+    pspSync();
+    sub_6530();
+    return 0;
+}
+
+/*
+ * DMA descriptor watchdog, run from the main ISR whenever the controller's
+ * interrupt-status register reads back zero (a completion the hardware did not
+ * raise an interrupt for). Walks the active endpoints in three passes keyed off
+ * the pending request mask (REQ_START, 0x414) and the DMA-enable mask
+ * (DMA_ENABLE, 0x418), harvesting finished descriptors through sub_5394 /
+ * sub_54dc and arming a per-endpoint retry alarm for the rest.
+ */
+static void sub_4b60(void)
+{
+    u32 s3 = HW(USB_HW_REQ_START);
+    u32 s7 = HW(USB_HW_DMA_ENABLE);
+    u32 s6high;
+    s32 intr;
+    s32 ep;
+
+    if (s3 == 0)
+        return;
+    intr = sceKernelCpuSuspendIntr();
+    HW(USB_HW_REQ_START) = s3;
+
+    /* pass 1: endpoints flagged in the low REQ_START bits (TX bank) */
+    for (ep = 0; ep < g_ctrl.totalEndpoints; ep++) {
+        u32 regA4 = HW(USB_HW_EP_A(ep) + 4);
+        UsbEpRing *ring = (ep != 0) ? &USB_EPRING(ep) : USB_EP0RING;
+        if (s3 & (1u << ep)) {
+            s32 owner;
+            if (regA4 & 0x40) {
+                sub_5394(ep);
+                continue;
+            }
+            if ((regA4 & 0x680) == 0)
+                continue;
+            owner = (s32)(*(volatile u32 *)ring->r16 >> 30);
+            if (owner == 2) {
+                sub_5394(ep);
+                continue;
+            }
+            if (HW(USB_HW_EP_A(ep)) & 8)
+                continue;
+            if (owner == 1) {
+                sceDdrFlush(1);
+                if ((*(volatile u32 *)ring->r16 >> 30) == 2)
+                    sub_5394(ep);
+            }
+        } else {
+            u32 regA;
+            if (s7 & (1u << ep))
+                continue;
+            regA = HW(USB_HW_EP_A(ep));
+            if ((regA4 & 0x680) == 0)
+                continue;
+            if ((*(volatile u32 *)ring->r16 >> 30) != 2 || (regA & 8)) {
+                ring->r32 = sceKernelSetAlarm(500, sub_4fec, ring);
+                continue;
+            }
+            if ((HW(USB_HW_REQ_START) >> ep) & 1)
+                continue;
+            sub_5394(ep);
+        }
+    }
+
+    s6high = s3 & 0xffff0000u;
+    if (s6high) {
+        /* pass 2: endpoints flagged in the high REQ_START bits */
+        for (ep = 0; ep < g_ctrl.totalEndpoints; ep++) {
+            UsbEpRing *ring = &USB_EPRING(ep);
+            s32 sel;
+            if ((s3 & (1u << (ep + 16))) == 0)
+                continue;
+            sel = ring->r24;
+            if ((*(volatile u32 *)((u32 **)&ring->r16)[sel] >> 30) == 2) {
+                sub_54dc(ep);
+                continue;
+            }
+            if (ep == 0 && (*USB_DMA_DESC0 >> 30) == 2) {
+                sub_54dc(ep);
+                continue;
+            }
+            if ((*(volatile u32 *)((u32 **)&ring->r16)[sel ? 0 : 1] >> 30) == 2) {
+                sub_54dc(ep);
+                continue;
+            }
+            if (HW(USB_HW_x404) & 4)
+                continue;
+            sceDdrFlush(1);
+            if ((*(volatile u32 *)ring->r16 >> 30) == 2) {
+                sub_54dc(ep);
+                continue;
+            }
+            if (ep == 0 && (*USB_DMA_DESC0 >> 30) == 2) {
+                sub_54dc(ep);
+                continue;
+            }
+            if ((*(volatile u32 *)ring->r20 >> 30) == 2)
+                sub_54dc(ep);
+        }
+    } else {
+        /* pass 3: endpoints not yet enabled in DMA_ENABLE (RX bank) */
+        for (ep = 0; ep < g_ctrl.totalEndpoints; ep++) {
+            u32 regB4, x404;
+            UsbEpRing *ring;
+            s32 sel;
+            if (s7 & (1u << (ep + 16)))
+                continue;
+            regB4 = HW(USB_HW_EP_B(ep) + 4);
+            x404 = HW(USB_HW_x404);
+            if ((regB4 & 0x2b0) == 0)
+                continue;
+            ring = &USB_EPRING(ep);
+            sel = ring->r24;
+            if ((*(volatile u32 *)((u32 **)&ring->r16)[sel] >> 30) != 2) {
+                if (!(ep == 0 && (*USB_DMA_DESC0 >> 30) == 2)) {
+                    if ((*(volatile u32 *)((u32 **)&ring->r16)[sel ? 0 : 1] >> 30) != 2) {
+                        ring->r32 = sceKernelSetAlarm(500, sub_5094, ring);
+                        continue;
+                    }
+                }
+            }
+            if (x404 & 4) {
+                ring->r32 = sceKernelSetAlarm(500, sub_5094, ring);
+                continue;
+            }
+            if ((HW(USB_HW_REQ_START) >> ep) & 1)
+                continue;
+            sub_54dc(ep);
+            s3 |= (1u << ep);
+        }
+    }
+
+    sceKernelCpuResumeIntr(intr);
+    if (s6high) {
+        HW(USB_HW_x404) |= 4;
+        pspSync();
+        sub_6530();
+    }
+}
+
+/*
+ * Bring the USB interrupt engine up: register the five controller interrupt
+ * handlers, enable the hardware, and latch the current connection state. Called
+ * from the resume path when the module is leaving its suspended state.
+ */
+static s32 sub_5a98(void)
+{
+    UsbEpRing *common = &USB_EPRING(0);
+    s32 err;
+    s32 q;
+
+    if (g_ctrl.unk190 == 0)
+        return 0;
+    sub_89cc();
+
+    err = sceKernelRegisterIntrHandler(26, 2, (void *)sub_6cf0, common, NULL);
+    if (err < 0)
+        goto f26;
+    err = sceKernelRegisterIntrHandler(58, 2, (void *)sub_71b4, common, NULL);
+    if (err < 0)
+        goto f58;
+    err = sceKernelRegisterIntrHandler(59, 2, (void *)sub_7254, common, NULL);
+    if (err < 0)
+        goto f59;
+    err = sceKernelRegisterIntrHandler(57, 2, (void *)sub_736c, common, NULL);
+    if (err < 0)
+        goto f57;
+    err = sceKernelRegisterIntrHandler(56, 2, (void *)sub_73f4, common, NULL);
+    if (err < 0)
+        goto f56;
+
+    q = sceSysregUsbQueryIntr();
+    if (q & 1)
+        sceSysregUsbAcquireIntr(1);
+    if (q & 2)
+        sceSysregUsbAcquireIntr(2);
+
+    pspSync();
+    sceKernelPowerLock(0);
+    err = sub_7564();
+    if (err < 0)
+        goto f7564;
+
+    {
+        s32 i = sceKernelCpuSuspendIntr();
+        HW(0xBC000050) |= 0x20000;
+        sceKernelCpuResumeIntr(i);
+    }
+    sub_57fc(1);
+    sceSysregUsbAcquireIntr(sceSysregUsbQueryIntr());
+    pspSync();
+    g_ctrl.unkE4 = 16;
+    if (sceSysregUsbGetConnectStatus() != 0)
+        g_ctrl.unkEC = 32;
+    sub_79c();
+    sceKernelEnableIntr(58);
+    sceKernelEnableIntr(59);
+    sceKernelPowerUnlock(0);
+    return 0;
+
+f7564:
+    sceKernelPowerUnlock(0);
+    sceKernelReleaseIntrHandler(56);
+f56:
+    sceKernelReleaseIntrHandler(57);
+f57:
+    sceKernelReleaseIntrHandler(59);
+f59:
+    sceKernelReleaseIntrHandler(58);
+f58:
+    sceKernelReleaseIntrHandler(26);
+f26:
+    return err;
+}
+
+/*
+ * USB controller interrupt handler (interrupt 26). Reads the interrupt-status
+ * register (0x40C) and dispatches each pending event in hardware priority order:
+ * bus reset (0x8), speed/enumeration (0x40), DMA completion (0x20), host resume
+ * (0x4), host suspend (0x10), SET_INTERFACE (0x2) and attach/detach (0x1); each
+ * is acknowledged back into the same register. Returns -1 (not handled) so the
+ * kernel runs the lower-priority sub-handlers too.
+ */
+static s32 sub_6cf0(void)
+{
+    u32 st = HW(USB_HW_DMA_ARM);
+    s32 intr;
+    s32 i;
+
+    if (st == 0) {
+        sub_4b60();
+        return -1;
+    }
+    intr = sceKernelCpuSuspendIntr();
+
+    if (st & 0x8) {                 /* bus reset */
+        if (g_ctrl.unkF0 == 2) {
+            sub_22b0();
+            for (i = 0; i < g_ctrl.totalEndpoints; i++)
+                sub_30d8(i);
+            g_ctrl.unkF0 = 1;
+            sub_79c();
+        } else {
+            sub_30d8(0);
+        }
+        for (i = 0; i < 10; i++) {
+            USB_EPRING(i).flags = 0;
+            USB_EPRING(i).ctx->state = 255;
+            USB_EPRING(i).r12 = 0;
+        }
+        USB_EP0_PKT = 0;
+        USB_PKT_READY = 0;
+        USB_CLEARFIFO_MASK = 0;
+        USB_DMA_BUSY = 0;
+        for (i = 0; i < g_ctrl.totalEndpoints; i++)
+            sub_3c10(i);
+        if (g_ctrl.hsDevDescBuf != NULL)
+            HW(USB_HW_DMA_FLAG) = (u32)-73;
+        else
+            sub_5ec0(1);
+        HW(USB_HW_DMA_ARM) = 0x8;
+    }
+
+    if (st & 0x40) {                /* speed / enumeration */
+        s32 speed;
+        HW(USB_HW_DMA_ARM) = 0x40;
+        speed = (HW(USB_HW_STATUS) & 0x6000) ? 1 : 2;
+        if (g_ctrl.unkE0 == speed)
+            HW(USB_HW_DMA_FLAG) = (u32)-92;
+        else
+            sub_5ec0(speed);
+    }
+
+    if (st & 0x20) {                /* DMA completion */
+        u32 ready = USB_PKT_READY;
+        if (ready != 0) {
+            for (i = 1; i < g_ctrl.totalEndpoints; i++) {
+                if ((ready >> i) & 1) {
+                    UsbEpRing *r = &USB_EPRING(i);
+                    if (((r->flags >> 10) & 1) == 0) {
+                        sub_65f8(r);
+                        HW(USB_HW_DMA_FLAG) |= 0x20;
+                    }
+                }
+            }
+        }
+        HW(USB_HW_DMA_ARM) = 0x20;
+    }
+
+    if (st & 0x4) {                 /* host resume */
+        (void)HW(USB_HW_STATUS);
+        sub_741c();
+        HW(USB_HW_DMA_ARM) = 0x4;
+    }
+
+    if (st & 0x10) {                /* host suspend */
+        sub_741c();
+        HW(USB_HW_DMA_ARM) = 0x10;
+    }
+
+    if (st & 0x2) {                 /* SET_INTERFACE */
+        s32 iface = (HW(USB_HW_STATUS) >> 4) & 0xf;
+        s32 alt   = (HW(USB_HW_STATUS) >> 8) & 0xf;
+        struct ConfigDescriptor *cd;
+        struct UsbDriver *drv;
+        if (g_ctrl.unkE0 == 2)
+            cd = ((struct UsbConfiguration *)g_ctrl.unk100)->confDesc;
+        else
+            cd = ((struct UsbConfiguration *)g_ctrl.fsConfigBuf)->confDesc;
+        sub_1e5c(iface, alt, cd);
+        for (drv = g_ctrl.sysDriverList; drv != NULL; drv = drv->link) {
+            struct UsbInterface *ip = drv->intp;
+            if (iface < ip->alternateSetting + ip->numInterfaces) {
+                if (drv->func28 != NULL)
+                    drv->func28(iface - ip->alternateSetting, alt, (s32)cd);
+                break;
+            }
+        }
+        sub_1dd0();
+        HW(USB_HW_DMA_ARM) = 0x2;
+    }
+
+    if (st & 0x1) {                 /* attach / detach */
+        if ((HW(USB_HW_STATUS) & 0xf) != 0) {
+            /* attach */
+            void *cfg;
+            if (sceUsbbdAccessoryGetAuthStat() == 0)
+                sub_8afc();
+            cfg = (g_ctrl.unkE0 == 2) ? g_ctrl.unk100 : g_ctrl.fsConfigBuf;
+            sub_302c(((struct UsbConfiguration *)cfg)->confDesc);
+            g_ctrl.unkF0 = 2;
+            sub_79c();
+            sub_2234();
+        } else if (g_ctrl.unkF0 == 2) {
+            /* detach */
+            sub_22b0();
+            g_ctrl.unkF0 = 1;
+            sub_79c();
+            for (i = 0; i < 10; i++) {
+                USB_EPRING(i).flags = 0;
+                USB_EPRING(i).ctx->state = 255;
+                USB_EPRING(i).r12 = 0;
+            }
+            USB_EP0_PKT = 0;
+            USB_PKT_READY = 0;
+            USB_CLEARFIFO_MASK = 0;
+            USB_DMA_BUSY = 0;
+            for (i = 0; i < g_ctrl.totalEndpoints; i++) {
+                sub_26d4(i);
+                sub_3c10(i);
+            }
+        }
+        HW(USB_HW_DMA_ARM) = 0x1;
+    }
+
+    sceKernelCpuResumeIntr(intr);
+    sub_4b60();
+    return -1;
+}
+
+/*
+ * sceUsbSuspend: put the USB bus into its low-power suspended state. Tears the
+ * interrupt engine down and records the pre-suspend bus state so sceUsbResume
+ * can restore it. Fails in interrupt context or if already suspended.
+ */
+s32 sceUsb_driver_46EA407B(void)
+{
+    s32 ret = 0;
+    s32 oldState;
+
+    if (sceKernelIsIntrContext())
+        return 0x80020064;
+    ret = sceKernelWaitSema(g_ctrl.sema, 1, 0);
+    if (ret < 0)
+        return ret;
+    if (g_ctrl.unk190 == 1) {
+        sceKernelSignalSema(g_ctrl.sema, 1);
+        return (s32)0x80243001;
+    }
+    g_ctrl.unk190 = 1;
+    if (g_ctrl.started == 1) {
+        oldState = g_ctrl.unkE8;
+        if (oldState == 512)
+            g_ctrl.unkE8 = 256;
+        ret = sub_5a98();
+        if (ret < 0) {
+            sub_79c();
+            g_ctrl.unkE8 = oldState;
+            g_ctrl.unk190 = 0;
+            sceKernelSignalSema(g_ctrl.sema, 1);
+            return ret;
+        }
+        if (oldState == 512) {
+            s32 intr = sceKernelCpuSuspendIntr();
+            sub_353c();
+            sub_79c();
+            g_ctrl.unkE8 = oldState;
+            if (g_ctrl.unkEC == 32 && g_ctrl.unkE4 == 16)
+                sub_5d88();
+            sceKernelCpuResumeIntr(intr);
+        }
+    }
+    sceKernelSignalSema(g_ctrl.sema, 1);
+    return ret;
+}
+
+/*
+ * sceUsbResume: bring the USB bus back from the suspended state recorded by
+ * sceUsbSuspend, restarting the interrupt engine and re-enabling the endpoints
+ * that were active before the suspend. Fails in interrupt context or if not
+ * currently suspended.
+ */
+s32 sceUsb_driver_1582F0A2(void)
+{
+    s32 ret = 0;
+    s32 savedState;
+
+    if (sceKernelIsIntrContext())
+        return 0x80020064;
+    ret = sceKernelWaitSema(g_ctrl.sema, 1, 0);
+    if (ret < 0)
+        return ret;
+    if (g_ctrl.unk190 == 0) {
+        sceKernelSignalSema(g_ctrl.sema, 1);
+        return (s32)0x80243001;
+    }
+    savedState = g_ctrl.unkE8;
+    if (savedState == 512) {
+        s32 intr = sceKernelCpuSuspendIntr();
+        g_ctrl.unkE8 = 256;
+        if (g_ctrl.unkE4 == 16) {
+            if (g_ctrl.unkEC == 32)
+                sub_38bc();
+            if (g_ctrl.unkF0 == 2) {
+                s32 i;
+                sub_22b0();
+                for (i = 0; i < g_ctrl.totalEndpoints; i++)
+                    sub_26d4(i);
+            }
+        }
+        sub_35c4();
+        g_ctrl.unkF0 = 1;
+        sub_79c();
+        g_ctrl.unkE8 = 512;
+        g_ctrl.unkE8 = 256;
+        sceKernelCpuResumeIntr(intr);
+    }
+    if (g_ctrl.started == 1)
+        sub_5cb4();
+    sub_79c();
+    g_ctrl.unkE8 = savedState;
+    g_ctrl.unk190 = 0;
+    sceKernelSignalSema(g_ctrl.sema, 1);
+    return ret;
 }
