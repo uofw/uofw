@@ -2811,7 +2811,7 @@ static __attribute__((noinline)) s32 umdManDmaReset(void)
                 break;
             sceKernelDelayThread(100);
         }
-        sceAta_driver_A52D77C0(0);
+        sceAtaAhbSetAHBusMaster(0);
     }
     pspSync();
     return 0;
@@ -3459,8 +3459,8 @@ s32 sceUmdExecRead10Cmd(void *drive, void *cdb, u32 buf0, u32 scatterLen,
         goto classify74;
     }
 
-    sceAta_driver_A06499E5();
-    sceAta_driver_A52D77C0(1);
+    sceAtaAhbSetAHBMasterCtl();
+    sceAtaAhbSetAHBusMaster(1);
     umdManDmaSetRun(1);
 
     ret = umdManDmaDispatch(10, (s32)len, dmaDesc);
@@ -3586,8 +3586,8 @@ s32 sceUmdExecReadMKICmd(void *drive, void *cdb, s32 count, void *buf)
     if (ret != 0)
         goto classify;
 
-    sceAta_driver_A06499E5();
-    sceAta_driver_A52D77C0(1);
+    sceAtaAhbSetAHBMasterCtl();
+    sceAtaAhbSetAHBusMaster(1);
     umdManDmaSetRun(1);
 
     ret = umdManDmaDispatch(8, (s32)len, dmaDesc);
