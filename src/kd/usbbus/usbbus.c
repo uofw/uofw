@@ -1037,8 +1037,8 @@ static int sub_472c(s32 ep, s32 res)
 {
     UsbEpRing *r = &USB_EPRING(ep);
     s32 flags = r->flags;
-    s32 s1 = 0;
-    s32 s5 = 0;
+    s32 r1Res = 0;
+    s32 r2Res = 0;
     UsbEpRing *r2;
 
     if (flags & 0x300) {
@@ -1060,14 +1060,14 @@ static int sub_472c(s32 ep, s32 res)
             HW(USB_HW_EP_B(ep) + 0x14) =
                 (u32)(((u32 **)&r->r16)[other]) & 0x1FFFFFFF;
             r->r24 = other;
-            s1 = 0;
+            r1Res = 0;
         } else if (status == 3) {
-            s1 = 0;
+            r1Res = 0;
         } else {
-            s1 = -1;
+            r1Res = -1;
         }
         sceKernelCpuResumeIntrWithSync(intr);
-        if (s1 == 0)
+        if (r1Res == 0)
             r->flags &= ~0x300;
         else
             r->flags = (res == -1) ? (r->flags | 0x100) : (r->flags | 0x200);
@@ -1087,17 +1087,17 @@ static int sub_472c(s32 ep, s32 res)
         if (status == 0) {
             desc2[0] = d0 | 0xC0000000;
             r2->flags &= ~0x400;
-            s5 = 0;
+            r2Res = 0;
             r2->flags &= ~0x300;
         } else if (status == 3) {
-            s5 = 0;
+            r2Res = 0;
             r2->flags &= ~0x300;
         } else {
-            s5 = -1;
+            r2Res = -1;
             r2->flags = (res == -1) ? (r2->flags | 0x100) : (r2->flags | 0x200);
         }
     }
-    return s5 | s1;
+    return r2Res | r1Res;
 }
 
 /* Cancel every request queued on an endpoint. If the hardware DMA engine is
@@ -4794,22 +4794,22 @@ static SceUInt sub_5094(void *arg)
  */
 static void sub_4b60(void)
 {
-    u32 s3 = HW(USB_HW_REQ_START);
-    u32 s7 = HW(USB_HW_DMA_ENABLE);
-    u32 s6high;
+    u32 reqStart = HW(USB_HW_REQ_START);
+    u32 dmaEnable = HW(USB_HW_DMA_ENABLE);
+    u32 reqStartHigh;
     s32 intr;
     s32 ep;
 
-    if (s3 == 0)
+    if (reqStart == 0)
         return;
     intr = sceKernelCpuSuspendIntr();
-    HW(USB_HW_REQ_START) = s3;
+    HW(USB_HW_REQ_START) = reqStart;
 
     /* pass 1: endpoints flagged in the low REQ_START bits (TX bank) */
     for (ep = 0; ep < g_ctrl.totalEndpoints; ep++) {
         u32 regA4 = HW(USB_HW_EP_A(ep) + 4);
         UsbEpRing *ring = (ep != 0) ? &USB_EPRING(ep) : USB_EP0RING;
-        if (s3 & (1u << ep)) {
+        if (reqStart & (1u << ep)) {
             s32 owner;
             if (regA4 & 0x40) {
                 sub_5394(ep);
@@ -4831,7 +4831,7 @@ static void sub_4b60(void)
             }
         } else {
             u32 regA;
-            if (s7 & (1u << ep))
+            if (dmaEnable & (1u << ep))
                 continue;
             regA = HW(USB_HW_EP_A(ep));
             if ((regA4 & 0x680) == 0)
@@ -4846,13 +4846,13 @@ static void sub_4b60(void)
         }
     }
 
-    s6high = s3 & 0xffff0000u;
-    if (s6high) {
+    reqStartHigh = reqStart & 0xffff0000u;
+    if (reqStartHigh) {
         /* pass 2: endpoints flagged in the high REQ_START bits */
         for (ep = 0; ep < g_ctrl.totalEndpoints; ep++) {
             UsbEpRing *ring = &USB_EPRING(ep);
             s32 sel;
-            if ((s3 & (1u << (ep + 16))) == 0)
+            if ((reqStart & (1u << (ep + 16))) == 0)
                 continue;
             sel = ring->r24;
             if ((*(volatile u32 *)((u32 **)&ring->r16)[sel] >> 30) == 2) {
@@ -4887,7 +4887,7 @@ static void sub_4b60(void)
             u32 regB4, x404;
             UsbEpRing *ring;
             s32 sel;
-            if (s7 & (1u << (ep + 16)))
+            if (dmaEnable & (1u << (ep + 16)))
                 continue;
             regB4 = HW(USB_HW_EP_B(ep) + 4);
             x404 = HW(USB_HW_x404);
@@ -4910,12 +4910,12 @@ static void sub_4b60(void)
             if ((HW(USB_HW_REQ_START) >> ep) & 1)
                 continue;
             sub_54dc(ep);
-            s3 |= (1u << ep);
+            reqStart |= (1u << ep);
         }
     }
 
     sceKernelCpuResumeIntr(intr);
-    if (s6high) {
+    if (reqStartHigh) {
         HW(USB_HW_x404) |= 4;
         pspSync();
         sub_6530();
@@ -4939,19 +4939,19 @@ static s32 sub_5a98(void)
 
     err = sceKernelRegisterIntrHandler(26, 2, (void *)sub_6cf0, common, NULL);
     if (err < 0)
-        goto f26;
+        goto reg26_fail;
     err = sceKernelRegisterIntrHandler(58, 2, (void *)sub_71b4, common, NULL);
     if (err < 0)
-        goto f58;
+        goto reg58_fail;
     err = sceKernelRegisterIntrHandler(59, 2, (void *)sub_7254, common, NULL);
     if (err < 0)
-        goto f59;
+        goto reg59_fail;
     err = sceKernelRegisterIntrHandler(57, 2, (void *)sub_736c, common, NULL);
     if (err < 0)
-        goto f57;
+        goto reg57_fail;
     err = sceKernelRegisterIntrHandler(56, 2, (void *)sub_73f4, common, NULL);
     if (err < 0)
-        goto f56;
+        goto reg56_fail;
 
     q = sceSysregUsbQueryIntr();
     if (q & 1)
@@ -4963,7 +4963,7 @@ static s32 sub_5a98(void)
     sceKernelPowerLock(0);
     err = sub_7564();
     if (err < 0)
-        goto f7564;
+        goto start_fail;
 
     {
         s32 i = sceKernelCpuSuspendIntr();
@@ -4982,18 +4982,18 @@ static s32 sub_5a98(void)
     sceKernelPowerUnlock(0);
     return 0;
 
-f7564:
+start_fail:
     sceKernelPowerUnlock(0);
     sceKernelReleaseIntrHandler(56);
-f56:
+reg56_fail:
     sceKernelReleaseIntrHandler(57);
-f57:
+reg57_fail:
     sceKernelReleaseIntrHandler(59);
-f59:
+reg59_fail:
     sceKernelReleaseIntrHandler(58);
-f58:
+reg58_fail:
     sceKernelReleaseIntrHandler(26);
-f26:
+reg26_fail:
     return err;
 }
 
