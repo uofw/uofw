@@ -58,7 +58,6 @@ SCE_SDK_VERSION(SDK_VERSION);
 s32 sceDisplayInit(void);
 
 static s32 displaySysEventHandler(s32 eventId, char *eventName, void *param, s32 *result);
-static void setBrightnessInternal(s32 level);
 static s32 readFrameClock(void);
 static s32 waitVblankStartCore(s32 count, s32 allowCallback);
 static s32 waitVblankCore(s32 allowCallback);
@@ -1283,6 +1282,9 @@ static s32 displayInitCallback(void *data, s32 arg, void *opt)
  * panels whose PWM is active-low. The on/off transition is derived from the
  * previously programmed level so the PWM channel is only started or stopped
  * when the backlight actually turns on or off.
+ *
+ * This is the single retail routine at 0x12A8: it backs both the init/VBLANK
+ * backlight path and sceDisplaySetBrightness (0x1C18).
  */
 static s32 applyBacklightPwm(s32 level)
 {
@@ -1848,42 +1850,6 @@ s32 sceDisplayGetFrameBuf(void **topAddr, s32 *bufferWidth, s32 *pixelFormat, s3
 /* Brightness / backlight                                                    */
 /* ------------------------------------------------------------------------- */
 
-/*
- * 0x000012A8
- *
- * Push a brightness level (0..100) to the PWM backlight channel. The level is
- * scaled to a 0..25 duty step; on panels that report PWM info the duty is
- * inverted. A transition to or from zero starts or stops the PWM channel,
- * otherwise only the duty cycle is refreshed. (The scePwm_driver argument
- * layout is inferred from the retail register usage.)
- */
-static void setBrightnessInternal(s32 level)
-{
-    s32 duty;
-    s32 prevLevel;
-
-    duty = level / 4;
-    if (duty == 0 && level != 0)
-        duty = 1;
-    if (g_display.hasPwmInfo)
-        duty = 25 - duty;
-    duty &= 0xFFFF;
-
-    prevLevel = g_display.lastBrightness;
-    g_display.lastBrightness = level;
-
-    if (prevLevel == 0 && level != 0) {
-        scePwm_driver_94552DD4(0, g_display.pwmFreq, 25, duty);
-        g_display.pwmState = 2;
-    } else if (prevLevel != 0 && level == 0) {
-        g_display.pwmState = 0;
-        scePwm_driver_B99A9B50(1);
-        scePwm_driver_B99A9B50(0);
-    } else {
-        scePwm_driver_14FB5CD9(0, 1, duty, duty);
-    }
-}
-
 /* 0x00001C18 - sceDisplay_driver_60112E07 */
 s32 sceDisplaySetBrightness(s32 level, s32 arg1)
 {
@@ -1894,7 +1860,7 @@ s32 sceDisplaySetBrightness(s32 level, s32 arg1)
 
     g_display.brightness = level;
     if (g_display.brightnessInhibit == 0)
-        setBrightnessInternal(level);
+        applyBacklightPwm(level);
 
     return SCE_ERROR_OK;
 }
