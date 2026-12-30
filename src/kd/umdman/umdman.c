@@ -2955,21 +2955,21 @@ static s32 umdManDmaWait(s32 sel, u32 *out, s32 arg)
 /* 0x06c8 - program descriptor bank 2 (0xBDF00060..0x8C): six (address, size)
  * pairs, addresses masked to the 29-bit physical range. */
 static __attribute__((noinline)) s32
-umdManDmaProgramBank2(u32 a0, u32 sz0, u32 a1, u32 sz1, u32 a2, u32 sz2,
-                      u32 a3, u32 sz3, u32 a4, u32 sz4, u32 a5, u32 sz5)
+umdManDmaProgramBank2(u32 addr0, u32 sz0, u32 addr1, u32 sz1, u32 addr2, u32 sz2,
+                      u32 addr3, u32 sz3, u32 addr4, u32 sz4, u32 addr5, u32 sz5)
 {
     pspSync();
-    *(volatile u32 *)0xBDF00060 = a0 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00060 = addr0 & 0x1FFFFFFF;
     *(volatile u32 *)0xBDF00064 = sz0;
-    *(volatile u32 *)0xBDF00068 = a1 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00068 = addr1 & 0x1FFFFFFF;
     *(volatile u32 *)0xBDF0006C = sz1;
-    *(volatile u32 *)0xBDF00070 = a2 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00070 = addr2 & 0x1FFFFFFF;
     *(volatile u32 *)0xBDF00074 = sz2;
-    *(volatile u32 *)0xBDF00078 = a3 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00078 = addr3 & 0x1FFFFFFF;
     *(volatile u32 *)0xBDF0007C = sz3;
-    *(volatile u32 *)0xBDF00080 = a4 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00080 = addr4 & 0x1FFFFFFF;
     *(volatile u32 *)0xBDF00084 = sz4;
-    *(volatile u32 *)0xBDF00088 = a5 & 0x1FFFFFFF;
+    *(volatile u32 *)0xBDF00088 = addr5 & 0x1FFFFFFF;
     *(volatile u32 *)0xBDF0008C = sz5;
     pspSync();
     return 0;
@@ -8681,17 +8681,17 @@ static s32 umdManDispatchThread(SceSize args, void *argp)
 static s32 umdManBringUpDvdDrive(s32 device)
 {
     void *drive = NULL;
-    s32 s0 = 0;
+    s32 ret = 0;
 
     do {
         if (umdManGetLeptonPowerPending() != 0) {
             drive = sceUmdManGetUmdDrive(device);
-            if (drive == NULL) { s0 = 0x80010016; break; }
-            s0 = umdManWaitDeviceReady(device);
-            if (s0 != 0) break;
+            if (drive == NULL) { ret = 0x80010016; break; }
+            ret = umdManWaitDeviceReady(device);
+            if (ret != 0) break;
         } else {
             drive = sceUmdManStart(device);
-            if (drive == NULL) { s0 = 0x8021100b; break; }
+            if (drive == NULL) { ret = 0x8021100b; break; }
             sceAtaWaitBusBusyIE();
             (void)*(volatile u8 *)0xBD70000E;
             sceAtaDoSoftResetBit();
@@ -8699,10 +8699,10 @@ static s32 umdManBringUpDvdDrive(s32 device)
             sceAtaSelectDevice((s8)device);
             sceAta_driver_C144826E((void *)umdManFormatPacket);   /* retail v0x4C54 */
             *(u8 *)(*(void **)drive) = (u8)device;
-            if (umdManSpkLoadIdStorage() != 0) { s0 = 0xc0212007; break; }
+            if (umdManSpkLoadIdStorage() != 0) { ret = 0xc0212007; break; }
             umdManSetLeptonPowerPending(1);
-            s0 = umdManWaitDeviceReady(device);
-            if (s0 != 0) break;
+            ret = umdManWaitDeviceReady(device);
+            if (ret != 0) break;
             umdManCacheFwVer(drive);
         }
 
@@ -8711,7 +8711,7 @@ static s32 umdManBringUpDvdDrive(s32 device)
             sceUmdManLPNNegateWakeup();
             *(u32 *)(drive + 16) = 32;
             *(u32 *)(drive + 12) = 16;
-            s0 = 0x802110a0;
+            ret = 0x802110a0;
             sceAtaWaitBusBusyIE();
             (void)*(volatile u8 *)0xBD70000E;
             sceAtaDoSoftResetBit();
@@ -8723,23 +8723,23 @@ static s32 umdManBringUpDvdDrive(s32 device)
         (void)*(volatile u8 *)0xBD70000E;
         sceAtaDoSoftResetBit();
         sceKernelDelayThread(100);
-        s0 = umdManLoadDiscLeadIn();
-        if (s0 != 0) break;
+        ret = umdManLoadDiscLeadIn();
+        if (ret != 0) break;
         sceKernelDelayThread(100);
-        s0 = umdManIssueDmaSel3();
-        if (s0 != 0) break;
+        ret = umdManIssueDmaSel3();
+        if (ret != 0) break;
         sceKernelDelayThread(100);
-        s0 = umdManIssueDmaSel4();
-        if (s0 != 0) break;
+        ret = umdManIssueDmaSel4();
+        if (ret != 0) break;
         sceKernelDelayThread(100);
-        s0 = umdManReadMKIRetry(sceUmdManGetUmdDrive(0), 0, 8, 0, 16, 0);
-        if (s0 != 0) break;
+        ret = umdManReadMKIRetry(sceUmdManGetUmdDrive(0), 0, 8, 0, 16, 0);
+        if (ret != 0) break;
         sceKernelDelayThread(100);
-        s0 = umdManReadDiscStructure(5);
-        if (s0 != 0) break;
+        ret = umdManReadDiscStructure(5);
+        if (ret != 0) break;
         sceKernelDelayThread(100);
-        s0 = umdManIssueDmaSel5();
-        if (s0 != 0) break;
+        ret = umdManIssueDmaSel5();
+        if (ret != 0) break;
 
         /* 0xb9b4 - install or validate the QTGP media keys */
         {
@@ -8764,7 +8764,7 @@ static s32 umdManBringUpDvdDrive(s32 device)
                     if (g_powerState == 1) {
                         sceUmdSetErrorStatus(0x80210007);
                         sceKernelCpuResumeIntr(intr);
-                        s0 = 0x80210007;
+                        ret = 0x80210007;
                         break;
                     }
                     sceKernelSetQTGP2((char *)bufA);
@@ -8778,35 +8778,35 @@ static s32 umdManBringUpDvdDrive(s32 device)
 
         /* 0xba34 - re-read the key with the new context, then validate */
         sceKernelDelayThread(100);
-        s0 = umdManReadMKIRetry(sceUmdManGetUmdDrive(0), 0, 8, 0, 16, 0);
-        if (s0 != 0) break;
+        ret = umdManReadMKIRetry(sceUmdManGetUmdDrive(0), 0, 8, 0, 16, 0);
+        if (ret != 0) break;
         sceKernelDelayThread(100);
-        s0 = umdManIssueDmaSel9();
-        if (s0 != 0) break;
+        ret = umdManIssueDmaSel9();
+        if (ret != 0) break;
         {
             s32 appType = sceKernelApplicationType();
             s32 discWord = umdManGetDiscInfoWord();
             if (appType == 512 && (discWord & 0x1010) == 0) {
-                s0 = 0x80211002;
+                ret = 0x80211002;
                 break;
             }
         }
         sceKernelDelayThread(100);
-        s0 = umdManWaitMediaLock();
-        if (s0 != 0) break;
-        s0 = umdManApplyVendorModePage(drive, (sceKernelApplicationType() == 256) ? 1 : 0);
+        ret = umdManWaitMediaLock();
+        if (ret != 0) break;
+        ret = umdManApplyVendorModePage(drive, (sceKernelApplicationType() == 256) ? 1 : 0);
     } while (0);
 
     /* 0xbae0 - rewrite the mode page if still dirty, then re-arm the power gate */
     if (g_modePagePending != 0) {
         s32 r = umdManRewriteModePage(drive);
         if (r < 0)
-            s0 = r;
+            ret = r;
         else
             g_modePagePending = 0;
     }
     umdManSetLeptonPowerPending(1);
-    return s0;
+    return ret;
 }
 
 /*
@@ -8910,7 +8910,7 @@ static s32 umdManTaskInit(s32 (*cb)(s32, s32), s32 cbArg)
 static s32 umdManProcessTask(s32 type, s32 arg)
 {
     SceUID evf = umdManGetDriveStatEvf();
-    s32 s2 = 0;
+    s32 ret = 0;
 
     (void)arg;
 
@@ -8960,8 +8960,8 @@ static s32 umdManProcessTask(s32 type, s32 arg)
             sceKernelCpuResumeIntr(key);
         } else {
             sceKernelCpuResumeIntr(key);
-            s2 = umdManActivateByCmd(192, 0);
-            if (s2 == 0) {
+            ret = umdManActivateByCmd(192, 0);
+            if (ret == 0) {
                 umdManSetAtaIntrState(64);
             } else {
                 sceUmdClearDriveStatus(48);
@@ -8985,7 +8985,7 @@ static s32 umdManProcessTask(s32 type, s32 arg)
     }
     case 16: {
         umdManBringUpDrive();
-        s2 = umdManWaitDeviceReady(0);
+        ret = umdManWaitDeviceReady(0);
         if (sceKernelApplicationType() != 256 && g_dvdDetectDone == 0) {
             umdManRunDvdDetect(0, 0);
             if (g_dvdDiscPresent != 0)
@@ -8997,8 +8997,8 @@ static s32 umdManProcessTask(s32 type, s32 arg)
     }
     case 256: {
         if (umdManGetActivated() == 0) {
-            s2 = umdManDrivePowerCtrl(1, 0);
-            if (s2 != 0) {
+            ret = umdManDrivePowerCtrl(1, 0);
+            if (ret != 0) {
                 sceUmdClearDriveStatus(48);
                 umdManNotifyDriveStatus(8);
                 break;
@@ -9026,7 +9026,7 @@ static s32 umdManProcessTask(s32 type, s32 arg)
     }
     case 512: {
         if (umdManGetActivated() == 1)
-            s2 = umdManDrivePowerCtrl(0, 0);
+            ret = umdManDrivePowerCtrl(0, 0);
         sceUmdClearDriveStatus(48);
         g_dvdDetectDone = 0;
         if (sceKernelApplicationType() == 256 && umdManQueryMediaPresent() == 1) {
@@ -9038,14 +9038,14 @@ static s32 umdManProcessTask(s32 type, s32 arg)
         break;
     }
     case 1024:
-        s2 = sceUmdManInit(192);
+        ret = sceUmdManInit(192);
         break;
     default:
         break;
     }
 
-    umdManSetErrorStatus(s2);
-    return s2;
+    umdManSetErrorStatus(ret);
+    return ret;
 }
 
 /*
@@ -9057,7 +9057,7 @@ static s32 umdManProcessTask(s32 type, s32 arg)
 static s32 umdManProcessTaskUmd(s32 type, s32 arg)
 {
     SceUID evf = umdManGetDriveStatEvf();
-    s32 s2 = 0;
+    s32 ret = 0;
 
     (void)arg;
 
@@ -9093,7 +9093,7 @@ static s32 umdManProcessTaskUmd(s32 type, s32 arg)
         if (umdManGetActivated() == 0) {
             if (sceUmdManTaskIsInQueue(2) == 0)
                 umdManClearAtaIntrState(2);
-            s2 = 0xC0210006;
+            ret = 0xC0210006;
             break;
         }
 
@@ -9109,8 +9109,8 @@ static s32 umdManProcessTaskUmd(s32 type, s32 arg)
             sceKernelCpuResumeIntr(key);
         } else {
             sceKernelCpuResumeIntr(key);
-            s2 = umdManSpinUpDrive(0);
-            if (s2 != 0) {
+            ret = umdManSpinUpDrive(0);
+            if (ret != 0) {
                 sceUmdClearDriveStatus(48);
                 if (sceUmdManMediaPresent() != 0) {
                     umdManNotifyDriveStatus(8);
@@ -9119,12 +9119,12 @@ static s32 umdManProcessTaskUmd(s32 type, s32 arg)
                     sceUmdSetDriveStatus(8);
                 }
             } else {
-                s2 = umdManActivateByCmd(176, 0);
-                if (s2 != 0) {
+                ret = umdManActivateByCmd(176, 0);
+                if (ret != 0) {
                     sceUmdClearDriveStatus(48);
                     if (sceUmdManMediaPresent() != 0) {
                         umdManNotifyDriveStatus(8);
-                        if (s2 != (s32)0x80210007)
+                        if (ret != (s32)0x80210007)
                             sceUmdSetErrorStatus(0x80210001);
                     } else {
                         sceUmdSetDriveStatus(8);
@@ -9132,8 +9132,8 @@ static s32 umdManProcessTaskUmd(s32 type, s32 arg)
                 } else {
                     void *drive = sceUmdManGetUmdDrive(0);
 
-                    s2 = umdManDriveFwFixup(252, drive);
-                    if (s2 != 0) {
+                    ret = umdManDriveFwFixup(252, drive);
+                    if (ret != 0) {
                         sceUmdClearDriveStatus(48);
                         if (sceUmdManMediaPresent() != 0) {
                             umdManNotifyDriveStatus(8);
@@ -9154,20 +9154,20 @@ static s32 umdManProcessTaskUmd(s32 type, s32 arg)
         break;
     }
     case 4:
-        s2 = umdManDriveStatusWorker();
+        ret = umdManDriveStatusWorker();
         break;
     case 16: {
         umdManBringUpDrive();
-        s2 = sceUmdManTaskIsInQueue(16);
-        if (s2 != 0)
+        ret = sceUmdManTaskIsInQueue(16);
+        if (ret != 0)
             break;
         umdManClearAtaIntrState(16);
         break;
     }
     case 256: {
         if (umdManGetActivated() == 0) {
-            s2 = umdManDrivePowerCtrl(1, 0);
-            if (s2 != 0) {
+            ret = umdManDrivePowerCtrl(1, 0);
+            if (ret != 0) {
                 sceUmdClearDriveStatus(48);
                 umdManNotifyDriveStatus(8);
                 break;
@@ -9183,7 +9183,7 @@ static s32 umdManProcessTaskUmd(s32 type, s32 arg)
     }
     case 512: {
         if (umdManGetActivated() == 1) {
-            s2 = umdManDrivePowerCtrl(0, 0);
+            ret = umdManDrivePowerCtrl(0, 0);
             g_driveFixupNeeded = 0;
         }
         sceUmdClearDriveStatus(48);
@@ -9196,14 +9196,14 @@ static s32 umdManProcessTaskUmd(s32 type, s32 arg)
         break;
     }
     case 1024:
-        s2 = sceUmdManInit(176);
+        ret = sceUmdManInit(176);
         break;
     default:
         break;
     }
 
-    umdManSetErrorStatus(s2);
-    return s2;
+    umdManSetErrorStatus(ret);
+    return ret;
 }
 
 /* <<< MSFN INSERT POINT >>> */
