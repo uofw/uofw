@@ -1965,6 +1965,14 @@ static s32 readFrameClock(void)
 
     clk = (((hcount - clock) - 1) & 0x07FFFFFF) + 4;
     hcountPerFrame = g_vblank.hcountPerFrame;
+    /*
+     * FW BUG (6.60): g_vblank.isSetup is memset to 0 in vblankSetup() and is
+     * never raised anywhere in retail, so this frame/field folding is dead on
+     * 6.60 - as are the other isSetup gates (the VBLANK handler and
+     * sceDisplaySetPseudoVsync). Verified against the retail 0x12A8/0x24D4/
+     * 0x1EF4/0x295C disassembly; reproduced faithfully. Do not "fix" by
+     * setting isSetup: that would diverge from the shipped firmware.
+     */
     if (g_vblank.isSetup) {
         if (clk >= hcountPerFrame)
             clk -= hcountPerFrame;
@@ -2027,6 +2035,14 @@ int sceDisplayGetAccumulatedHcount(void)
         return SCE_ERROR_KERNEL_ERROR;
     }
 
+    /*
+     * FW BUG (6.60): g_vblank.frameRateValid is memset to 0 and never set in
+     * retail, so the hcount-per-frame -> 286-unit scaling below is dead on 6.60
+     * and both this and sceDisplayGetCurrentHcount return the raw counter. (The
+     * sibling sceDisplay_driver_CE8A328E scales unconditionally - a retail
+     * inconsistency, not ours.) Verified against the retail 0x2338/0x2554
+     * disassembly; reproduced as-is.
+     */
     if (g_vblank.frameRateValid == 0) {
         result = hcount + g_vblank.hcountAdjust;
         sceKernelCpuResumeIntr(oldIntr);
