@@ -218,6 +218,11 @@ typedef struct {
 /* Uncached pointer to the controller's DMA descriptor block (built by sub_598c);
    the bus-reset/configure path hands its physical address to the controller. */
 #define USB_DMA_DESC0 (*(u32 **)((char *)&g_ctrl + 0x480))
+/* Backing store for that descriptor block, overlaid on the reserved control-
+   block region at g_ctrl+0x4C0: a 16-byte header descriptor (the one
+   USB_DMA_DESC0 points at) followed by two ping-pong 16-byte descriptors for
+   each of the ten endpoint rings. Built by sub_598c. */
+#define USB_DESC_BLOCK ((char *)&g_ctrl + 0x4C0)
 
 /* Tachyon system-register block (distinct from the USB controller at 0xBD80xxxx). */
 #define USB_TACHYON_CTRL  0xBC1000B8
@@ -347,8 +352,21 @@ static s32  sub_8760(void);   /* host-power: powerOn */
 static s32  sub_87fc(void);   /* host-power: powerOff*/
 static s32  sub_8884(void);   /* host-power: sync    */
 
+/* The internal "USBBusDriver" start/stop entries. They sit in the control
+   block's retail .data image as the function pointers at g_ctrl+0x188 /
+   +0x18C; sceUsbStart / sceUsbStop dispatch the bus controller itself through
+   them. start (sub_2c08) runs the one-time cold bring-up — the USB state event
+   flag, the descriptor ring (sub_598c) and the interrupt handlers (sub_5a98);
+   stop (sub_2cdc) tears it back down. */
+static int  sub_2c08(int size, void *args);
+static int  sub_2cdc(int size, void *args);
+
 static UsbBusCtrl g_ctrl = {
     .gpsDebugName = "USBGpsDebug_Driver",
+    /* The bus controller's own start/stop routines (retail .data function
+       pointers at g_ctrl+0x188/+0x18C), dispatched by sceUsbStart/sceUsbStop. */
+    .busStartFunc = sub_2c08,
+    .busStopFunc  = sub_2cdc,
     /* The system-event handler the suspend path registers; its worker runs the
        accessory back-end and the controller power sequence on sleep/wake. */
     .sysEvent = { .size = sizeof(SceSysEventHandler), .name = "SceUsb",
@@ -368,6 +386,8 @@ typedef char usbbus_ctrl_layout_check[
      __builtin_offsetof(UsbBusCtrl, setup)        == 0x134 &&
      __builtin_offsetof(UsbBusCtrl, poolQueue)    == 0x13C &&
      __builtin_offsetof(UsbBusCtrl, sema)         == 0x170 &&
+     __builtin_offsetof(UsbBusCtrl, busStartFunc) == 0x188 &&
+     __builtin_offsetof(UsbBusCtrl, busStopFunc)  == 0x18C &&
      __builtin_offsetof(UsbBusCtrl, unk190)       == 0x190 &&
      __builtin_offsetof(UsbBusCtrl, sysEvent)     == 0x1DC &&
      __builtin_offsetof(UsbBusCtrl, accNoPower)   == 0x21C &&
@@ -2517,8 +2537,11 @@ static void sub_0a98(void)
         for (k = 1; k < d->endpoints; k++) {
             s32 busEp = cumBase + endp[k].endpNumber;
             endp[k].busEndpNumber = busEp;
-            if (k + 1 < d->endpoints)
-                USB_REQQ(busEp).q0 = &endp[k];
+            /* Retail stores q0 for every endpoint k in [1, endpoints-1]: the
+               REQQ(busEp).q0 = &endp[k] store sits in the delay slot of
+               `beqz t4,0xb0c` (0x0afc/0x0b00), a plain (non-likely) branch,
+               so it executes on the final iteration too. */
+            USB_REQQ(busEp).q0 = &endp[k];
         }
         cumBase += d->endpoints - 1;
     }
@@ -2711,6 +2734,13 @@ static void sub_1544(s32 pid)
                 key = (key + 1) & 0xffff;
                 if (key >= 67)
                     return;
+                /* FW BUG (6.60): the leaf-straddle continuation is written to
+                   cfgSecPtr[1] + rem, but the first fragment ended at + (rem - 4),
+                   so bytes [rem-4, rem) are left unwritten and the final 4 bytes
+                   land past the 64-byte config section. Faithful to retail
+                   (0x16fc: addu a2,s4,s0). The path only fires when a config
+                   record straddles a leaf boundary (>= 7 records in a 512-byte
+                   leaf), which does not occur with the PID set Sony ships. */
                 if (sceIdStorageLookup(key, 0, (char *)g_ctrl.cfgSecPtr[1] + rem, 68 - rem) < 0)
                     return;
             }
@@ -3341,12 +3371,11 @@ s32 module_reboot_before(void)
 /* ====================================================================== *
  *  USB interrupt-handler engine (suspend/resume).                        *
  *                                                                        *
- *  Reconstructed from retail usb.prx. This whole tree is reached only    *
- *  from the two suspend/resume exports (sceUsb_driver_46EA407B /         *
- *  _1582F0A2) at the end of the file; until those are wired up the       *
- *  functions here are not otherwise referenced, so the development       *
- *  scaffold macro below keeps -Wunused-function quiet. At the final      *
- *  build (exports present) USB_ISR_USED drops the "used" attribute.      *
+ *  Reconstructed from retail usb.prx. This tree is reached from the two  *
+ *  suspend/resume exports (sceUsb_driver_46EA407B / _1582F0A2) and from  *
+ *  the bus-driver cold bring-up (sub_2c08 -> sub_598c -> sub_5a98), all  *
+ *  of which are now wired up, so with the scaffold macro off every       *
+ *  function here is referenced and USB_ISR_USED adds no "used" attribute.*
  * ====================================================================== */
 #define USB_ISR_DEV_SCAFFOLD 0
 #if USB_ISR_DEV_SCAFFOLD
@@ -3594,6 +3623,9 @@ static s32 sub_2000(void)
         }
         osc = (g_ctrl.unkE0 == 2) ? g_ctrl.fsGetDescBuf : g_ctrl.hsGetDescBuf;
         USB_EP0_REQ.data = osc;
+        /* osc[1] = 7 is written before the NULL test on purpose: retail runs
+           it in the delay slot of `bnez v1,0x20e4` (0x2224/0x2228), so the
+           byte is stamped unconditionally. Faithful to 6.60. */
         ((u8 *)osc)[1] = 7;
         if (osc != NULL)
             goto config_tail;
@@ -5359,6 +5391,137 @@ reg58_fail:
     sceKernelReleaseIntrHandler(26);
 reg26_fail:
     return err;
+}
+
+/*
+ * Build the controller's DMA descriptor ring. Each of the ten endpoint rings
+ * gets two ping-pong 16-byte hardware descriptors carved from the control
+ * block's descriptor region (g_ctrl+0x4C0); the first 16 bytes of that region
+ * are the header descriptor reached through USB_DMA_DESC0. Every descriptor is
+ * tagged owned-by-software (bits 31:30 = 3, plus bit 27) and given its own
+ * physical self-pointer, then the first nine rings are linked to their request
+ * queues and ep0's ring (ring 9) to queue 0. Finishes by registering the
+ * interrupt handlers (sub_5a98) and returns its result clamped to <= 0.
+ */
+// Subroutine sub_598C - Address 0x0000598C
+static s32 sub_598c(void)
+{
+    char *block   = USB_DESC_BLOCK;             /* g_ctrl+0x4C0 */
+    char *descMem = block + 16;                 /* first endpoint descriptor */
+    s32 ep;
+    s32 ret;
+
+    /* Uncached alias of the descriptor block handed to the controller. */
+    USB_DMA_DESC0 = (u32 *)(0xA0000000u | ((u32)block & 0x1FFFFFFF));
+
+    for (ep = 0; ep < 10; ep++) {
+        UsbEpRing *ring = &USB_EPRING(ep);
+        char *desc = descMem + ep * 32;
+        s32 i;
+
+        for (i = 0; i <= 1; i++) {
+            u32 *d = (u32 *)(0xA0000000u | ((u32)desc & 0x1FFFFFFF));
+
+            ((u32 **)&ring->r16)[i] = d;         /* ring->r16, then ring->r20 */
+            d[0] |= 0xC0000000u;                 /* owned by software */
+            d[0] |= 0x08000000u;
+            d[3] = (u32)d & 0x1FFFFFFF;          /* descriptor's own physical address */
+            desc += 16;
+        }
+        ring->r24 = 0;
+    }
+
+    for (ep = 0; ep < 9; ep++) {
+        USB_EPRING(ep).ctx = &USB_REQQ(ep);
+        USB_EPRING(ep).r32 = 0;
+    }
+
+    USB_HW_TAG       = 0x0003D090;
+    USB_EP0RING->ctx = &USB_REQQ(0);
+    USB_ALARM_ID     = -1;
+
+    ret = sub_5a98();
+    return (ret < 0) ? ret : 0;
+}
+
+/*
+ * "USBBusDriver" start: the bus controller's own driver-start routine,
+ * dispatched by sceUsbStart through g_ctrl.busStartFunc. Runs the one-time cold
+ * bring-up — resets the control/request state, creates the USB state event
+ * flag, builds the descriptor ring (sub_598c) and registers the interrupt
+ * handlers. Its size/args are ignored. Returns 0, or an error (deleting the
+ * event flag again if the ring build failed).
+ */
+// Subroutine sub_2C08 - Address 0x00002C08
+static int sub_2c08(int size __attribute__((unused)),
+                    void *args __attribute__((unused)))
+{
+    SceUID ev;
+    s32 ret;
+
+    g_ctrl.sysDriverList   = NULL;
+    g_ctrl.unkE0           = -1;
+    g_ctrl.unkE8           = 256;
+    g_ctrl.unkEC           = 16;
+    g_ctrl.unkF0           = 1;
+    USB_REQQ(0).q0         = &g_ctrl.poolQueue;
+    USB_REQQ(0).state      = 255;
+    g_ctrl.totalInterfaces = 0;
+    g_ctrl.totalEndpoints  = 1;
+    g_ctrl.unk120          = NULL;
+    g_ctrl.unk130          = 0;
+    g_ctrl.poolQueue.h4    = 0;
+    g_ctrl.poolQueue.h0    = NULL;
+    g_ctrl.poolQueue.h8    = 0;
+    USB_REQQ(0).active     = 0;
+    USB_REQQ(0).tail       = NULL;
+
+    ev = sceKernelCreateEventFlag("SceUsb", 0x201, 0, NULL);
+    USB_REQQ(0).head = NULL;
+    if (ev < 0)
+        return ev;
+    g_ctrl.evFlag = ev;
+
+    sub_79c();
+
+    ret = sub_598c();
+    if (ret < 0) {
+        sceKernelDeleteEventFlag(g_ctrl.evFlag);
+        return ret;
+    }
+    return 0;
+}
+
+/* Bus-driver teardown helper: stop the interrupt engine (sub_5cb4) and clamp
+   the result to <= 0. */
+// Subroutine sub_5E8C - Address 0x00005E8C
+static s32 sub_5e8c(void)
+{
+    s32 ret = sub_5cb4();
+    return (ret < 0) ? ret : 0;
+}
+
+/*
+ * "USBBusDriver" stop: the bus controller's own driver-stop routine,
+ * dispatched by sceUsbStop through g_ctrl.busStopFunc. Refuses while a system
+ * driver is still started; otherwise stops the interrupt engine (sub_5e8c),
+ * deletes the state event flag and resets the control state. Its size/args are
+ * ignored.
+ */
+// Subroutine sub_2CDC - Address 0x00002CDC
+static int sub_2cdc(int size __attribute__((unused)),
+                    void *args __attribute__((unused)))
+{
+    if (g_ctrl.sysDriverList != NULL)
+        return SCE_ERROR_USB_DRIVER_IS_SYSTEM;
+
+    sub_5e8c();
+    sceKernelDeleteEventFlag(g_ctrl.evFlag);
+    g_ctrl.unkF0 = 1;
+    g_ctrl.unkE4 = 32;
+    g_ctrl.unkE8 = 256;
+    g_ctrl.unkEC = 16;
+    return 0;
 }
 
 /*
