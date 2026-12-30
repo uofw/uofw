@@ -268,91 +268,66 @@ s32 module_reboot_before(SceSize args, void *argp)
         engineSel = 1;
     }
     mode = ctx->mode;
+
     if (mode == 0x6D1 || mode == 0 || mode == 2001 || mode == 722
-        || mode == 978 || mode == 738)
-        goto L414;
-
-    if (sceKernelApplicationType() == 256) {
-        mode = ctx->mode;
+        || mode == 978 || mode == 738) {
+        /* A known panel mode is live: decide from the active framebuffer. */
+        ccc = sceDmacplus_driver_CCCF6069(mode);
+        cfb = (s32)ctx->fbCmd[2].curFrameBuf;
+        if (cfb == ccc) {
+            /* The controller already points at our framebuffer: keep the
+               hold-mode geomSel/engineSel defaults for a supported format,
+               otherwise drop both. */
+            if (((cfb >> 23) & 0x3F) != 8
+                || ((53 >> ((cfb >> 29) & 7)) & 1) == 0) {
+                geomSel = 0;
+                engineSel = 0;
+            }
+        } else if (ccc == 0) {
+            geomSel = 0;
+            engineSel = 0;
+        } else if (ctx->holdMode != 2) {
+            engineSel = 0;              /* geomSel keeps its hold-mode value */
+        } else {
+            geomSel = 0;
+            /* engineSel stays at the hold-mode default for a supported live
+               format, otherwise the framebuffer must be copied (engineSel 2). */
+            if (((ccc >> 23) & 0x3F) != 8
+                || ((53 >> ((ccc >> 29) & 7)) & 1) == 0)
+                engineSel = 2;
+            /* On model 0, panels 722/978/738 force the engine off. */
+            if (sceKernelGetModel() == 0) {
+                mode = ctx->mode;
+                if (mode == 722 || mode == 978 || mode == 738)
+                    engineSel = 0;
+            }
+        }
+    } else if (sceKernelApplicationType() == 256 && (u32)(ctx->mode - 465) < 2) {
         geomSel = 2;
         engineSel = 1;
-        if ((u32)(mode - 465) < 2)
-            goto Lsetup;
-        /* fall through to the foreground-type probe */
-    }
-    if (sceKernelApplicationType() == 768)
-        goto L3a8;
-    geomSel = 0;
-    engineSel = 0;
-    goto Lsetup;
-
-L3a8:
-    ccc = sceDmacplus_driver_CCCF6069(0);
-    if (ccc == 0) {
-        geomSel = 2;
-        engineSel = 1;
-        goto Lsetup;
-    }
-    ccc = sceDmacplus_driver_CCCF6069(0);
-    geomSel = 0;
-    if (((ccc >> 23) & 0x3F) != 8) {
-        engineSel = 0;
-        goto Lsetup;
-    }
-    if (((53 >> ((ccc >> 29) & 7)) & 1) == 0) {
-        engineSel = 0;
-        goto Lsetup;
-    }
-    geomSel = 2;
-    engineSel = 1;
-    goto Lsetup;
-
-L414:
-    ccc = sceDmacplus_driver_CCCF6069(mode);
-    cfb = (s32)ctx->fbCmd[2].curFrameBuf;
-    if (cfb == ccc)
-        goto L4c0;
-    if (ccc == 0) {
+    } else if (sceKernelApplicationType() == 768) {
+        /* Probe the live DMACPLUS format. */
+        ccc = sceDmacplus_driver_CCCF6069(0);
+        if (ccc == 0) {
+            geomSel = 2;
+            engineSel = 1;
+        } else {
+            ccc = sceDmacplus_driver_CCCF6069(0);
+            geomSel = 0;
+            if (((ccc >> 23) & 0x3F) == 8
+                && ((53 >> ((ccc >> 29) & 7)) & 1) != 0) {
+                geomSel = 2;
+                engineSel = 1;
+            } else {
+                engineSel = 0;
+            }
+        }
+    } else {
         geomSel = 0;
         engineSel = 0;
-        goto Lsetup;
     }
-    if (ctx->holdMode != 2) {
-        engineSel = 0;
-        goto Lsetup;
-    }
-    geomSel = 0;
-    if (((ccc >> 23) & 0x3F) == 8) {
-        if (((53 >> ((ccc >> 29) & 7)) & 1) != 0)
-            goto L458; /* engineSel stays as the hold-mode default */
-    }
-    engineSel = 2;
-L458:
-    if (sceKernelGetModel() != 0)
-        goto Lsetup;
-    mode = ctx->mode;
-    if (mode == 722 || mode == 978) {
-        engineSel = 0;
-        goto Lsetup;
-    }
-    if (mode != 738)
-        goto Lsetup;
-    engineSel = 0;
-    goto Lsetup;
 
-L4c0:
-    if (((cfb >> 23) & 0x3F) != 8) {
-        geomSel = 0;
-        engineSel = 0;
-        goto Lsetup;
-    }
-    if (((53 >> ((cfb >> 29) & 7)) & 1) != 0)
-        goto Lsetup;
-    geomSel = 0;
-    engineSel = 0;
-    goto Lsetup;
-
-Lsetup:
+    /* Tear the current engine down (shared by every selection). */
     if (engineSel == 0 || engineSel == 3) {
         for (i = 0; i < 4; i++)
             sceDisplay_driver_3E17FE8D(i, 0, 0, 3, 1);
@@ -361,38 +336,29 @@ Lsetup:
         oldIntr = sceKernelCpuSuspendIntr();
         sceDmacplus_driver_A3AA8D00(0);
     }
-    if (engineSel != 0)
-        goto L1bc;
 
-    /* engineSel == 0: reprogram the framebuffer for the mode we keep. */
-    if (ctx->endRequested == 0) {
-        fbIndex = ctx->newModeIndex;
-        goto L168;
-    }
-    mode = ctx->mode;
-    if (mode == 0) {
-        fbIndex = ctx->newModeIndex;
-        goto L168;
-    }
-    if (mode == 0x6D1 || mode == 2001 || mode == 722 || mode == 978
-        || mode == 738) {
-        fbIndex = ctx->newModeIndex;
-        goto L168;
-    }
-    fbIndex = 0;
-L168:
-    if (sceKernelGetModel() != 0)
-        goto L18c;
-    if (ctx->holdMode == 2)
-        fbIndex = 0;
-L18c:
-    programFrameBufToHw(fbIndex, 480, 272, 0, 3);
-    if (ctx->sm1Operations != NULL && fbIndex == 0) {
-        sm1op = *(s32 (**)(s32))((u8 *)ctx->sm1Operations + 0x24);
-        sm1op(3);
+    if (engineSel == 0) {
+        /* Reprogram the framebuffer for the mode we keep. */
+        if (ctx->endRequested == 0) {
+            fbIndex = ctx->newModeIndex;
+        } else {
+            mode = ctx->mode;
+            if (mode == 0 || mode == 0x6D1 || mode == 2001 || mode == 722
+                || mode == 978 || mode == 738)
+                fbIndex = ctx->newModeIndex;
+            else
+                fbIndex = 0;
+        }
+        if (sceKernelGetModel() == 0 && ctx->holdMode == 2)
+            fbIndex = 0;
+        programFrameBufToHw(fbIndex, 480, 272, 0, 3);
+        if (ctx->sm1Operations != NULL && fbIndex == 0) {
+            sm1op = *(s32 (**)(s32))((u8 *)ctx->sm1Operations + 0x24);
+            sm1op(3);
+        }
     }
 
-L1bc:
+    /* eDRAM housekeeping, common to every engine selection. */
     edramAddr = sceGeEdramGetAddr();
     if (geomSel == 0) {
         s32 hw = sceGeEdramGetHwSize();
@@ -410,45 +376,42 @@ L1bc:
     if (engineSel == 0 || engineSel == 3) {
         sceKernelDisableSubIntr(SCE_VBLANK_INT, 0x12);
         sceDmacplus_driver_A3AA8D00(edramAddr);
-        goto Ldone;
-    }
-    if (engineSel != 2)
-        goto Ldone; /* engineSel == 1: nothing more to tear down */
-
-    /* engineSel == 2: snapshot the live framebuffer into eDRAM. */
-    sceDmacplus_driver_33CD36DD(0, &reg0, &reg1);
-    ccc = sceDmacplus_driver_CCCF6069(0);
-    edramAddr = sceGeEdramGetAddr();
-    if (reg1 != 0) {
-        lineBytes = 960;
-        destStride = 1024;
-        srcStride = reg0 << 1;
-    } else {
-        lineBytes = 1920;
-        destStride = 2048;
-        srcStride = reg0 << 2;
-    }
-    {
-        s32 src = ccc;
-        s32 dst = edramAddr;
-        for (i = 271; i >= 0; i--) {
-            memcpy((void *)dst, (void *)src, lineBytes);
-            src += srcStride;
-            dst += destStride;
+    } else if (engineSel == 2) {
+        /* engineSel == 2: snapshot the live framebuffer into eDRAM. */
+        sceDmacplus_driver_33CD36DD(0, &reg0, &reg1);
+        ccc = sceDmacplus_driver_CCCF6069(0);
+        edramAddr = sceGeEdramGetAddr();
+        if (reg1 != 0) {
+            lineBytes = 960;
+            destStride = 1024;
+            srcStride = reg0 << 1;
+        } else {
+            lineBytes = 1920;
+            destStride = 2048;
+            srcStride = reg0 << 2;
         }
+        {
+            s32 src = ccc;
+            s32 dst = edramAddr;
+            for (i = 271; i >= 0; i--) {
+                memcpy((void *)dst, (void *)src, lineBytes);
+                src += srcStride;
+                dst += destStride;
+            }
+        }
+        sceKernelDcacheWritebackAll();
+        edramAddr = sceGeEdramGetAddr();
+        if ((u32)reg1 < 4)
+            pixCode = (147 >> (reg1 * 2)) & 3;
+        else
+            pixCode = (s32)0x80000108;
+        sceDisplay_driver_3E17FE8D(0, edramAddr, 512, pixCode, 1);
+        sceKernelCpuResumeIntr(oldIntr);
+        sceDisplayWaitVblankStart();
+        oldIntr = sceKernelCpuSuspendIntr();
     }
-    sceKernelDcacheWritebackAll();
-    edramAddr = sceGeEdramGetAddr();
-    if ((u32)reg1 < 4)
-        pixCode = (147 >> (reg1 * 2)) & 3;
-    else
-        pixCode = (s32)0x80000108;
-    sceDisplay_driver_3E17FE8D(0, edramAddr, 512, pixCode, 1);
-    sceKernelCpuResumeIntr(oldIntr);
-    sceDisplayWaitVblankStart();
-    oldIntr = sceKernelCpuSuspendIntr();
+    /* engineSel == 1: nothing more to tear down. */
 
-Ldone:
     sceKernelCpuResumeIntr(oldIntr);
     sceDisplayEnd();
     return SCE_ERROR_OK;
@@ -1598,17 +1561,18 @@ s32 sceDisplaySetMode(s32 mode, s32 width, s32 height)
             } else {
                 modeIndex = 0;
                 effMode = 0;
-                goto apply;
             }
-            /* Recognised stored mode: pre-validate against the base index. */
-            ret = sceLcdc_driver_BAF165CE(0, width, height, 0);
-            if (ret < 0) {
-                pspSetK1(oldK1);
-                return ret;
-            }
-            if ((width & 7) != 0) {
-                pspSetK1(oldK1);
-                return SCE_ERROR_INVALID_SIZE;
+            if (modeIndex != 0) {
+                /* Recognised stored mode: pre-validate against the base index. */
+                ret = sceLcdc_driver_BAF165CE(0, width, height, 0);
+                if (ret < 0) {
+                    pspSetK1(oldK1);
+                    return ret;
+                }
+                if ((width & 7) != 0) {
+                    pspSetK1(oldK1);
+                    return SCE_ERROR_INVALID_SIZE;
+                }
             }
         } else {
             modeIndex = 0;
@@ -1639,7 +1603,6 @@ s32 sceDisplaySetMode(s32 mode, s32 width, s32 height)
         }
     }
 
-apply:
     ret = sceLcdc_driver_BAF165CE(modeIndex, width, height, 0);
     if (ret < 0) {
         pspSetK1(oldK1);
