@@ -578,6 +578,11 @@ fail:
  * that ::sceRtcGetCurrentNetworkTick can later rebuild the tick as it advances
  * with the system clock. A NULL or zero tick clears the network tick.
  *
+ * @note The real exported name for NID 0x508BA64B is unknown: psplibdoc, JPCSP
+ *       and PPSSPP all keep it as a placeholder, and it has no bare
+ *       (pre-obfuscation) NID to crack. This name is inferred from behaviour --
+ *       a u64-tick setter paired with ::sceRtcGetCurrentNetworkTick.
+ *
  * @param tick Pointer to the u64 tick to install, or NULL/zero to clear it.
  *
  * @return SCE_ERROR_OK on success, SCE_ERROR_PRIV_REQUIRED on a bad pointer.
