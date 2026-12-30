@@ -5670,9 +5670,10 @@ static s32 sub_6cf0(void)
 }
 
 /*
- * sceUsbSuspend: put the USB bus into its low-power suspended state. Tears the
- * interrupt engine down and records the pre-suspend bus state so sceUsbResume
- * can restore it. Fails in interrupt context or if already suspended.
+ * sceUsbResume: bring the USB bus back from its suspended state. Restarts the
+ * interrupt engine (sub_5a98) and re-latches the connection state, taking
+ * unk190 from 0 (suspended) back to 1 (running). Fails in interrupt context or
+ * if the bus is not currently suspended.
  */
 s32 sceUsb_driver_46EA407B(void)
 {
@@ -5716,10 +5717,10 @@ s32 sceUsb_driver_46EA407B(void)
 }
 
 /*
- * sceUsbResume: bring the USB bus back from the suspended state recorded by
- * sceUsbSuspend, restarting the interrupt engine and re-enabling the endpoints
- * that were active before the suspend. Fails in interrupt context or if not
- * currently suspended.
+ * sceUsbSuspend: put the USB bus into its low-power suspended state. Tears the
+ * interrupt engine down (sub_5cb4) and records the pre-suspend bus state so
+ * sceUsbResume can restore it, taking unk190 from 1 (running) to 0 (suspended).
+ * Fails in interrupt context or if the bus is already suspended.
  */
 s32 sceUsb_driver_1582F0A2(void)
 {
