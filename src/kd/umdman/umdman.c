@@ -3367,7 +3367,7 @@ umdManBuildReadDesc(s32 mode, u32 *desc, u32 base0, u32 len,
             desc[4] = 2048;  desc[5] = 2048;      desc[6] = 0;          desc[7] = 0;
             break;
         case 6:
-            desc[0] = base1;                      desc[2] = base2;      desc[3] = base2 + 4;
+            desc[0] = base1; desc[1] = base2;     desc[2] = base2;      desc[3] = base2 + 4;
             desc[4] = len;   desc[5] = 2048;      desc[6] = 0;          desc[7] = 0;
             break;
         case 7:
