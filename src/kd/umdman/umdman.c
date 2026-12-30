@@ -1632,7 +1632,7 @@ static __attribute__((noinline)) s32 umdManSetDvdThreadPriority(s32 priority)
  * earlier ones are restored. Returns the task thread's previous priority on
  * success, or the first error encountered.
  */
-s32 sceUmdMan_driver_266580BB(s32 priority)
+s32 sceUmdManChangeStateMachineThreadPriority(s32 priority)
 {
     s32 taskOldPriority;
     s32 ret;
