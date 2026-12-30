@@ -25,6 +25,7 @@
 #include <sysmem_sysclib.h>
 #include <sysmem_sysevent.h>
 #include <sysmem_utils_kernel.h>
+#include <syscon.h>
 #include <threadman_kernel.h>
 #include <usbbus.h>
 
@@ -249,6 +250,21 @@ typedef struct {
 } UsbPoolQueue;
 
 /*
+ * An accessory host-power back-end. Two instances are embedded in the control
+ * block: one drives host power over a GPIO line (used when the connector has no
+ * external power source), the other over syscon (used when it does). sub_89CC
+ * selects one into g_ctrl.accBackend from the connected power type and the rest
+ * of the driver reaches the hardware only through these five entries.
+ */
+typedef struct {
+    s32 (*attach)(void);    /* bind the back-end to the hardware (slot 0) */
+    s32 (*detach)(void);    /* release it (slot 1) */
+    s32 (*powerOn)(void);   /* turn host power on (slot 2) */
+    s32 (*powerOff)(void);  /* turn host power off (slot 3) */
+    s32 (*sync)(void);      /* wait for / settle a pending power change (slot 4) */
+} UsbAccessoryBackend;
+
+/*
  * The USB bus driver's global control block. A single instance lives in the
  * module's .data/.bss. Fields are named as they are identified; offsets that
  * are not yet understood are kept as reserved padding so that every known
@@ -300,28 +316,47 @@ typedef struct {
     /* 0x19C */ s32 descState;               /* inferred: descriptor-table state; unk120 points here */
     u8  reserved_1a0[0x1DC - 0x1a0];
     /* 0x1DC */ SceSysEventHandler sysEvent;  /* registered by sub_7564 on suspend power-up (0x1DC..0x21C) */
-    u8  reserved_21c[0x244 - 0x21C];         /* built-in accessory/bus-driver vtables (reached only via
-                                                .data function pointers; a separate reconstruction stage) */
+    /* 0x21C */ UsbAccessoryBackend accNoPower;   /* GPIO host-power back-end */
+    /* 0x230 */ UsbAccessoryBackend accHostPower; /* syscon host-power back-end */
     /* 0x244 */ const char *gpsDebugName;    /* "USBGpsDebug_Driver" (init data) */
     u8  reserved_248[0x640 - 0x248];
     /* 0x640 */ struct UsbDriver *driverList; /* head of the registered driver list */
     /* 0x644 */ s32 accUseHostPower;         /* accessory host-power request flag */
-    /* 0x648 */ void *acc648;
+    /* 0x648 */ const UsbAccessoryBackend *accBackend; /* selected host-power back-end */
     /* 0x64c */ s32 accHostPowerStat;
     /* 0x650 */ s32 accAuthStat;             /* accessory authentication status */
-    u8  reserved_654[0x6bc - 0x654];
+    /* 0x654 */ SceSysconPacket accSysconPkt; /* host-power command packet (0x654..0x6B4) */
+    /* 0x6b4 */ s32 accPwrInFlight;          /* inferred: level of the in-flight syscon host-power command (-1 = none) */
+    /* 0x6b8 */ s32 accPwrPending;           /* inferred: queued next host-power level (-1 = none) */
     /* 0x6bc */ s32 gpsDebugFlag;            /* bit0 tracks the GPS-debug driver */
     u8  reserved_6c0[0x6c4 - 0x6c0];
 } UsbBusCtrl;
 
+/* System-event worker (sub_75a4) and the two accessory back-ends' vtable
+   entries. These are taken as .data initializers below, so they are declared
+   ahead of the control block. */
+static s32  sub_75a4(s32 eventId, char *eventName, void *param, s32 *result);
+static s32  sub_8bd0(void);   /* no-power: attach  */
+static s32  sub_8c0c(void);   /* no-power: detach  */
+static s32  sub_8c30(void);   /* no-power: powerOn */
+static s32  sub_8c4c(void);   /* no-power: powerOff*/
+static s32  sub_8c68(void);   /* no-power: sync    */
+static s32  sub_8c70(void);   /* host-power: attach  */
+static s32  sub_8cac(void);   /* host-power: detach  */
+static s32  sub_8760(void);   /* host-power: powerOn */
+static s32  sub_87fc(void);   /* host-power: powerOff*/
+static s32  sub_8884(void);   /* host-power: sync    */
+
 static UsbBusCtrl g_ctrl = {
     .gpsDebugName = "USBGpsDebug_Driver",
-    /* The system-event handler the suspend path registers. Its .handler points,
-       in the retail .data image, at the built-in sysevent worker (sub_75a4),
-       which belongs to the same deferred cluster as the accessory/bus vtables
-       and is reconstructed in a separate stage; it is left NULL here. */
+    /* The system-event handler the suspend path registers; its worker runs the
+       accessory back-end and the controller power sequence on sleep/wake. */
     .sysEvent = { .size = sizeof(SceSysEventHandler), .name = "SceUsb",
-                  .typeMask = 0x00FFFF00 },
+                  .typeMask = 0x00FFFF00, .handler = sub_75a4 },
+    /* The two built-in accessory host-power back-ends (retail .data vtables at
+       g_ctrl+0x21C and +0x230). */
+    .accNoPower   = { sub_8bd0, sub_8c0c, sub_8c30, sub_8c4c, sub_8c68 },
+    .accHostPower = { sub_8c70, sub_8cac, sub_8760, sub_87fc, sub_8884 },
 };
 
 /* Compile-time guard: the control block must keep the exact retail layout, or
@@ -335,8 +370,15 @@ typedef char usbbus_ctrl_layout_check[
      __builtin_offsetof(UsbBusCtrl, sema)         == 0x170 &&
      __builtin_offsetof(UsbBusCtrl, unk190)       == 0x190 &&
      __builtin_offsetof(UsbBusCtrl, sysEvent)     == 0x1DC &&
+     __builtin_offsetof(UsbBusCtrl, accNoPower)   == 0x21C &&
+     __builtin_offsetof(UsbBusCtrl, accHostPower) == 0x230 &&
      __builtin_offsetof(UsbBusCtrl, gpsDebugName) == 0x244 &&
      __builtin_offsetof(UsbBusCtrl, driverList)   == 0x640 &&
+     __builtin_offsetof(UsbBusCtrl, accBackend)   == 0x648 &&
+     __builtin_offsetof(UsbBusCtrl, accSysconPkt) == 0x654 &&
+     __builtin_offsetof(UsbBusCtrl, accPwrInFlight) == 0x6B4 &&
+     __builtin_offsetof(UsbBusCtrl, accPwrPending)  == 0x6B8 &&
+     __builtin_offsetof(UsbBusCtrl, gpsDebugFlag) == 0x6BC &&
      sizeof(UsbBusCtrl)                           == 0x6C4) ? 1 : -1];
 
 /* Empty reserved hook invoked at module start (retail: returns 0, no side effects).
@@ -2051,7 +2093,7 @@ static void sub_8afc(void) __attribute__((noinline));
 static void sub_8afc(void)
 {
     if (g_ctrl.accUseHostPower != 0 && g_ctrl.accHostPowerStat != 0) {
-        (*(void (**)(void))((char *)g_ctrl.acc648 + 12))();
+        g_ctrl.accBackend->powerOff();
         g_ctrl.accHostPowerStat = 0;
     }
 }
@@ -2216,7 +2258,7 @@ static void sub_8aa8(void) __attribute__((noinline));
 static void sub_8aa8(void)
 {
     if (g_ctrl.accUseHostPower != 0 && g_ctrl.accHostPowerStat == 0) {
-        (*(void (**)(void))((char *)g_ctrl.acc648 + 8))();
+        g_ctrl.accBackend->powerOn();
         g_ctrl.accHostPowerStat = 1;
     }
 }
@@ -3142,6 +3184,12 @@ static s32 sub_0b24(s32 pid)
     g_ctrl.fsConfigBuf = r;
     if (r == NULL)
         sceKernelDeleteFpl(g_ctrl.fpl178);
+    /* FW BUG (6.60): on a full-speed build failure retail frees fpl178 and
+       falls through instead of returning an error (unlike the symmetric
+       high-speed path below). With no high-speed descriptor it then returns 0
+       with fsConfigBuf == NULL, so the activate path dereferences a NULL
+       config. Preserved as-is to match retail (verified at disasm 0x0B58 ->
+       0x0BB0 -> 0x0B64). */
     needHs = g_ctrl.hsDevDescBuf;
     if (needHs == NULL)
         return 0;
@@ -3346,6 +3394,9 @@ static SceUInt sub_5094(void *arg) USB_ISR_USED;
 static void sub_4b60(void) USB_ISR_USED;
 static s32  sub_6cf0(void) USB_ISR_USED;
 static s32  sub_5a98(void) USB_ISR_USED;
+static s32  sub_7620(void) USB_ISR_USED;
+static s32  sub_7788(void) USB_ISR_USED;
+static s32  sub_8b4c(void);
 s32 sceUsb_driver_46EA407B(void);
 s32 sceUsb_driver_1582F0A2(void);
 
@@ -3654,20 +3705,118 @@ static s32 sub_7564(void)
     return sceKernelRegisterSysEventHandler(&g_ctrl.sysEvent);
 }
 
+/* System-event worker for the suspend phase that powers the controller down for
+   sleep: stop the drivers if the device was enumerated, gate the clocks and,
+   on the early Baryon revisions, pull the external D+ pull-up down over GPIO,
+   then detach the accessory back-end. */
+// Subroutine sub_7620 - Address 0x00007620
+static s32 sub_7620(void)
+{
+    s32 baryon;
+
+    if (g_ctrl.unkE4 == 32)              /* already powered down */
+        return 0;
+    g_ctrl.unkE4 = 32;
+    if (g_ctrl.unkE8 == 512 && g_ctrl.unkEC == 32)
+        sub_38bc();
+    if (g_ctrl.unkF0 == 2) {
+        s32 i;
+        sub_22b0();
+        for (i = 0; i < g_ctrl.totalEndpoints; i++)
+            sub_26d4(i);
+        g_ctrl.unkF0 = 1;
+    }
+    if (g_ctrl.hsDevDescBuf != NULL)
+        g_ctrl.unkE0 = 2;
+    sceKernelDisableIntr(59);
+    sceKernelDisableIntr(58);
+    sub_57fc(0);
+    sub_58d8(0);
+    if (g_ctrl.unkE8 == 512) {
+        baryon = (_sceSysconGetBaryonVersion() >> 16) & 0xFF;
+        if ((u32)(baryon - 48) < 2) {
+            HW(USB_TACHYON_CTRL) |= 1;
+            sceGpioPortClear(4);
+            sceGpioSetPortMode(2, 2);
+        }
+    }
+    sub_8b74();
+    g_ctrl.unkEC = 16;
+    sub_79c();
+    return 0;
+}
+
+/* System-event worker for the resume phase that powers the controller back up:
+   re-latch the controller, re-select and attach the accessory back-end, and if
+   the device was running before sleep restore its clocks and D+ line. */
+// Subroutine sub_7788 - Address 0x00007788
+static s32 sub_7788(void)
+{
+    s32 baryon;
+
+    if (g_ctrl.unkE4 == 16)              /* already powered up */
+        return 0;
+    HW(0xBC000050) |= 0x20000;
+    sceSysregUsbAcquireIntr(sceSysregUsbQueryIntr());
+    pspSync();
+    sub_89cc();
+    sub_57fc(1);
+    g_ctrl.unkE4 = 16;
+    if (sceSysregUsbGetConnectStatus() != 0)
+        g_ctrl.unkEC = 32;
+    sub_79c();
+    sceKernelEnableIntr(58);
+    sceKernelEnableIntr(59);
+    if (g_ctrl.unkE8 != 512)             /* was not running before sleep */
+        return 0;
+    baryon = (_sceSysconGetBaryonVersion() >> 16) & 0xFF;
+    if ((u32)(baryon - 48) < 2) {
+        sceGpioSetPortMode(2, 0);
+        sceGpioPortSet(4);
+        HW(USB_TACHYON_CTRL) &= ~1;
+    }
+    sub_58d8(1);
+    sub_8a68();
+    sub_8aa8();
+    if (g_ctrl.unkEC != 32)
+        return 0;
+    sub_5d88();
+    return 0;
+}
+
+/* The registered system-event handler: it only acts on the three phases of the
+   suspend/resume sequence that the USB controller participates in. */
+// Subroutine sub_75A4 - Address 0x000075A4
+static s32 sub_75a4(s32 eventId, char *eventName __attribute__((unused)),
+                    void *param __attribute__((unused)),
+                    s32 *result __attribute__((unused)))
+{
+    switch (eventId) {
+    case SCE_SYSTEM_SUSPEND_EVENT_PHASE0_14:    /* 0x0000400E */
+        return sub_7620();
+    case SCE_SYSTEM_RESUME_EVENT_PHASE0_14:     /* 0x0001000E */
+        return sub_7788();
+    case SCE_SYSTEM_RESUME_EVENT_PHASE1_2:      /* 0x00100002 */
+        return sub_8b4c();
+    default:
+        return 0;
+    }
+}
+
 /* Select the accessory host-power back-end from the connected power type and
    reset its state, then invoke its probe entry (vtable slot 0). */
 // Subroutine sub_89CC - Address 0x000089CC
 static void sub_89cc(void)
 {
-    if (g_ctrl.acc648 == NULL) {
+    if (g_ctrl.accBackend == NULL) {
         if (_sceSysconGetUsbPowerType() != 0)
-            g_ctrl.acc648 = (char *)&g_ctrl + 0x230;
+            g_ctrl.accBackend = &g_ctrl.accHostPower;
         else
-            g_ctrl.acc648 = (char *)&g_ctrl + 0x21C;
+            g_ctrl.accBackend = &g_ctrl.accNoPower;
     }
     g_ctrl.accHostPowerStat = 0;
     g_ctrl.accAuthStat = 0;
-    (*(void (**)(void))g_ctrl.acc648)();
+    g_ctrl.accBackend->attach();
 }
 
 /* Accessory host-power back-end: drop host power if it was taken (vtable slot
@@ -3676,10 +3825,225 @@ static void sub_89cc(void)
 static void sub_8b74(void)
 {
     if (g_ctrl.accHostPowerStat != 0) {
-        (*(void (**)(void))((char *)g_ctrl.acc648 + 12))();
+        g_ctrl.accBackend->powerOff();
         g_ctrl.accHostPowerStat = 0;
     }
-    (*(void (**)(void))((char *)g_ctrl.acc648 + 4))();
+    g_ctrl.accBackend->detach();
+}
+
+/* Accessory refresh entry (vtable slot 4): run the selected back-end's own
+   settle routine. On resume the sysevent worker calls it to let the host-power
+   source finish any change it had in flight. */
+// Subroutine sub_8B4C - Address 0x00008B4C
+static s32 sub_8b4c(void)
+{
+    return g_ctrl.accBackend->sync();
+}
+
+/* ---------------------------------------------------------------------- *
+ *  No-power accessory back-end (g_ctrl.accNoPower).                      *
+ *                                                                        *
+ *  Drives host power over GPIO port 23 (output / Hi-Z) with the 5V rail  *
+ *  on GPIO 0x800000. Used when the connected accessory has no power type *
+ *  reported by syscon.                                                   *
+ * ---------------------------------------------------------------------- */
+
+/* Slot 0 (attach): make GPIO 23 an output and clear the 5V rail. */
+// Subroutine sub_8BD0 - Address 0x00008BD0
+static s32 sub_8bd0(void)
+{
+    s32 ret = sceGpioSetPortMode(23, 0);
+    if (ret >= 0) {
+        sceGpioPortClear(0x800000);
+        ret = 0;
+    }
+    return ret;
+}
+
+/* Slot 1 (detach): return GPIO 23 to its default (mode 2). */
+// Subroutine sub_8C0C - Address 0x00008C0C
+static s32 sub_8c0c(void)
+{
+    sceGpioSetPortMode(23, 2);
+    return 0;
+}
+
+/* Slot 2 (power on): raise the 5V rail. */
+// Subroutine sub_8C30 - Address 0x00008C30
+static s32 sub_8c30(void)
+{
+    return sceGpioPortSet(0x800000);
+}
+
+/* Slot 3 (power off): drop the 5V rail. */
+// Subroutine sub_8C4C - Address 0x00008C4C
+static s32 sub_8c4c(void)
+{
+    return sceGpioPortClear(0x800000);
+}
+
+/* Slot 4 (sync): nothing to settle for the GPIO back-end. */
+// Subroutine sub_8C68 - Address 0x00008C68
+static s32 sub_8c68(void)
+{
+    return 0;
+}
+
+/* ---------------------------------------------------------------------- *
+ *  Host-power accessory back-end (g_ctrl.accHostPower).                  *
+ *                                                                        *
+ *  Drives host power by asking syscon (command 0x55) to switch the 5V    *
+ *  supply and tracks the request through a small coalescing state        *
+ *  machine over accPwrInFlight/accPwrPending, so a new request issued     *
+ *  while a syscon command is still running is deferred until it          *
+ *  completes in sub_892C.                                                *
+ * ---------------------------------------------------------------------- */
+
+static s32 sub_88d8(s32 level);
+static s32 sub_892c(SceSysconPacket *packet, void *argp);
+static void sub_8d1c(s32 enable, void *argp);
+
+/* Issue the syscon 5V-supply command (tx: 0x55, len 3, level) asynchronously,
+   with sub_892C as its completion callback. */
+// Subroutine sub_88D8 - Address 0x000088D8
+static s32 sub_88d8(s32 level)
+{
+    s32 ret;
+
+    g_ctrl.accSysconPkt.tx[0] = 0x55;
+    g_ctrl.accSysconPkt.tx[1] = 3;
+    g_ctrl.accSysconPkt.tx[2] = (u8)level;
+    ret = sceSysconCmdExecAsync(&g_ctrl.accSysconPkt, 0, sub_892c, NULL);
+    return (ret < 0) ? ret : 0;
+}
+
+/* Completion callback for the 5V-supply command: when the command finishes,
+   issue the pending request (if any) and, for a power-on command that the
+   supply has not acknowledged yet, ask to be run again. */
+// Subroutine sub_892C - Address 0x0000892C
+static s32 sub_892c(SceSysconPacket *packet, void *argp __attribute__((unused)))
+{
+    s32 level;
+
+    /* rx[2] == 0x82 marks the command acknowledged; otherwise, a power-on
+       (tx[2] == 1) that syscon still reports as off and with nothing newer
+       queued is retried (callback return 2). */
+    if (packet->rx[2] != 0x82 && packet->tx[2] == 1
+        && sceSyscon_driver_DF20C984() == 0 && g_ctrl.accPwrPending == -1)
+        return 2;
+
+    level = g_ctrl.accPwrPending;
+    if (level == -1) {
+        g_ctrl.accPwrInFlight = -1;
+        return 0;
+    }
+    g_ctrl.accPwrPending = -1;
+    g_ctrl.accPwrInFlight = level;
+    if (sub_88d8(level) < 0)
+        g_ctrl.accPwrInFlight = -1;
+    return 0;
+}
+
+/* syscon external-power state callback: when we are meant to be supplying host
+   power (accHostPowerStat != 0) and the external source has dropped, drive our
+   own 5V supply on; in every other case drive it off.
+   (inferred: the callback's argument is 0 when the external supply is absent.) */
+// Subroutine sub_8D1C - Address 0x00008D1C
+static void sub_8d1c(s32 enable, void *argp __attribute__((unused)))
+{
+    if (g_ctrl.accHostPowerStat != 0 && enable == 0)
+        sub_8760();
+    else
+        sub_87fc();
+}
+
+/* Slot 0 (attach): reset the request state and register the cable callback. */
+// Subroutine sub_8C70 - Address 0x00008C70
+static s32 sub_8c70(void)
+{
+    g_ctrl.accPwrPending = -1;
+    g_ctrl.accPwrInFlight = -1;
+    sceSyscon_driver_6C388E02(sub_8d1c, NULL);
+    return 0;
+}
+
+/* Slot 1 (detach): unregister the cable callback and drain any in-flight
+   command. */
+// Subroutine sub_8CAC - Address 0x00008CAC
+static s32 sub_8cac(void)
+{
+    sceSyscon_driver_6C388E02(NULL, NULL);
+    while (g_ctrl.accPwrInFlight != -1) {
+        if (sceSysconCmdSync(&g_ctrl.accSysconPkt, 0) < 0)
+            break;
+    }
+    return 0;
+}
+
+/* Slot 2 (power on): request the 5V supply on, coalescing with any command
+   already running. */
+// Subroutine sub_8760 - Address 0x00008760
+static s32 sub_8760(void)
+{
+    if (sceSyscon_driver_DF20C984() != 0)   /* supply not available */
+        return 0;
+    switch (g_ctrl.accPwrInFlight) {
+    case -1:                                /* idle: issue it now */
+        sub_88d8(1);
+        g_ctrl.accPwrInFlight = 1;
+        break;
+    case 0:                                 /* off command running: queue on */
+        if (g_ctrl.accPwrPending == -1)
+            g_ctrl.accPwrPending = 1;
+        break;
+    case 1:                                 /* on command running: cancel a queued off */
+        if (g_ctrl.accPwrPending == 0)
+            g_ctrl.accPwrPending = -1;
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+/* Slot 3 (power off): request the 5V supply off, coalescing with any command
+   already running. */
+// Subroutine sub_87FC - Address 0x000087FC
+static s32 sub_87fc(void)
+{
+    switch (g_ctrl.accPwrInFlight) {
+    case 0:                                 /* off command running: cancel a queued on */
+        if (g_ctrl.accPwrPending == 1)
+            g_ctrl.accPwrPending = -1;
+        break;
+    case 1:                                 /* on command running: queue off */
+        if (g_ctrl.accPwrPending == -1)
+            g_ctrl.accPwrPending = 0;
+        break;
+    case -1:                                /* idle: issue it now */
+        sub_88d8(0);
+        g_ctrl.accPwrInFlight = 0;
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+/* Slot 4 (sync): block until the in-flight command finishes. */
+// Subroutine sub_8884 - Address 0x00008884
+static s32 sub_8884(void)
+{
+    s32 ret;
+
+    if (g_ctrl.accPwrInFlight == -1)
+        return 0;
+    ret = sceSysconCmdSync(&g_ctrl.accSysconPkt, 1);
+    if (ret < 0)
+        return 0;
+    if (ret != 0)
+        return 0x80010010;              /* inferred: syscon-busy error */
+    return 0;
 }
 
 /* USB interrupt 58 handler: the controller signalled bus suspend. */
