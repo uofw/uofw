@@ -218,7 +218,7 @@ s32 sceAtaDoSoftResetBit(void);
  * Program the fixed AHB bridge configuration word: writes 0x00010100 to the
  * AHB control register at 0xBD600038. Takes no arguments.
  */
-void sceAta_driver_A06499E5(void);
+void sceAtaAhbSetAHBMasterCtl(void);
 
 /**
  * Enable or disable the AHB host bridge run bit (bit 0 of the AHB control
@@ -229,6 +229,6 @@ void sceAta_driver_A06499E5(void);
  *
  * @return 0.
  */
-s32 sceAta_driver_A52D77C0(s32 enable);
+s32 sceAtaAhbSetAHBusMaster(s32 enable);
 
 #endif /* ATA_H */

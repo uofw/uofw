@@ -621,7 +621,7 @@ void *sceAtaAhbGetAtaBlock(void)
 }
 
 /** Assert the controller reset / disable strobe. */
-void sceAta_driver_4222D6F3(void)
+void sceAtaAhbIDEResetAssert(void)
 {
     pspSync();
     ATA_AHB(ATA_AHB_RESET) = 0;
@@ -629,7 +629,7 @@ void sceAta_driver_4222D6F3(void)
 }
 
 /** Release the controller reset / enable strobe. */
-void sceAta_driver_4D225674(void)
+void sceAtaAhbIDEResetNegate(void)
 {
     pspSync();
     ATA_AHB(ATA_AHB_RESET) = 1;
@@ -645,7 +645,7 @@ void sceAtaAhbEnableIntr(u32 mask)
 }
 
 /** Read the controller control / status register. */
-s32 sceAta_driver_80FFF6B3(u32 *out)
+s32 sceAtaAhbGetAHBusMaster(u32 *out)
 {
     if (out == NULL)
         return 0x800001FF;
@@ -654,7 +654,7 @@ s32 sceAta_driver_80FFF6B3(u32 *out)
 }
 
 /** Program the fixed controller configuration word. */
-void sceAta_driver_A06499E5(void)
+void sceAtaAhbSetAHBMasterCtl(void)
 {
     ATA_AHB(ATA_AHB_REG38) = 0x00010100;
     pspSync();
@@ -664,7 +664,7 @@ void sceAta_driver_A06499E5(void)
  * Set or clear the control register's enable bit, gated on its ready bit. When
  * clearing, the acknowledge is re-issued while the ready bit remains set.
  */
-s32 sceAta_driver_A52D77C0(s32 enable)
+s32 sceAtaAhbSetAHBusMaster(s32 enable)
 {
     u32 reg = ATA_AHB(ATA_AHB_CTRL);
 
@@ -734,7 +734,7 @@ void sceAtaDisplayReqSense(void)
 /* ------------------------------------------------------------------------- */
 
 /** Register the primary handler (func + its gp), interrupts disabled. */
-void sceAta_driver_B13F6489(void *func)
+void sceAtaRegisterMediumPresentCallBack(void *func)
 {
     s32 intr = sceKernelCpuSuspendIntr();
     g_ata.handlerFunc = func;
@@ -772,7 +772,7 @@ s32 sceAtaSetDescriptorTableIntr(void *func, s32 arg)
 }
 
 /** Register event callback 2 (func + arg + gp), interrupts disabled. */
-s32 sceAta_driver_649D9DC2(void *func, s32 arg)
+s32 sceAtaSetIordyIntr(void *func, s32 arg)
 {
     s32 intr = sceKernelCpuSuspendIntr();
     g_ata.cb[2].func = func;
@@ -798,7 +798,7 @@ s32 sceAtaSetBusErrorIntr(void *func, s32 arg)
 /* ------------------------------------------------------------------------- */
 
 /** Register the extra driver callback (func + gp), interrupts disabled. */
-s32 sceAta_driver_C144826E(void *func)
+s32 sceAtaSetCreatAtapiCmd(void *func)
 {
     s32 intr = sceKernelCpuSuspendIntr();
     g_ata.cb5Func = func;
