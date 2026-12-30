@@ -10,9 +10,10 @@
  *    status, read/seek/cache requests and insert/eject callbacks.
  * Version: 6.60
  *
- * Reverse engineering from scratch is in progress; functions still marked
- * "TODO: reverse" are documented stubs. Retail reference addresses (6.60
- * umdman.prx, .text linked at 0) are given in comments for cross-checking.
+ * Reverse engineered from the retail 6.60 umdman.prx; every export has a
+ * full body. Retail reference addresses (.text linked at 0) are given in
+ * comments for cross-checking. The two sceAta AHB-master imports resolve
+ * against sceAta_driver (see uofw PR #167).
  */
 
 #include <common_header.h>
@@ -771,9 +772,8 @@ static s32 umdManDispatchInsEject(s32 event, s32 arg2)
             if (ret < 0)
                 return ret;
             /*
-             * Insert events (bit 0x10) finish by reconciling the swapped disc.
-             * sceUmdManGetUmdDrive / umdManHandleMediaSwap are ATA-pending,
-             * so this tail is inert until the libsceAta_driver stub lands.
+             * Insert events (bit 0x10) finish by reconciling the swapped disc
+             * through sceUmdManGetUmdDrive / umdManHandleMediaSwap.
              */
             if ((event & 0x10) != 0)
                 ret = umdManHandleMediaSwap(
@@ -785,7 +785,7 @@ static s32 umdManDispatchInsEject(s32 event, s32 arg2)
 }
 
 /* ======================================================================== */
-/* Stubs pending reverse engineering                                        */
+/* SPK-restart DMA bridge helpers                                           */
 /* ======================================================================== */
 
 /*
@@ -1195,7 +1195,7 @@ s32 module_reboot_before(void *arg0, s32 arg1, s32 arg2, s32 arg3)
     return 0;
 }
 
-/* ---- remaining exports (stubs) ---- */
+/* ---- remaining SPK / query exports ---- */
 
 // 0x2148  0xf5b8ed7b
 /* Decode the SPK format-version word into a small version code: bit 16 set
