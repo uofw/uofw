@@ -6029,6 +6029,102 @@ s32 sub_11944(void *hwDev, const u8 *ev)
     return 0;
 }
 
+s32 sub_dfa8(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    s32 x = (s16)(((u32)ev[9] << 8) | ev[8]);
+
+    memset(msg, 0, 188);
+    if (x < 0)
+        *(u32 *)((u8 *)msg + 8) = 260;
+    else if (x < 2)
+        *(u32 *)((u8 *)msg + 8) = x;
+    else
+        *(u32 *)((u8 *)msg + 8) = 259;
+    if (ev[13] != 0)
+        *(u32 *)((u8 *)msg + 16) = 0;
+    else if (ev[12] == 1)
+        *(u32 *)((u8 *)msg + 16) = 2;
+    else if (ev[12] == 2)
+        *(u32 *)((u8 *)msg + 16) = 3;
+    else
+        *(u32 *)((u8 *)msg + 16) = 4;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_123dc(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 b = ev[8];
+    u32 field2;
+
+    memset(msg, 0, 188);
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    if (b & 3)
+        *(u32 *)((u8 *)msg + 8) = 263;
+    else
+        *(u32 *)((u8 *)msg + 8) = 264;
+    if (b & 5)
+        *(u32 *)((u8 *)msg + 16) = 0;
+    else
+        *(u32 *)((u8 *)msg + 16) = 1;
+    field2 = ((u32)ev[11] << 8) | ev[10];
+    if (field2 == 1)
+        *(u32 *)((u8 *)msg + 20) = 0;
+    else if (field2 == 2)
+        *(u32 *)((u8 *)msg + 20) = 1;
+    else
+        *(u32 *)((u8 *)msg + 20) = 0xffff;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+/*
+ * 0x124c8: field2 selects between tagging the message (type 265) and reporting
+ * a 16-bit value at +16. (Retail materializes a sentinel 266 for the movz/beq
+ * test but never stores it; observably only the two branches below happen.)
+ */
+s32 sub_124c8(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 field2;
+
+    memset(msg, 0, 188);
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    field2 = ((u32)ev[9] << 8) | ev[8];
+    if (field2 != 0)
+        *(u32 *)((u8 *)msg + 8) = 265;
+    else
+        *(u32 *)((u8 *)msg + 16) = ((u32)ev[11] << 8) | ev[10];
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_12a84(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 f = ((u32)ev[9] << 8) | ev[8];
+
+    memset(msg, 0, 188);
+    if (f == 0 || f == 2 || f == 4 || f == 6)
+        *(u32 *)((u8 *)msg + 8) = 1039;
+    else
+        *(u32 *)((u8 *)msg + 8) = 1038;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
 /*
  * Byte-swap a buffer in place (retail 0xb398). Each full 32-bit word is
  * endian-reversed; a trailing partial word of 1..3 bytes is reversed and then
