@@ -5729,6 +5729,84 @@ s32 sub_11f10(void *hwDev, const u8 *ev)
     return 0;
 }
 
+s32 sub_12078(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 9;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+/*
+ * Several handlers read the event not from the dispatcher's packet argument but
+ * from the device receive buffer directly: pkt = *(dev+0x40) + 4, where dev is
+ * hwDev+0xB8. (The dispatcher passes the same pointer, so the result matches.)
+ */
+s32 sub_11d48(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *dev = *(void **)((u8 *)hwDev + 0xB8);
+    const u8 *pkt = *(u8 **)((u8 *)dev + 0x40) + 4;
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    (void)ev;
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 6;
+    if ((((u32)pkt[7] << 8) | pkt[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_11ae4(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *dev = *(void **)((u8 *)hwDev + 0xB8);
+    const u8 *pkt = *(u8 **)((u8 *)dev + 0x40) + 4;
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    (void)ev;
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 14;
+    if ((((u32)pkt[7] << 8) | pkt[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_e1ec(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 b;
+
+    memset(msg, 0, 188);
+    if ((((u32)ev[9] << 8) | ev[8]) == 0)
+        *(u32 *)((u8 *)msg + 8) = 268;
+    else
+        *(u32 *)((u8 *)msg + 8) = 267;
+    b = ev[10];
+    if (b & 4)
+        *(u32 *)((u8 *)msg + 16) = 0;
+    else if (b & 2)
+        *(u32 *)((u8 *)msg + 16) = 1;
+    else
+        *(u32 *)((u8 *)msg + 16) = 2;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
 /*
  * Byte-swap a buffer in place (retail 0xb398). Each full 32-bit word is
  * endian-reversed; a trailing partial word of 1..3 bytes is reversed and then
