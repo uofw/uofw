@@ -929,6 +929,17 @@ s32 sub_c9a4(void *hwDev)
 }
 
 /*
+ * No-op DMA-operation completion callback (retail 0xbe6c). Registered with the
+ * DMA channel by sub_bb94; it ignores its arguments and always returns 0.
+ */
+int sub_be6c(int arg0, int arg1)
+{
+    (void)arg0;
+    (void)arg1;
+    return 0;
+}
+
+/*
  * Synchronise the device DMA operation (retail 0xaf30). When `poll` is set it
  * first issues a non-blocking sync (sceKernelDmaOpSync(op, 0, 0)); a result of
  * 0 or more, or any error other than -1, is returned directly, and only the
