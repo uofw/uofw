@@ -62,6 +62,7 @@ extern s32 sceNetIfhandle_driver_AE81C0CB(void *iface, void *macAddr,
 extern void *sceNetIfhandle_driver_D5AD6DEA(void *iface);
 extern s32 sceNetIfhandle_driver_F94BAF52(void *arg, s32 a, u32 b);
 extern s32 sceNetIfhandle_driver_FD8585E1(s32 a, s32 b);
+extern s32 sceNetIfhandle_driver_263767F6(void *iface, s32 cmd, s32 arg);
 
 /*
  * uOFW note: value taken from the 6.60 disassembly; no published SCE name.
@@ -173,6 +174,11 @@ static u8 g_wlanNotifyCounter;
  * (1, 2, 5.5, 11, 22 Mbit/s); indexed when patching a scan entry's rate byte. */
 static const u32 g_wlanRateTemplate[6] = { 0, 2, 4, 0x0B, 0x16, 0x2C };
 
+/* Mailbox message posted to the worker when the WLAN hardware switch toggles
+ * (retail .data 0x98): word[2] carries the 0x80000006 command, word[6] the
+ * state (3 = switch event pending, low bit marks it already queued). */
+static u32 g_wlanSwitchMsg[8];
+
 /*
  * Forward declaration for the device re-initialisation / power sequence
  * (reverse-engineering in progress). It becomes an internal static once its body
@@ -258,6 +264,7 @@ static void *sub_8bf0(WlanContext *ctx);
  */
 static s32  sub_157c(SceSize args, void *argp);
 static void sub_29dc(s32 enable, void *argp);
+static SceUInt sub_4cf0(void *common);
 
 /*
  * Create the driver's private memory pool (retail 0x8b24): a single kernel VPL
@@ -5586,8 +5593,55 @@ static s32 sub_1625c(void *hwDev, s32 a, s32 b, s32 c, s32 d)
 __attribute__((noipa)) static void *sub_8bf0(WlanContext *ctx) { (void)ctx; return NULL; }
 /* 0x157c: "SceWlanMac" command/worker thread entry. */
 __attribute__((noipa)) static s32 sub_157c(SceSize args, void *argp) { (void)args; (void)argp; return 0; }
-/* 0x29dc: Wi-Fi hardware-switch syscon callback. */
-__attribute__((noipa)) static void sub_29dc(s32 enable, void *argp) { (void)enable; (void)argp; }
+/*
+ * Wi-Fi hardware-switch syscon callback (retail 0x29dc). argp is the WlanContext.
+ * Ignored entirely while the context has the 0x2000 "suspended" bit set. When
+ * the switch turns OFF it arms a ~1.68 s alarm (sub_4cf0) unless one is already
+ * pending, clears the enabled flag and tells the network interface the link is
+ * down (cmd 4). When it turns ON it cancels any pending alarm, sets the enabled
+ * flag, tells the interface the link is up (cmd 3) and, under an interrupt lock,
+ * queues an 0x80000006 switch message to the worker mailbox if not already queued.
+ */
+static void sub_29dc(s32 enable, void *argp)
+{
+    u8 *ctx = (u8 *)argp;
+
+    if ((*(u32 *)ctx & 0x2000) != 0)
+        return;
+
+    if (enable == 0) {
+        s32 alarm = *(s32 *)(ctx + 0x1C8);
+
+        *(s32 *)(ctx + 0x1D0) = 0;
+        if (alarm == 0) {
+            s32 uid = sceKernelSetAlarm(0x186A00, sub_4cf0, ctx);
+            *(s32 *)(ctx + 0x1C8) = (uid > alarm) ? uid : alarm;
+        }
+        if (*(void **)(ctx + 0x188) != NULL)
+            sceNetIfhandle_driver_263767F6((void *)(ctx + 0x188), 4, 0);
+    } else {
+        s32 flags;
+
+        *(s32 *)(ctx + 0x1D0) = 1;
+        if (*(s32 *)(ctx + 0x1C8) != 0) {
+            sceKernelCancelAlarm(*(SceUID *)(ctx + 0x1C8));
+            *(s32 *)(ctx + 0x1C8) = 0;
+        }
+        if (*(void **)(ctx + 0x188) != NULL)
+            sceNetIfhandle_driver_263767F6((void *)(ctx + 0x188), 3, 0);
+
+        flags = sceKernelCpuSuspendIntr();
+        g_wlanSwitchMsg[2] = 0x80000006;
+        if ((g_wlanSwitchMsg[6] & 1) == 0) {
+            g_wlanSwitchMsg[6] = 3;
+            sceKernelSendMbx(*(SceUID *)(ctx + 0x174), g_wlanSwitchMsg);
+        }
+        sceKernelCpuResumeIntr(flags);
+    }
+}
+
+/* 0x4cf0: alarm handler re-arming the switch callback (not yet reversed). */
+__attribute__((noipa)) static SceUInt sub_4cf0(void *common) { (void)common; return 0; }
 
 /* ------------------------------------------------------------------------- */
 /* Aliased exports (same code address in retail, exported under a second     */
