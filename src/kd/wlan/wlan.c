@@ -929,6 +929,30 @@ s32 sub_c9a4(void *hwDev)
 }
 
 /*
+ * Synchronise the device DMA operation (retail 0xaf30). When `poll` is set it
+ * first issues a non-blocking sync (sceKernelDmaOpSync(op, 0, 0)); a result of
+ * 0 or more, or any error other than -1, is returned directly, and only the
+ * -1 ("still running") case falls through to the blocking sync. The blocking
+ * sync passes flag 2 with `mode` when `mode` is non-zero, otherwise flag 1
+ * with 0.
+ */
+s32 sub_af30(void *hwDev, s32 mode, s32 poll)
+{
+    sceKernelDmaOperation *op = *(sceKernelDmaOperation **)((u8 *)hwDev + 0xE8);
+
+    if (poll != 0) {
+        s32 r = sceKernelDmaOpSync(op, 0, 0);
+        if (r >= 0)
+            return r;
+        if (r != -1)
+            return r;
+    }
+    if (mode != 0)
+        return sceKernelDmaOpSync(op, 2, mode);
+    return sceKernelDmaOpSync(op, 1, 0);
+}
+
+/*
  * Wait on the controller IRQ event flag for a receive-path status transition
  * (retail 0xafc4). Returns 0 at once when the status register already shows the
  * ready pattern (bits 1 and 3 set); otherwise waits up to `ms` milliseconds for
