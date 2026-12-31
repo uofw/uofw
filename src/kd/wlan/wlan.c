@@ -6557,9 +6557,12 @@ __attribute__((noipa)) static s32 sub_d0ac(void *hwDev, const u8 *ev)
  * Command-engine transaction wrapper (retail 0xb120): take the command-engine
  * semaphore, run a type-2 transaction for command `cmd` into `out`, byte-swap
  * the 16-bit result the chip returns big-endian, release the semaphore and
- * return the transaction status. sub_bc8c (the raw transaction) is a WIP stub
- * of the command subsystem.
+ * return the transaction status. sub_bc8c runs the request/response transaction
+ * over the chip-I/O primitives sub_9a90 and sub_9d60, which are WIP stubs of the
+ * command subsystem.
  */
+__attribute__((noipa)) static s32 sub_9a90(void *port, const u8 *req, const u8 *arg, s32 flag);
+__attribute__((noipa)) static s32 sub_9d60(void *port, void *buf, s32 len);
 __attribute__((noipa)) static s32 sub_bc8c(void *port, s32 cmd, s32 kind, u16 *out);
 
 __attribute__((noipa)) static s32 sub_b120(void *hwDev, s32 cmd, u16 *out)
@@ -6670,12 +6673,54 @@ release:
     return ret;
 }
 
+/*
+ * Command-engine request/response transaction (retail 0xbc8c). Reject a command
+ * number of 256 or more, then write the one-byte command and kind into the
+ * request buffer and push it to the chip with sub_9a90, retrying up to five
+ * times; pull the `kind`-byte response back with sub_9d60, again up to five
+ * times; and copy the response to `out`. Returns -1 for a bad command, -3 if
+ * either phase never succeeds, 0 on success.
+ */
 __attribute__((noipa)) static s32 sub_bc8c(void *port, s32 cmd, s32 kind, u16 *out)
 {
+    u8 resp[16];
+    u8 req[2];
+    s32 i;
+
+    if ((u32)cmd >= 256)
+        return -1;
+    req[0] = (u8)cmd;
+    req[1] = (u8)kind;
+    for (i = 0; i < 5; i++) {
+        if (sub_9a90(port, &req[0], &req[1], 0) == 0)
+            break;
+    }
+    if (i == 5)
+        return -3;
+    for (i = 0; i < 5; i++) {
+        if (sub_9d60(port, resp, kind) == 0)
+            break;
+    }
+    if (i == 5)
+        return -3;
+    memcpy(out, resp, kind);
+    return 0;
+}
+
+__attribute__((noipa)) static s32 sub_9a90(void *port, const u8 *req, const u8 *arg, s32 flag)
+{
     (void)port;
-    (void)cmd;
-    (void)kind;
-    (void)out;
+    (void)req;
+    (void)arg;
+    (void)flag;
+    return 0;
+}
+
+__attribute__((noipa)) static s32 sub_9d60(void *port, void *buf, s32 len)
+{
+    (void)port;
+    (void)buf;
+    (void)len;
     return 0;
 }
 
