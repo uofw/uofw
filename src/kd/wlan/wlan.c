@@ -6475,6 +6475,54 @@ s32 sub_de20(void *hwDev, const u8 *ev)
     return 0;
 }
 
+/*
+ * 0x12e24: decodes the raw scan-result descriptor list at "src" (its extent
+ * bounded by "field") into up to "count" fixed 152-byte entries written to
+ * "buf", using the per-request template at "p14". The buffer is passed in the
+ * fifth (kernel-ABI) argument register. NOT YET REVERSED - WIP stub.
+ */
+static s32 sub_12e24(const u8 *src, u32 field, u32 count, const u8 *p14, void *buf);
+
+/*
+ * 0x11b7c: posts a scan-result list (type 2). When the event reports a non-zero
+ * entry count it allocates a count*152 result array, hangs it off msg+0x14, and
+ * fills it from the event via sub_12e24.
+ */
+s32 sub_11b7c(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 count;
+    void *buf;
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 2;
+    *(u32 *)((u8 *)msg + 12) = 0;
+    count = ev[32];
+    if (count == 0) {
+        *(u32 *)((u8 *)msg + 16) = 0;
+        *(u32 *)((u8 *)msg + 20) = 0;
+    } else {
+        *(u32 *)((u8 *)msg + 16) = count;
+        buf = wlanAllocateBuf(ctx, count * 152);
+        *(void **)((u8 *)msg + 20) = buf;
+        sub_12e24(ev + 33, ((u32)ev[31] << 8) | ev[30], count, ev + 14, buf);
+    }
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+__attribute__((noipa)) static s32 sub_12e24(const u8 *src, u32 field, u32 count,
+                                            const u8 *p14, void *buf)
+{
+    (void)src;
+    (void)field;
+    (void)count;
+    (void)p14;
+    (void)buf;
+    return 0;
+}
+
 s32 sub_11f90(void *hwDev, const u8 *ev)
 {
     WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
