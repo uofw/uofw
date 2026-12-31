@@ -5758,11 +5758,120 @@ static s32 sub_16df4(void *hwDev, s32 cmd, void *arg)
             return result;
     }
 }
-/* 0xe510: chip reset/recovery helper, called from sub_171d0 case 769. */
-__attribute__((noipa)) static s32 sub_e510(void *hwDev, s32 a1, s32 a2)
+/*
+ * 0xe510: build a chip command packet and hand it to the transmit helper.
+ * chip = *(hwDev+0xB8); the command buffer is *(chip+0x40) and the packet
+ * body starts at buf+4. A 16-bit sequence number (g_wlanTxSeqNo) is stamped
+ * into the header; the body layout is selected by cmd (0..6). Command 0 is a
+ * full association/connect request serialized field-by-field from payload;
+ * 1..6 are short control commands. The finished body is padded to a multiple
+ * of four, byte-swapped (sub_b398) and transmitted (sub_f228). Returns the
+ * per-command status (0, 1 for cmd 2, or -1 for an out-of-range command).
+ * Called from sub_171d0 case 769.
+ */
+__attribute__((noipa)) static s32 sub_e510(void *hwDev, s32 cmd, const u8 *payload)
 {
-    (void)hwDev; (void)a1; (void)a2;
-    return 0;
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    const u8 *p = payload;
+    s32 ret = 0;
+    s32 len = 0;
+    u32 seq;
+    u32 plen;
+
+    memset(b, 0, 100);
+    b[0] = 42;
+    b[1] = 0;
+
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+
+    if ((u32)cmd >= 7) {
+        ret = -1;
+        goto send;
+    }
+
+    switch (cmd) {
+    case 0: {
+        u32 w;
+        u16 h;
+
+        len = 100;
+        b[8] = 1; b[9] = 0; b[10] = 0; b[11] = 0;
+        if (p[0] == 0)
+            b[16] = 1;
+        b[17] = p[1]; b[18] = p[2]; b[19] = p[3];
+        b[20] = (p[4] == 0) ? 1 : 0;
+        b[21] = p[5]; b[22] = p[6]; b[23] = p[7];
+        w = *(const u32 *)(p + 8);
+        b[24] = (u8)w; b[25] = (u8)(w >> 8); b[26] = (u8)(w >> 16); b[27] = (u8)(w >> 24);
+        w = *(const u32 *)(p + 12);
+        b[28] = (u8)w; b[29] = (u8)(w >> 8); b[30] = (u8)(w >> 16); b[31] = (u8)(w >> 24);
+        h = *(const u16 *)(p + 16);
+        b[32] = (u8)h; b[33] = (u8)(h >> 8);
+        __builtin_memcpy(b + 34, p + 18, 16);
+        __builtin_memcpy(b + 50, p + 34, 16);
+        __builtin_memcpy(b + 66, p + 50, 4);
+        b[70] = p[54]; b[71] = p[55];
+        if (*(const u16 *)(p + 56) == 16) {
+            b[72] = 16;
+            b[73] = 0;
+            __builtin_memcpy(b + 74, *(const void *const *)(p + 60), 16);
+        }
+        b[90] = (*(const u16 *)(p + 64) != 0) ? 1 : 0;
+        b[91] = 0;
+        h = *(const u16 *)(p + 66);
+        b[92] = (u8)h; b[93] = (u8)(h >> 8);
+        __builtin_memcpy(b + 94, p + 68, 4);
+        b[98] = p[72]; b[99] = p[73];
+        break;
+    }
+    case 1:
+        len = 100;
+        b[8] = 0; b[9] = 0; b[10] = 0; b[11] = 0;
+        break;
+    case 2:
+        b[8] = 4;
+        len = 100;
+        ret = 1;
+        b[9] = 0; b[10] = 0; b[11] = 0;
+        break;
+    case 3:
+        b[8] = 7;
+        goto cmd36;
+    case 4:
+        b[8] = 9;
+        goto cmd36;
+    case 5:
+        b[8] = 10;
+        goto cmd36;
+    case 6:
+        b[8] = 11;
+    cmd36:
+        len = 100;
+        b[16] = 1;
+        b[9] = 0; b[10] = 0; b[11] = 0;
+        b[17] = 0;
+        b[18] = p[0];
+        b[19] = p[1];
+        break;
+    }
+
+send:
+    b[2] = (u8)len;
+    b[3] = (u8)((len & 0xffff) >> 8);
+    plen = (u32)len + ((0u - ((u32)len & 3)) & 3);
+    sub_b398(b, (s32)plen);
+    sub_f228(hwDev, b, (s32)plen);
+    return ret;
 }
 /*
  * 0x171d0: worker message handler. Dispatched from sub_16df4 for each queued
