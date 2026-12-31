@@ -146,6 +146,14 @@ static u32 g_wlanFaultMsg[8];
  */
 s32 wlanHwReinit(void *hwDev);
 
+/*
+ * Forward declaration for the chip-variant detection / method-table installer
+ * (retail 0xba6c, reverse-engineering in progress). Address-taken indirectly
+ * through the device object by wlanHwRxThread; a WIP weak stub below stands in
+ * until the chip method-table functions (0x137f0..0x16198) are reversed.
+ */
+s32 wlanHwChipDetect(void *hwDev);
+
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
 /* ------------------------------------------------------------------------- */
@@ -3375,6 +3383,161 @@ s32 wlanHwPowerDown(void *hwDev)
     return 0;
 }
 
+/*
+ * Receive/bring-up thread body (retail 0x95c0). Created and started by
+ * wlanHwCreateRxThread with a pointer to the device object as its single
+ * argument word. It programs the controller's startup registers, reads the
+ * chip descriptor and detects the chip variant (installing its method table),
+ * then signals the creator through the device event flag (hwDev+0xF4): bit 1 =
+ * up, bit 2 = failed. On success it runs the chip-specific service method
+ * (hwDev+0xC4) until it returns, invokes the cleanup method (hwDev+0xBC), wipes
+ * the descriptor + method table and exits the thread (status 0); on any failure
+ * it signals bit 2 and exits with status 1.
+ *
+ * Build-clean (-Wall -Wextra -Werror); funcdiff vs retail 0x95c0 = semantically
+ * equivalent (branch-sense and register allocation only). wlanHwChipDetect
+ * (0xba6c) is still a weak stub, so the chip method table it installs - and the
+ * service/cleanup methods called here through it - are not yet the real ones.
+ */
+s32 wlanHwRxThread(SceSize args, void *argp)
+{
+    u8 *d = *(u8 **)argp;
+    u8 buf[16];
+
+    (void)args;
+
+    wlanHwRegRead(d, 34, &buf[0]);              /* result discarded */
+    buf[1] = 127;
+    wlanHwRegWrite(d, 16, &buf[1]);
+    wlanHwMsifClockGate(d, 1);
+
+    if (wlanHwSetReg37Bit(d, 0) != 0)
+        goto fail;
+
+    buf[2] = 1;
+    wlanHwRegWrite(d, 38, &buf[2]);
+
+    if (wlanHwRegRead(d, 39, &buf[3]) >= 0) {
+        u8 v = buf[3];
+        if (v & 1) {
+            buf[3] = (u8)(v & ~1u);
+            if (wlanHwRegWrite(d, 39, &buf[3]) >= 0)
+                *(u32 *)(d + 8) &= ~2u;
+        } else {
+            *(u32 *)(d + 8) &= ~2u;
+        }
+    }
+
+    if (wlanHwRegRead(d, 35, &buf[4]) >= 0) {
+        if ((s8)buf[4] < 0) {
+            buf[4] = 1;
+            wlanHwRegWrite(d, 40, &buf[4]);
+        }
+    }
+
+    wlanHwReadChipDescriptor(d);
+
+    if (wlanHwChipDetect(d) != 0)
+        goto fail;
+
+    sceKernelSetEventFlag(*(SceUID *)(d + 0xF4), 1);
+
+    {
+        s32 (*service)(void *) = *(s32 (**)(void *))(d + 0xC4);
+        if (service != NULL)
+            service(d);
+    }
+    {
+        s32 (*cleanup)(void *) = *(s32 (**)(void *))(d + 0xBC);
+        if (cleanup != NULL) {
+            cleanup(d);
+            *(s32 *)(d + 0xBC) = 0;
+        }
+    }
+
+    memset(d + 0x78, 0, 62);
+    *(s32 *)(d + 0xB8) = 0;
+    *(s32 *)(d + 0xBC) = 0;
+    *(s32 *)(d + 0xC0) = 0;
+    *(s32 *)(d + 0xC4) = 0;
+    *(s32 *)(d + 0xC8) = 0;
+    *(s32 *)(d + 0xCC) = 0;
+    *(s32 *)(d + 0xD0) = 0;
+    *(s32 *)(d + 0xD4) = 0;
+    *(s32 *)(d + 0xD8) = 0;
+    *(s32 *)(d + 0xDC) = 0;
+    *(s32 *)(d + 0xE0) = 0;
+    *(s32 *)(d + 0xE4) = 0;
+
+    sceKernelExitDeleteThread(0);
+    return 0;
+
+fail:
+    sceKernelSetEventFlag(*(SceUID *)(d + 0xF4), 2);
+    sceKernelExitDeleteThread(1);
+    return 1;
+}
+
+/*
+ * Create and start the receive/bring-up thread (retail 0xb6c4), called by
+ * wlanHwReinit as wlanHwCreateRxThread(hwDev, priority, stackSize). It raises
+ * the run flag (hwDev+0xEC), clears the ready event flag (hwDev+0xF4) and drains
+ * any packets still queued on the receive mailbox (hwDev+0xF8, bounded to 99),
+ * then under an interrupt lock creates the thread entry wlanHwRxThread (name
+ * "SceWlanHal", attr 0x100001) if one does not already exist, using priority 16
+ * when the context requests the fast path (ctx flags bit 0x2000) or the caller's
+ * priority otherwise. The thread is started with a pointer to the device object.
+ * Returns the thread id, or -1 on create/start failure.
+ *
+ * Build-clean (-Wall -Wextra -Werror); funcdiff vs retail 0xb6c4 = semantically
+ * equivalent (frame size and register allocation only).
+ */
+s32 wlanHwCreateRxThread(void *hwDev, s32 priority, SceSize stackSize)
+{
+    u8 *d = hwDev;
+    void *msg;
+    s32 i;
+    int flags;
+
+    *(s32 *)(d + 0xEC) = 1;
+    sceKernelClearEventFlag(*(SceUID *)(d + 0xF4), 0);
+
+    /* Bounded drain of any packets still queued on the receive mailbox. */
+    i = 99;
+    do {
+        s32 r = sceKernelPollMbx(*(SceUID *)(d + 0xF8), &msg);
+        if (r != 0) {
+            if (r == (s32)0x800201B2)   /* mailbox empty */
+                break;
+        } else if (msg != NULL) {
+            wlanFreeBuffer(*(WlanContext **)(d + 0xFC), msg);
+        }
+        i--;
+    } while (i != 0);
+
+    flags = sceKernelCpuSuspendIntr();
+    if (*(SceUID *)(d + 0xF0) == 0) {
+        WlanContext *ctx = *(WlanContext **)(d + 0xFC);
+        s32 prio = (ctx->flags & 0x2000) ? 16 : priority;
+
+        *(SceUID *)(d + 0xF0) =
+            sceKernelCreateThread("SceWlanHal",
+                                  (SceKernelThreadEntry)wlanHwRxThread,
+                                  prio, stackSize, 0x100001, NULL);
+    }
+    sceKernelCpuResumeIntr(flags);
+
+    if (*(SceUID *)(d + 0xF0) < 0) {
+        *(SceUID *)(d + 0xF0) = 0;
+        return -1;
+    }
+
+    if (sceKernelStartThread(*(SceUID *)(d + 0xF0), 4, &hwDev) < 0)
+        return -1;
+
+    return *(SceUID *)(d + 0xF0);
+}
+
 /* ========================================================================= */
 /* WIP weak stubs - TEMPORARY, NOT FOR COMMIT.                               */
 /* These let the module link so each reversed function can be funcdiff'd      */
@@ -3382,6 +3545,7 @@ s32 wlanHwPowerDown(void *hwDev)
 /* final module carries none of them.                                        */
 /* ========================================================================= */
 __attribute__((weak)) s32 wlanHwReinit(void *hwDev) { (void)hwDev; return 0; }
+__attribute__((weak)) s32 wlanHwChipDetect(void *hwDev) { (void)hwDev; return 0; }
 
 /* ------------------------------------------------------------------------- */
 /* Aliased exports (same code address in retail, exported under a second     */
