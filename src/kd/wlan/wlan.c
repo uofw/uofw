@@ -3862,7 +3862,7 @@ static s32 wlanChipRegWrite(void *hwDev, s32 reg, u8 *pval);
 static s32 sub_16288(void *hwDev);
 static void sub_f434(void *hwDev, s32 arg);
 static s32 sub_16784(void *hwDev, u32 *evt);
-static void sub_b398(void *buf, s32 len);
+void sub_b398(void *buf, s32 len);
 static void sub_17014(void *hwDev, s32 cmd, u32 *out);
 static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg);
 static s32 sub_16df4(void *hwDev, s32 cmd, void *arg);
@@ -4799,8 +4799,32 @@ __attribute__((noipa)) static void sub_168ec(void *hwDev) { (void)hwDev; }
 /* 0xcf00: chip-fault handler (event bit 0x10). */
 __attribute__((noipa)) static void sub_cf00(void *hwDev) { (void)hwDev; }
 
-/* 0xb398: queue a built frame to the chip for transmit. */
-__attribute__((noipa)) static void sub_b398(void *buf, s32 len) { (void)buf; (void)len; }
+/*
+ * Byte-swap a buffer in place (retail 0xb398). Each full 32-bit word is
+ * endian-reversed; a trailing partial word of 1..3 bytes is reversed and then
+ * left-shifted so its meaningful bytes keep the high end of the word. Used by
+ * the command-engine helpers to convert little-endian host words to the chip's
+ * big-endian register/command layout. (The stub's old "queue a frame" label was
+ * a guess; the retail body is purely an endian conversion.)
+ */
+void sub_b398(void *buf, s32 len)
+{
+    u32 *p = buf;
+    s32 words = len >> 2;
+    s32 rem = len - (words << 2);
+    s32 i;
+
+    if (words > 0) {
+        i = words;
+        do {
+            *p = __builtin_bswap32(*p);
+            p++;
+            i--;
+        } while (i != 0);
+    }
+    if (rem != 0)
+        *p = __builtin_bswap32(*p) << ((4 - rem) << 3);
+}
 
 /* 0x17014: pre-dispatch hook (chip+0x00 bit 1); may set a follow-up flag. */
 __attribute__((noipa)) static void sub_17014(void *hwDev, s32 cmd, u32 *out)
