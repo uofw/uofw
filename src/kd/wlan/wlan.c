@@ -5807,6 +5807,228 @@ s32 sub_e1ec(void *hwDev, const u8 *ev)
     return 0;
 }
 
+s32 sub_11a60(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 w;
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 1283;
+    __builtin_memcpy(&w, ev + 8, 4);
+    *(u32 *)((u8 *)msg + 16) = w;
+    __builtin_memcpy(&w, ev + 12, 4);
+    *(u32 *)((u8 *)msg + 20) = w;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_12108(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 w;
+
+    memset(msg, 0, 188);
+    if ((((u32)ev[9] << 8) | ev[8]) == 1)
+        *(u32 *)((u8 *)msg + 8) = 523;
+    else
+        *(u32 *)((u8 *)msg + 8) = 522;
+    *(u16 *)((u8 *)msg + 16) = (u16)(((u32)ev[11] << 8) | ev[10]);
+    __builtin_memcpy(&w, ev + 12, 4);
+    *(u32 *)((u8 *)msg + 20) = w;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_121d0(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 w;
+
+    memset(msg, 0, 188);
+    if ((((u32)ev[9] << 8) | ev[8]) == 1)
+        *(u32 *)((u8 *)msg + 8) = 525;
+    else
+        *(u32 *)((u8 *)msg + 8) = 524;
+    *(u16 *)((u8 *)msg + 16) = (u16)(((u32)ev[11] << 8) | ev[10]);
+    __builtin_memcpy(&w, ev + 12, 4);
+    *(u32 *)((u8 *)msg + 20) = w;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+/* 0x12298: like the 522/524 pair but does not pre-zero the message. */
+s32 sub_12298(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 w;
+
+    if ((((u32)ev[9] << 8) | ev[8]) == 1)
+        *(u32 *)((u8 *)msg + 8) = 527;
+    else
+        *(u32 *)((u8 *)msg + 8) = 526;
+    *(u16 *)((u8 *)msg + 16) = (u16)(((u32)ev[11] << 8) | ev[10]);
+    __builtin_memcpy(&w, ev + 12, 4);
+    *(u32 *)((u8 *)msg + 20) = w;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_12344(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *dev = *(void **)((u8 *)hwDev + 0xB8);
+    const u8 *pkt = *(u8 **)((u8 *)dev + 0x40) + 4;
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    (void)ev;
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 8;
+    if ((((u32)pkt[7] << 8) | pkt[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_126ac(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *dev = *(void **)((u8 *)hwDev + 0xB8);
+    const u8 *pkt = *(u8 **)((u8 *)dev + 0x40) + 4;
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    (void)ev;
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 516;
+    if ((((u32)pkt[7] << 8) | pkt[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_12744(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    if ((((u32)ev[9] << 8) | ev[8]) == 0)
+        *(u32 *)((u8 *)msg + 8) = 521;
+    else
+        *(u32 *)((u8 *)msg + 8) = 520;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    *(u32 *)((u8 *)msg + 16) = ev[10];
+    *(u32 *)((u8 *)msg + 20) = (u32)(ev[11] == 1);
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_12804(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    if ((((u32)ev[9] << 8) | ev[8]) == 0)
+        *(u32 *)((u8 *)msg + 8) = 1034;
+    else
+        *(u32 *)((u8 *)msg + 8) = 1033;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_128ac(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 1027;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_1293c(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 1029;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_129cc(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 f = ((u32)ev[9] << 8) | ev[8];
+
+    memset(msg, 0, 188);
+    if (f == 0 || f == 2)
+        *(u32 *)((u8 *)msg + 8) = 1037;
+    else
+        *(u32 *)((u8 *)msg + 8) = 1036;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+/* 0x11944: copy the raw event record into the device status block (hwDev+0xB8). */
+s32 sub_11944(void *hwDev, const u8 *ev)
+{
+    u8 *dev = *(u8 **)((u8 *)hwDev + 0xB8);
+    u32 w;
+
+    *(u16 *)(dev + 4)  = (u16)(((u32)ev[9]  << 8) | ev[8]);
+    *(u16 *)(dev + 6)  = (u16)(((u32)ev[11] << 8) | ev[10]);
+    *(u16 *)(dev + 8)  = (u16)(((u32)ev[13] << 8) | ev[12]);
+    *(u16 *)(dev + 10) = (u16)(((u32)ev[15] << 8) | ev[14]);
+    __builtin_memcpy(dev + 12, ev + 16, 6);
+    *(u16 *)(dev + 20) = (u16)(((u32)ev[23] << 8) | ev[22]);
+    __builtin_memcpy(&w, ev + 26, 4);
+    *(u32 *)(dev + 24) = w;
+    return 0;
+}
+
 /*
  * Byte-swap a buffer in place (retail 0xb398). Each full 32-bit word is
  * endian-reversed; a trailing partial word of 1..3 bytes is reversed and then
