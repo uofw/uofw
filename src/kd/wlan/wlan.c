@@ -43,6 +43,7 @@ extern int sceKernelPollMbx(SceUID mbxId, void **pmsg);
 extern int sceKernelCancelReceiveMbx(SceUID mbxId, int *pnum);
 extern int sceKernelTerminateThread(SceUID thid);
 extern int sceKernelDeleteMbx(SceUID mbxid);
+extern int sceKernelCancelSema(SceUID semaId, int newCount, int *numWaitThreads);
 
 /*
  * sceNetIfhandle_driver imports (external library, no uOFW module yet; linked
@@ -4581,7 +4582,104 @@ static s32 wlanChipMethodC8(void *hwDev, void *buf, u32 len)
 /* against retail. Each stub is deleted as its real body is reversed; the     */
 /* final module carries none of them.                                        */
 /* ========================================================================= */
-__attribute__((weak)) s32 wlanHwReinit(void *hwDev) { (void)hwDev; return 0; }
+/*
+ * Static interrupt-handler descriptor passed as the fifth argument of
+ * sceKernelRegisterIntrHandler (retail rodata 0x18F9C, whose callback block
+ * lives at 0x18F70). The block advertises its size (44 bytes) and leaves every
+ * optional callback NULL.
+ */
+static const SceIntrCb g_wlanIntrCb = { .size = 0x2c };
+static const SceIntrHandler g_wlanIntrHandler = { 0xc, 2, (void *)&g_wlanIntrCb };
+
+/*
+ * Reinitialise the WLAN controller (retail 0x91A8). When the chip is already
+ * powered (device flags bit0 set) it tears the receive path down and performs a
+ * full MSIF power-off; otherwise it leaves MSIF off and brings chip power up.
+ * The common tail pulses the device reset line, reprograms the controller and
+ * status registers, reinstalls the interrupt handlers, waits for the chip to
+ * report ready, starts the receive thread and blocks on the bring-up event flag.
+ * Returns 0 on success, or -1 after powering the device back down on failure.
+ */
+s32 wlanHwReinit(void *hwDev)
+{
+    u8 *d = hwDev;
+    vu32 *reg24;
+    vu32 *reg28;
+    u32 buf = 0;
+    s32 intr;
+    s32 ret;
+
+    if (*(u32 *)d & 1) {
+        wlanHwStopRxThread(hwDev);
+        sceSysregMsifResetEnable(1);
+        sceSysregMsifIoDisable(1);
+        sceSysregMsifClkDisable(1);
+        sceSysregMsifBusClockDisable(1);
+        sceSysregMsifClkSelect(1, 0);
+        sceSysregMsifDelaySelect(1, 4);
+        sceSysregMsifResetDisable(1);
+    } else {
+        sceSysregMsifResetEnable(1);
+        sceSysregMsifIoDisable(1);
+        sceSysregMsifClkDisable(1);
+        sceSysregMsifBusClockDisable(1);
+        sceSysregMsifClkSelect(1, 0);
+        sceSysregMsifDelaySelect(1, 4);
+        sceSysregMsifResetDisable(1);
+        if ((*(u32 *)d & 1) == 0) {
+            sceSysconCtrlWlanPower(1);
+            *(u32 *)d |= 1;
+            sceKernelDelayThread(20000);
+        }
+    }
+
+    sceSysconResetDevice(4, 1);
+    sceKernelDelayThread(100000);
+    sceSysconResetDevice(4, 0);
+    sceKernelDisableIntr(8);
+
+    sceSysregMsifResetEnable(1);
+    sceSysregMsifClkSelect(1, 0);
+    sceSysregMsifDelaySelect(1, 4);
+    sceSysregMsifBusClockEnable(1);
+    sceSysregMsifClkEnable(1);
+    sceSysregMsifIoEnable(1);
+    sceSysregMsifResetDisable(1);
+
+    intr = sceKernelCpuSuspendIntr();
+    reg24 = *(vu32 **)(d + 0x24);
+    reg28 = *(vu32 **)(d + 0x28);
+    *reg24 |= 0x2020;
+    *reg28 |= 0x10000;
+    *(u32 *)(d + 8) |= 4;
+    *reg28 |= 0x20;
+    *(u32 *)(d + 8) |= 8;
+    *reg28 |= 0x400;
+    sceKernelCpuResumeIntr(intr);
+
+    sceKernelRegisterIntrHandler(8, 2, (void *)wlanHwIntrHandler, hwDev,
+                                 (SceIntrHandler *)&g_wlanIntrHandler);
+    sceKernelRegisterSubIntrHandler(8, 0, (void *)wlanHwSubIntrHandler, hwDev);
+    sceKernelEnableIntr(8);
+    sceKernelEnableSubIntr(8, 0);
+    sceKernelClearEventFlag(*(SceUID *)(d + 0x10), 0);
+    sceKernelCancelSema(*(SceUID *)(d + 0x0C), 1, NULL);
+
+    ret = wlanHwWaitInitReady(hwDev);
+    if (ret < 0)
+        goto fail;
+    ret = wlanHwCreateRxThread(hwDev, 39, 2048);
+    if (ret < 0)
+        goto fail;
+    sceKernelWaitEventFlag(*(SceUID *)(d + 0xF4), 3, 17, &buf, NULL);
+    if (buf & 2)
+        goto fail;
+    return 0;
+
+fail:
+    wlanHwPowerDown(hwDev);
+    return -1;
+}
 
 /*
  * Read-only chip-method descriptor table (retail rodata 0x18FC0): the chip
