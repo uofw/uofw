@@ -3133,6 +3133,7 @@ s32 sceWlanDrv_driver_EDD207B1(s32 index, const u8 *id)
  * pool and the count/base parameters are seeded elsewhere; while count is 0 (not
  * seeded) the generator is inert and always denies.
  */
+static u32 g_gpChipTimeoutUs;       /* module data +0x148: chip op timeout (us), default 5,000,000 */
 static u32 g_gpThrottleCount;       /* module data +0x150: GFSR range / modulus  */
 static u32 g_gpThrottleBase;        /* module data +0x154: window length (seconds) */
 static u32 g_gpThrottleUntilA;      /* module data +0x15C: open-token deadline    */
@@ -3538,14 +3539,882 @@ s32 wlanHwCreateRxThread(void *hwDev, s32 priority, SceSize stackSize)
     return *(SceUID *)(d + 0xF0);
 }
 
+/* ------------------------------------------------------------------------- */
+/* WIP forward declarations for chip-engine subtree callees not yet reversed. */
+/* Each has a temporary stub body in the WIP block below and is replaced by    */
+/* its real body as the subtree is reversed; the final module carries none.    */
+/* ------------------------------------------------------------------------- */
+static s32 sub_136b0(void *hwDev, void *frame, void *arg);
+static s32 wlanChipRegWrite(void *hwDev, s32 reg, u8 *pval);
+static s32 sub_16288(void *hwDev);
+static void sub_f434(void *hwDev, s32 arg);
+static s32 sub_16784(void *hwDev, u32 *evt);
+static void sub_b398(void *buf, s32 len);
+static void sub_17014(void *hwDev, s32 cmd, u32 *out);
+static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg);
+static s32 sub_16df4(void *hwDev, s32 cmd, void *arg);
+static s32 sub_13770(void *hwDev, void *buf, s32 len);
+static void sub_156d0(void *hwDev);
+static void sub_1582c(void *hwDev);
+static void sub_168ec(void *hwDev);
+static void sub_cf00(void *hwDev);
+
 /* ========================================================================= */
-/* WIP weak stubs - TEMPORARY, NOT FOR COMMIT.                               */
+/* Chip method table (DESC vtable, retail 0x137f0..0x16198).                  */
+/*                                                                            */
+/* wlanHwChipDetect (0xba6c) installs twelve function pointers taken from the */
+/* read-only DESC table at 0x18FC0 into the device object at hwDev+0xB8..0xE4 */
+/* (DESC[0] is the chip-object constructor whose result lands at hwDev+0xB8;  */
+/* the remaining eleven are the chip's service / command / transfer methods). */
+/* The chip object itself is a separate structure allocated by the ctor; its  */
+/* fields are reached here through byte offsets, like the device object.      */
+/* ========================================================================= */
+
+/*
+ * DESC[1] (retail 0x137f0), installed at hwDev+0xBC as the chip cleanup method
+ * and run by wlanHwRxThread on shutdown. Tears down the chip object at
+ * hwDev+0xB8 built by the constructor (DESC[0], 0x15e08): deletes its two event
+ * flags (chip+0x34 / chip+0x38) and two semaphores (chip+0x3C and the one
+ * embedded at the head of chip+0x40's buffer), frees its four pool buffers
+ * (chip+0x40 / +0x50 / +0x54 / +0x7C), then frees the chip object itself.
+ */
+static s32 wlanChipCleanup(void *hwDev)
+{
+    u8 *d = hwDev;
+    u8 *chip = *(u8 **)(d + 0xB8);
+    WlanContext *ctx;
+
+    if (chip == NULL)
+        return 0;
+
+    sceKernelDeleteEventFlag(*(SceUID *)(chip + 0x38));
+    sceKernelDeleteEventFlag(*(SceUID *)(chip + 0x34));
+    sceKernelDeleteSema(*(SceUID *)(chip + 0x3C));
+    sceKernelDeleteSema(**(SceUID **)(chip + 0x40));
+
+    ctx = *(WlanContext **)(d + 0xFC);
+    if (*(void **)(chip + 0x40) != NULL) {
+        wlanFreeBuffer(ctx, *(void **)(chip + 0x40));
+        *(void **)(chip + 0x40) = NULL;
+    }
+    if (*(void **)(chip + 0x50) != NULL) {
+        wlanFreeBuffer(ctx, *(void **)(chip + 0x50));
+        *(void **)(chip + 0x50) = NULL;
+    }
+    if (*(void **)(chip + 0x54) != NULL) {
+        wlanFreeBuffer(ctx, *(void **)(chip + 0x54));
+        *(void **)(chip + 0x54) = NULL;
+    }
+    if (*(void **)(chip + 0x7C) != NULL) {
+        wlanFreeBuffer(ctx, *(void **)(chip + 0x7C));
+        *(void **)(chip + 0x7C) = NULL;
+    }
+
+    return wlanFreeBuffer(ctx, chip);
+}
+
+/*
+ * DESC[9] (retail 0x16118), installed at hwDev+0xE0 and invoked by the
+ * sceWlanGPPrevEstablishActive worker. Linear-searches the peer table (an array
+ * of record pointers at hwDev+0x55C, hwDev+0x54A entries) for the record whose
+ * leading six bytes equal the supplied address, returning its index or -1.
+ */
+static s32 wlanChipGpLookupAddr(void *hwDev, const void *addr)
+{
+    u8 *d = hwDev;
+    s32 count = *(s16 *)(d + 0x54A);
+    s32 i;
+
+    for (i = 0; i < count; i++) {
+        u8 **tbl = *(u8 ***)(d + 0x55C);
+        if (memcmp(tbl[i], addr, 6) == 0)
+            return i;
+    }
+
+    return -1;
+}
+
+/*
+ * DESC[10] (retail 0x16198), installed at hwDev+0xE4 and invoked by the
+ * sceWlanDrv_lib_6D5C839E worker. Looks the address up in the same peer table;
+ * on a hit, when the caller's buffer is large enough (out[0] >= 16) it copies
+ * three per-peer words (record +0x08/+0x10/+0x14) into out[1..3]. Returns 0 on a
+ * hit, -1 when the address is not present.
+ */
+static s32 wlanChipGpQueryAddr(void *hwDev, const void *addr, u32 *out)
+{
+    u8 *d = hwDev;
+    s32 count = *(s16 *)(d + 0x54A);
+    s32 i;
+
+    for (i = 0; i < count; i++) {
+        u8 **tbl = *(u8 ***)(d + 0x55C);
+        if (memcmp(tbl[i], addr, 6) == 0) {
+            if (out[0] >= 16) {
+                u8 *e = tbl[i];
+                out[1] = *(u32 *)(e + 0x08);
+                out[2] = *(u32 *)(e + 0x10);
+                out[3] = *(u32 *)(e + 0x14);
+            }
+            return 0;
+        }
+    }
+
+    return -1;
+}
+
+/*
+ * DESC[5] (retail 0x1520c), installed at hwDev+0xCC. Receive-path method: it
+ * gates on the chip object's ready state (chip+0x30 == 1 -> nothing to do),
+ * polls bit 1 of the receive event flag (chip+0x34) and clears it, then runs
+ * the low-level receive helper (sub_136b0). On a successful receive (> 0) it
+ * optionally reports per-frame metadata through the caller's two-halfword
+ * buffer: out[0] = frame byte +2, out[1] = the signal level decoded from frame
+ * byte +6 (-24 - ((~b & 0x1f) << 2)). Returns the receive length, or 0.
+ */
+static s32 wlanChipMethodCC(void *hwDev, u8 *frame, void *arg, u16 *out)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    u32 pollBits;
+    s32 r;
+
+    if (*(s32 *)(chip + 0x30) == 1)
+        return 0;
+
+    if (sceKernelPollEventFlag(*(SceUID *)(chip + 0x34), 2, SCE_KERNEL_EW_OR, &pollBits) < 0)
+        return 0;
+
+    sceKernelClearEventFlag(*(SceUID *)(chip + 0x34), ~2u);
+
+    r = sub_136b0(hwDev, frame, arg);
+    if (r <= 0)
+        return 0;
+
+    if (out != NULL) {
+        s32 lvl = -24 - (((~(s32)frame[6]) & 0x1f) << 2);
+        out[0] = frame[2];
+        *(s16 *)(out + 1) = (s8)lvl;
+    }
+
+    return r;
+}
+
+/*
+ * DESC[8] (retail 0x154f0), installed at hwDev+0xD8 and invoked (five args, the
+ * fifth in $t0) by the sceWlanGPRecv worker. Under an interrupt lock it takes
+ * the per-channel peer record (table at hwDev+0x55C, index chan), optionally
+ * reports metadata through the caller's info buffer - gated on the buffer
+ * capacity info[0] and, for the +0x10/+0x14 words, on the context id at
+ * ctx+0x1D4 exceeding 0x1FFFF - clears bit 0 of the record's flags (record
+ * +0x08), then copies size bytes of the received frame (record's buffer at
+ * +0x18, offset 16) into the caller's buffer. Returns 0.
+ */
+static s32 wlanChipGpRecv(void *hwDev, s32 chan, void *buf, u32 size, u32 *info)
+{
+    u8 *d = hwDev;
+    u8 *peer;
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    peer = (*(u8 ***)(d + 0x55C))[chan];
+
+    if (info != NULL) {
+        WlanContext *ctx = *(WlanContext **)(d + 0xFC);
+        if (*(u32 *)((u8 *)ctx + 0x1D4) > 0x1FFFF) {
+            if (info[0] >= 16) {
+                info[2] = *(u32 *)(peer + 0x10);
+                info[3] = *(u32 *)(peer + 0x14);
+            }
+        }
+        if (info[0] >= 8)
+            info[1] = *(u32 *)(peer + 0x08);
+    }
+
+    *(u32 *)(peer + 0x08) &= ~1u;
+    memcpy(buf, *(u8 **)(peer + 0x18) + 16, size);
+    sceKernelCpuResumeIntr(intr);
+
+    return 0;
+}
+
+/*
+ * Chip method +0xDC (retail 0x155dc): enable/disable a GP channel.
+ *
+ * The command selects one of the two channel-active bits in chip+0x78
+ * (bit 0 for channel 0, bit 1 for channel 1): a positive command n enables
+ * bit n, its one's-complement ~n disables it. Enabling a bit that was clear
+ * also pokes the GP service thread via event flag bit 8 on the hwDev event
+ * flag at hwDev+0x10; every other case (already in the requested state, or a
+ * disable) only updates the field. Always returns 0.
+ */
+static s32 wlanChipGpSetEnable(void *hwDev, s32 cmd)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    u32 flags;
+
+    if (cmd == 1) {
+        flags = *(u32 *)(chip + 0x78);
+        if (!(flags & 1)) {
+            *(u32 *)(chip + 0x78) = flags | 1;
+            sceKernelSetEventFlag(*(SceUID *)((u8 *)hwDev + 0x10), 8);
+        }
+    } else if (~cmd == 1) {
+        flags = *(u32 *)(chip + 0x78);
+        if (flags & 1)
+            *(u32 *)(chip + 0x78) = flags & ~1u;
+    } else if (cmd == 2) {
+        flags = *(u32 *)(chip + 0x78);
+        if (!(flags & 2)) {
+            *(u32 *)(chip + 0x78) = flags | 2;
+            sceKernelSetEventFlag(*(SceUID *)((u8 *)hwDev + 0x10), 8);
+        }
+    } else if (~cmd == 2) {
+        flags = *(u32 *)(chip + 0x78);
+        if (flags & 2)
+            *(u32 *)(chip + 0x78) = flags & ~2u;
+    }
+
+    return 0;
+}
+
+/*
+ * Chip method +0xB8 (retail 0x15e08): allocate and initialise the chip object.
+ *
+ * Carves a 324-byte chip record from the context VPL, zeroes it, then fills it
+ * out: a 3076-byte command buffer (chip+0x40) whose first word holds a new
+ * "SceWlanChipCmdLock" semaphore; a "SceWlanChipCommLock" semaphore (chip+0x3C);
+ * "SceWlanChipHostEvent" / "SceWlanChipCardEvent" event flags (chip+0x34 /
+ * chip+0x38); two more buffers of 4564 and 2370 bytes (chip+0x50 / chip+0x54);
+ * the back-pointer to hwDev (chip+0x44); and both GP channel-active bits in
+ * chip+0x78. Also primes the shared chip-op timeout to 5,000,000 us. Returns the
+ * chip object, or NULL if the record or command buffer could not be allocated
+ * (the record is freed on the latter failure). Mirrors wlanChipCleanup.
+ */
+static void *wlanChipCreate(void *hwDev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    u8 *chip;
+    u8 *cmdBuf;
+
+    chip = wlanTryAllocateBuf(ctx, 324);
+    if (chip == NULL)
+        return NULL;
+
+    memset(chip, 0, 324);
+    *(void **)chip = NULL;
+
+    cmdBuf = wlanTryAllocateBuf(*(WlanContext **)((u8 *)hwDev + 0xFC), 3076);
+    if (cmdBuf == NULL) {
+        wlanFreeBuffer(*(WlanContext **)((u8 *)hwDev + 0xFC), chip);
+        return NULL;
+    }
+    *(void **)(chip + 0x40) = cmdBuf;
+
+    *(SceUID *)cmdBuf        = sceKernelCreateSema("SceWlanChipCmdLock", 1, 1, 1, NULL);
+    *(SceUID *)(chip + 0x3C) = sceKernelCreateSema("SceWlanChipCommLock", 1, 1, 1, NULL);
+    *(SceUID *)(chip + 0x34) = sceKernelCreateEventFlag("SceWlanChipHostEvent", 0x201, 0, NULL);
+    *(SceUID *)(chip + 0x38) = sceKernelCreateEventFlag("SceWlanChipCardEvent", 0x201, 0, NULL);
+
+    *(void **)(chip + 0x50) = wlanTryAllocateBuf(*(WlanContext **)((u8 *)hwDev + 0xFC), 4564);
+    *(void **)(chip + 0x54) = wlanTryAllocateBuf(*(WlanContext **)((u8 *)hwDev + 0xFC), 2370);
+
+    *(u32 *)(chip + 0x78) |= 3;
+    g_gpChipTimeoutUs = 5000000;
+    *(void **)(chip + 0x44) = hwDev;
+    *(u32 *)(chip + 0x7C) = 0;
+
+    return chip;
+}
+
+/*
+ * Chip method +0xC0 (retail 0x15f5c): reset the chip and wait for it to come
+ * ready. Drives registers 0x5A/0x5C/0x5E to 0xFF, then (unless chip+0x00 bit 0
+ * is already set) waits on the HostEvent flag for bit 0x80 with a 100 ms timeout,
+ * retrying on timeout up to five times before giving up with -1; any time the
+ * chip+0x00 ready bit is seen set it proceeds. Then it clears HostEvent bit 0x80,
+ * runs sub_16288 (bailing with -1 on error), waits 20 ms, drives the same three
+ * registers to 0x7F, runs sub_f434, waits 100 ms and returns 0.
+ */
+static s32 wlanChipMethodC0(void *hwDev)
+{
+    u8 *chip;
+    u8 val = 0xFF;
+    s32 count = 0;
+    u32 pat = 0;
+
+    wlanChipRegWrite(hwDev, 0x5A, &val);
+    wlanChipRegWrite(hwDev, 0x5C, &val);
+    wlanChipRegWrite(hwDev, 0x5E, &val);
+
+    chip = *(u8 **)((u8 *)hwDev + 0xB8);
+
+    while (!(*(u32 *)chip & 1)) {
+        u32 timeout = 100000;
+        s32 r = sceKernelWaitEventFlag(*(SceUID *)(chip + 0x34), 0x80,
+                                       SCE_KERNEL_EW_OR, &pat, &timeout);
+        if (r == 0)
+            break;
+        if (r == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT && count >= 4)
+            return -1;
+        count++;
+    }
+
+    sceKernelClearEventFlag(*(SceUID *)(chip + 0x34), ~0x80u);
+    if (sub_16288(hwDev) < 0)
+        return -1;
+
+    sceKernelDelayThread(20000);
+
+    val = 0x7F;
+    wlanChipRegWrite(hwDev, 0x5E, &val);
+    wlanChipRegWrite(hwDev, 0x5C, &val);
+    wlanChipRegWrite(hwDev, 0x5A, &val);
+
+    sub_f434(hwDev, 0);
+    sceKernelDelayThread(100000);
+
+    return 0;
+}
+
+/*
+ * Chip method +0xC4 (retail 0x13a40): the chip interrupt-service loop. While
+ * the device is running (hwDev+0xEC != 0) it fetches the next pending event
+ * word via sub_16784; a read error is treated as event bit 0x10 (unless the
+ * context flag 0x1000 is set, in which case it just re-checks the run flag).
+ * Each event bit is then serviced independently, in order 0x10, 0x2, 0x8, 0x1,
+ * 0x4:
+ *   0x10 - chip fault: sub_cf00.
+ *   0x02 - command-complete: if chip+0x00 bit 2 is set run sub_156d0, signal
+ *          HostEvent bit 2 and run sub_1582c; otherwise signal HostEvent bit 2
+ *          and, if GP channel 0 is active (chip+0x78 bit 0), disable it, post a
+ *          0x80000001 fault message to the worker mailbox (freeing it if the
+ *          send fails) and re-enable it.
+ *   0x08 - reset request: sub_168ec then drive register 0x54 to 0xF7.
+ *   0x01 - signal HostEvent bit 1.
+ *   0x04 - signal HostEvent bit 4.
+ * Returns 0 when the run flag clears.
+ */
+static s32 wlanChipMethodC4(void *hwDev)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    u8 regval;
+
+    while (*(u32 *)((u8 *)hwDev + 0xEC) != 0) {
+        u32 evt = 0;
+        s32 r = sub_16784(hwDev, &evt);
+
+        if (r < 0) {
+            if (ctx->flags & 0x1000)
+                continue;
+            evt = 0x10;
+        }
+
+        if (evt & 0x10)
+            sub_cf00(hwDev);
+
+        if (evt & 0x2) {
+            if (*(u32 *)chip & 4) {
+                sub_156d0(hwDev);
+                sceKernelSetEventFlag(*(SceUID *)(chip + 0x34), 2);
+                sub_1582c(hwDev);
+            } else {
+                sceKernelSetEventFlag(*(SceUID *)(chip + 0x34), 2);
+                if (*(u32 *)(chip + 0x78) & 1) {
+                    u32 *msg;
+                    wlanChipGpSetEnable(hwDev, -2);
+                    msg = wlanTryAllocateBuf(ctx, 36);
+                    if (msg != NULL) {
+                        msg[2] = 0x80000001u;
+                        msg[6] = 0;
+                        if (sceKernelSendMbx(ctx->mbx, msg) != 0)
+                            wlanFreeBuffer(ctx, msg);
+                    }
+                    wlanChipGpSetEnable(hwDev, 1);
+                }
+            }
+        }
+
+        if (evt & 0x8) {
+            sub_168ec(hwDev);
+            regval = 0xF7;
+            wlanChipRegWrite(hwDev, 0x54, &regval);
+        }
+
+        if (evt & 0x1)
+            sceKernelSetEventFlag(*(SceUID *)(chip + 0x34), 1);
+
+        if (evt & 0x4)
+            sceKernelSetEventFlag(*(SceUID *)(chip + 0x34), 4);
+    }
+
+    return 0;
+}
+
+/*
+ * Rate/channel code table (rodata), indexed by the context channel selector
+ * (ctx+0xAC) when building a GameMode transmit header. Values are small so
+ * only the low byte of each word is used.
+ */
+static const u32 g_gpRateTable[6] = { 0, 2, 4, 0x0B, 0x16, 0x2C };
+
+/*
+ * Chip method +0xD4 (retail 0x152ec): build and queue a GameMode transmit
+ * frame. The chip send buffer (chip+0x54) receives a 40-byte header followed
+ * by the caller's payload. Runs with interrupts suspended. The second argument
+ * is unused by this path. Layout:
+ *   [0]      = 1, [1..3] = 0
+ *   [4..6]   = 24-bit tag: bit16 = (ctx+0xA8 == 1), bits12..15 = ctx+0xCC & 0xF,
+ *              bits0..7 = rate code g_gpRateTable[ctx+0xAC]
+ *   [7]      = 0
+ *   [8]      = 0x18 (header length), [9..11] = 0
+ *   [12..13] = (bodyLen - 8) little-endian  (bodyLen = u16 at hwDev+0x54C)
+ *   [14..19] = source MAC  (hwDev+0x550..0x555)
+ *   [24..29] = source MAC  (hwDev+0x550..0x555)
+ *   [30..35] = our MAC     (ctx->etherAddr)
+ *   [36..37] = EtherType 0x88C8 (big-endian), [38..39] = 0
+ *   [40..]   = payload (memcpy of payload/payloadLen)
+ * Then records the aligned frame length ((s16 bodyLen + 19) & ~3) in chip+0x4C
+ * and hands the frame to sub_b398 before restoring interrupts. Returns 0.
+ */
+static s32 wlanChipMethodD4(void *hwDev, s32 arg1, const void *payload, u32 payloadLen)
+{
+    u8 *chip;
+    u8 *buf;
+    WlanContext *ctx;
+    s32 bodyLen;
+    s32 alignedLen;
+    u32 lenU;
+    u32 tag;
+    s32 intr;
+    const u8 *srcMac;
+
+    (void)arg1;
+
+    intr = sceKernelCpuSuspendIntr();
+    chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    buf = *(u8 **)(chip + 0x54);
+    bodyLen = *(s16 *)((u8 *)hwDev + 0x54C);
+    alignedLen = (bodyLen + 19) & ~3;
+    memset(buf, 0, alignedLen);
+    ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+
+    buf[0] = 1;
+    buf[1] = 0;
+    buf[2] = 0;
+    buf[3] = 0;
+
+    tag = ((u32)(*(u32 *)((u8 *)ctx + 0xA8) == 1) << 16)
+        | ((*(u32 *)((u8 *)ctx + 0xCC) & 0xF) << 12)
+        | (u8)g_gpRateTable[*(u32 *)((u8 *)ctx + 0xAC)];
+    buf[8] = 0x18;
+    buf[4] = (u8)tag;
+    buf[5] = (u8)(tag >> 8);
+    buf[6] = (u8)(tag >> 16);
+    buf[7] = 0;
+    buf[9] = 0;
+    buf[10] = 0;
+    buf[11] = 0;
+
+    lenU = *(u16 *)((u8 *)hwDev + 0x54C);
+    buf[12] = (u8)(lenU - 8);
+    buf[13] = (u8)((lenU - 8) >> 8);
+
+    srcMac = (const u8 *)hwDev + 0x550;
+    __builtin_memcpy(buf + 14, srcMac, 4);
+    buf[18] = srcMac[4];
+    buf[19] = srcMac[5];
+
+    __builtin_memcpy(buf + 24, srcMac, 4);
+    buf[28] = srcMac[4];
+    buf[29] = srcMac[5];
+
+    __builtin_memcpy(buf + 30, ctx->etherAddr, 4);
+    buf[34] = ctx->etherAddr[4];
+    buf[35] = ctx->etherAddr[5];
+
+    buf[36] = 0x88;
+    buf[37] = 0xC8;
+    buf[38] = 0;
+    buf[39] = 0;
+
+    memcpy(buf + 40, payload, payloadLen);
+
+    *(s32 *)(chip + 0x4C) = alignedLen;
+    sub_b398(buf, alignedLen);
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/*
+ * Chip method +0xD0 (retail 0x14c90): submit a command to the chip and wait
+ * for its completion, translating the chip's internal status into a driver
+ * return code. Two command codes are handled specially:
+ *   0x80000002 - release the command lock semaphore and return 0.
+ *   0x00000501 - set the per-op chip timeout (g_gpChipTimeoutUs) from *arg, or
+ *                reset it to the 5,000,000 us default when arg is NULL; return 0.
+ * Otherwise, when chip+0x00 bit 1 is set it first runs sub_17014 (which may set
+ * a local follow-up flag). If chip+0x00 bit 2 is clear the command is issued
+ * synchronously via sub_13c1c; if set, the command/arg are latched into
+ * chip+0x58/+0x5C, HostEvent bit 0x100 is raised, and the method waits on
+ * HostEvent bit 0x200 in 1-second slices up to g_gpChipTimeoutUs (bailing out
+ * early with WAIT_TIMEOUT if ctx flag 0x3000 appears), then reads the chip
+ * status from chip+0x60. The status is dispatched: 0 -> sub_16df4; <0 ->
+ * release the command lock; HostEvent bits 0x300/0x400 are cleared around this.
+ * A non-timeout result with the follow-up flag set issues a 12-byte keepalive
+ * (sub_13c1c then sub_16df4). Finally the status is mapped to a return code.
+ */
+static s32 wlanChipMethodD0(void *hwDev, s32 cmd, void *arg)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    WlanContext *ctx;
+    s32 ret = 0;
+    u32 followUp = 0;
+    u32 timeout;
+    u16 keepAlive[6];
+    u32 st;
+
+    if (cmd == (s32)0x80000002) {
+        sceKernelSignalSema(*(SceUID *)(*(void **)(chip + 0x40)), 1);
+        return 0;
+    }
+    ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    if (cmd == 0x501) {
+        if (arg != NULL)
+            g_gpChipTimeoutUs = *(u32 *)arg;
+        else
+            g_gpChipTimeoutUs = 5000000;
+        return 0;
+    }
+
+    st = *(u32 *)chip;
+    if (st & 2)
+        sub_17014(hwDev, cmd, &followUp);
+
+    if (!(st & 4)) {
+        ret = sub_13c1c(hwDev, cmd, arg);
+    } else {
+        u32 us = g_gpChipTimeoutUs;
+
+        *(void **)(chip + 0x5C) = arg;
+        *(s32 *)(chip + 0x58) = cmd;
+        sceKernelSetEventFlag(*(SceUID *)(chip + 0x34), 0x100);
+
+        if (us != 0) {
+            for (;;) {
+                if (1000000u < us) {
+                    us -= 1000000;
+                    timeout = 1000000;
+                } else {
+                    timeout = us;
+                    us = 0;
+                }
+                ret = sceKernelWaitEventFlag(*(SceUID *)(chip + 0x34), 0x200,
+                                             SCE_KERNEL_EW_OR, NULL, &timeout);
+                if (ret == 0 && timeout != 0)
+                    break;
+                if (ctx->flags & 0x3000) {
+                    ret = (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT;
+                    break;
+                }
+                if (us == 0)
+                    break;
+            }
+        }
+
+        sceKernelClearEventFlag(*(SceUID *)(chip + 0x34), ~0x300u);
+        if (ret != 0)
+            return ret;
+        ret = *(s32 *)(chip + 0x60);
+    }
+
+    /* dispatch on the command status */
+    if (ret == 0) {
+        ret = sub_16df4(hwDev, cmd, arg);
+    } else if (ret < 0) {
+        sceKernelSignalSema(*(SceUID *)(*(void **)(chip + 0x40)), 1);
+    }
+
+    sceKernelClearEventFlag(*(SceUID *)(chip + 0x34), ~0x400u);
+
+    if (ret != (s32)0xFFFFF830 && followUp != 0) {
+        keepAlive[0] = 1;
+        if (sub_13c1c(hwDev, 12, keepAlive) == 0)
+            sub_16df4(hwDev, 12, keepAlive);
+    }
+
+    /* translate the chip status code into the driver return value */
+    if ((u32)ret < 2)
+        ret = 0;
+    else if (ret == 2)
+        ret = -6;
+    else if (ret == 3)
+        ret = -7;
+    else if (ret == -2)
+        ret = -3;
+    else if (ret == (s32)0xFFFFF830)
+        ret = -5;
+    else
+        ret = -1;
+
+    return ret;
+}
+
+/* module data +0x12c: consecutive-failure backoff counter for the reliable
+ * GameMode send path; force-sends once it reaches 6 and resets on a send. */
+static u32 g_gpSendBackoff;
+
+/*
+ * Chip method +0xC8 (retail 0x14f30): reliable GameMode transmit. The caller
+ * supplies the frame buffer (payload already placed at offset 24) and its
+ * payload length. The 24-byte header is built in place (same tag/rate scheme
+ * as wlanChipMethodD4, padded to a 46-byte minimum payload), the destination
+ * MAC at buf[24..29] is mirrored into buf[14..19], then the method waits for a
+ * clear-to-send ack on HostEvent bit 1 (10,000 us slices, up to 10 tries,
+ * aborting if hwDev+0x5E8 becomes 1). On ack - or after 6 consecutive give-ups
+ * tracked in g_gpSendBackoff - it queues the frame (sub_b398) and submits it
+ * (sub_13770), returning 0; otherwise it returns -1. For chip revisions
+ * 0x1b11/0x1b18 with context flag 8 set and a negative buf[24], a fixed rate
+ * code (table entry 4) is used instead of the per-context rate.
+ */
+static s32 wlanChipMethodC8(void *hwDev, void *buf, u32 len)
+{
+    u8 *b = (u8 *)buf;
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    u32 maxLen = (len < 46) ? 46 : len;
+    s32 alignedLen = (s32)((maxLen + 27) & ~3u);
+    s32 submitLen = (s32)(maxLen + 24);
+    u16 rev;
+    u8 rateByte;
+    u32 tag;
+    s32 retries;
+    s32 gotAck;
+
+    memset(b, 0, 24);
+    if (len < 46)
+        memset(b + len + 24, 0, 46 - len);
+
+    b[0] = 1;
+    b[1] = 0;
+    b[2] = 0;
+    b[3] = 0;
+
+    rev = *(u16 *)((u8 *)hwDev + 0x7C);
+    if ((rev == 0x1b11 || rev == 0x1b18) && (ctx->flags & 8) && (s8)b[24] < 0) {
+        rateByte = (u8)g_gpRateTable[4];
+    } else {
+        rateByte = (u8)g_gpRateTable[*(u32 *)((u8 *)ctx + 0xAC)];
+    }
+    tag = ((u32)(*(u32 *)((u8 *)ctx + 0xA8) == 1) << 16)
+        | ((*(u32 *)((u8 *)ctx + 0xCC) & 0xF) << 12)
+        | rateByte;
+    b[5] = (u8)(tag >> 8);
+    b[6] = (u8)(tag >> 16);
+    b[4] = (u8)tag;
+
+    b[8] = 0x18;
+    b[13] = (u8)(maxLen >> 8);
+    b[7] = 0;
+    b[9] = 0;
+    b[10] = 0;
+    b[11] = 0;
+    b[12] = (u8)maxLen;
+
+    /* mirror the destination MAC from buf[24..29] into buf[14..19] */
+    __builtin_memcpy(b + 14, b + 24, 4);
+    b[18] = b[28];
+    b[19] = b[29];
+
+    retries = 0;
+    gotAck = 0;
+    for (;;) {
+        u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+        u32 timeout = 10000;
+        u32 outbits;
+        s32 r;
+
+        retries++;
+        r = sceKernelWaitEventFlag(*(SceUID *)(chip + 0x34), 1,
+                                   SCE_KERNEL_EW_OR, &outbits, &timeout);
+        if (r >= 0) {
+            sceKernelClearEventFlag(*(SceUID *)(chip + 0x34), ~1u);
+            gotAck = 1;
+            break;
+        }
+        if (*(u32 *)((u8 *)hwDev + 0x5E8) == 1)
+            return -1;
+        if (retries >= 10)
+            break;
+    }
+
+    if (!gotAck) {
+        u32 cnt = g_gpSendBackoff;
+        if (cnt < 6) {
+            g_gpSendBackoff = cnt + 1;
+            return -1;
+        }
+    }
+    if (*(u32 *)((u8 *)hwDev + 0x5E8) == 1)
+        return -1;
+
+    sub_b398(b, alignedLen);
+    g_gpSendBackoff = 0;
+    sub_13770(hwDev, b, submitLen);
+    return 0;
+}
+
+/* ========================================================================= */
+/* WIP stubs - TEMPORARY, NOT FOR COMMIT.                                     */
 /* These let the module link so each reversed function can be funcdiff'd      */
 /* against retail. Each stub is deleted as its real body is reversed; the     */
 /* final module carries none of them.                                        */
 /* ========================================================================= */
 __attribute__((weak)) s32 wlanHwReinit(void *hwDev) { (void)hwDev; return 0; }
-__attribute__((weak)) s32 wlanHwChipDetect(void *hwDev) { (void)hwDev; return 0; }
+
+/*
+ * Read-only chip-method descriptor table (retail rodata 0x18FC0): the chip
+ * object constructor (DESC[0]) followed by the eleven chip service methods, in
+ * the order the table stores them. wlanHwChipDetect copies these pointers into
+ * the device object's method slots at hwDev+0xB8..0xE4.
+ */
+static void * const g_wlanChipDesc[12] = {
+    (void *)wlanChipCreate,       /* 0x15e08 ctor  -> hwDev+0xB8 (result) */
+    (void *)wlanChipCleanup,      /* 0x137f0       -> hwDev+0xBC */
+    (void *)wlanChipMethodC0,     /* 0x15f5c       -> hwDev+0xC0 */
+    (void *)wlanChipMethodC4,     /* 0x13a40       -> hwDev+0xC4 */
+    (void *)wlanChipMethodC8,     /* 0x14f30       -> hwDev+0xC8 */
+    (void *)wlanChipMethodCC,     /* 0x1520c       -> hwDev+0xCC */
+    (void *)wlanChipMethodD0,     /* 0x14c90       -> hwDev+0xD0 */
+    (void *)wlanChipMethodD4,     /* 0x152ec       -> hwDev+0xD4 */
+    (void *)wlanChipGpRecv,       /* 0x154f0       -> hwDev+0xD8 */
+    (void *)wlanChipGpLookupAddr, /* 0x16118       -> hwDev+0xE0 */
+    (void *)wlanChipGpQueryAddr,  /* 0x16198       -> hwDev+0xE4 */
+    (void *)wlanChipGpSetEnable,  /* 0x155dc       -> hwDev+0xDC */
+};
+
+/*
+ * The (idVendor, idProduct, chipRevision) triples this driver supports (retail
+ * rodata 0x18FA8); a device matches an entry when all three halfwords agree.
+ */
+static const u16 g_wlanChipMatch[4][3] = {
+    { 0x0011, 0x0001, 0x0001 },
+    { 0x0011, 0x0001, 0x1b18 },
+    { 0x0011, 0x0002, 0x1b11 },
+    { 0x0011, 0x0002, 0x0b11 },
+};
+
+/*
+ * wlanHwChipDetect (retail 0xba6c): identify the attached WLAN chip and, on a
+ * match, build its command object and bind its method table. The device's
+ * reported (vendor, product, revision) at hwDev+0x78/0x7A/0x7C is matched
+ * against g_wlanChipMatch; on the first hit the chip constructor (DESC[0]) runs
+ * and its result plus the eleven method pointers are installed into
+ * hwDev+0xB8..0xE4. A legacy 0x0b11 revision is finally normalised to 0x1b11.
+ * Returns 0 when a supported chip was found, -1 otherwise.
+ */
+s32 wlanHwChipDetect(void *hwDev)
+{
+    u8 *d = hwDev;
+    s32 ret = -1;
+    s32 i;
+
+    for (i = 0; i < 4; i++) {
+        if (g_wlanChipMatch[i][0] == *(u16 *)(d + 0x78)
+         && g_wlanChipMatch[i][1] == *(u16 *)(d + 0x7A)
+         && g_wlanChipMatch[i][2] == (*(u16 *)(d + 0x7C) & 0xffff)) {
+            *(void **)(d + 0xB8) = ((void *(*)(void *))g_wlanChipDesc[0])(hwDev);
+            *(void **)(d + 0xBC) = g_wlanChipDesc[1];
+            *(void **)(d + 0xC0) = g_wlanChipDesc[2];
+            *(void **)(d + 0xC4) = g_wlanChipDesc[3];
+            *(void **)(d + 0xC8) = g_wlanChipDesc[4];
+            *(void **)(d + 0xCC) = g_wlanChipDesc[5];
+            *(void **)(d + 0xD0) = g_wlanChipDesc[6];
+            *(void **)(d + 0xD4) = g_wlanChipDesc[7];
+            *(void **)(d + 0xD8) = g_wlanChipDesc[8];
+            *(void **)(d + 0xDC) = g_wlanChipDesc[11];
+            *(void **)(d + 0xE0) = g_wlanChipDesc[9];
+            *(void **)(d + 0xE4) = g_wlanChipDesc[10];
+            ret = 0;
+            break;
+        }
+    }
+
+    if ((*(u16 *)(d + 0x7C) & 0xffff) == 0x0b11)
+        *(u16 *)(d + 0x7C) = 0x1b11;
+
+    return ret;
+}
+
+/* chip-engine subtree callees (forward-declared above), still to be reversed.  */
+/* noipa keeps the stub opaque so callers emit their full code for funcdiff.     */
+__attribute__((noipa)) static s32 sub_136b0(void *hwDev, void *frame, void *arg)
+{
+    (void)hwDev; (void)frame; (void)arg;
+    return 0;
+}
+
+/* 0x9818: locked chip register write (hwDev+0x0C lock; forwards to sub_bd88). */
+__attribute__((noipa)) static s32 wlanChipRegWrite(void *hwDev, s32 reg, u8 *pval)
+{
+    (void)hwDev; (void)reg; (void)pval;
+    return 0;
+}
+
+/* 0x16288: chip command/handshake helper (returns <0 on error). */
+__attribute__((noipa)) static s32 sub_16288(void *hwDev)
+{
+    (void)hwDev;
+    return 0;
+}
+
+/* 0xf434: chip teardown/quiesce helper. */
+__attribute__((noipa)) static void sub_f434(void *hwDev, s32 arg)
+{
+    (void)hwDev; (void)arg;
+}
+
+/* 0x16784: fetch next pending chip event word (returns <0 on read error). */
+__attribute__((noipa)) static s32 sub_16784(void *hwDev, u32 *evt)
+{
+    (void)hwDev; (void)evt;
+    return 0;
+}
+
+/* 0x156d0: command-complete handler (chip+0x00 bit 2 path). */
+__attribute__((noipa)) static void sub_156d0(void *hwDev) { (void)hwDev; }
+/* 0x1582c: command-complete follow-up. */
+__attribute__((noipa)) static void sub_1582c(void *hwDev) { (void)hwDev; }
+/* 0x168ec: reset-request handler. */
+__attribute__((noipa)) static void sub_168ec(void *hwDev) { (void)hwDev; }
+/* 0xcf00: chip-fault handler (event bit 0x10). */
+__attribute__((noipa)) static void sub_cf00(void *hwDev) { (void)hwDev; }
+
+/* 0xb398: queue a built frame to the chip for transmit. */
+__attribute__((noipa)) static void sub_b398(void *buf, s32 len) { (void)buf; (void)len; }
+
+/* 0x17014: pre-dispatch hook (chip+0x00 bit 1); may set a follow-up flag. */
+__attribute__((noipa)) static void sub_17014(void *hwDev, s32 cmd, u32 *out)
+{
+    (void)hwDev; (void)cmd; (void)out;
+}
+/* 0x13c1c: issue a command synchronously / build command buffer. */
+__attribute__((noipa)) static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg)
+{
+    (void)hwDev; (void)cmd; (void)arg;
+    return 0;
+}
+/* 0x16df4: post-command completion / submit command buffer. */
+__attribute__((noipa)) static s32 sub_16df4(void *hwDev, s32 cmd, void *arg)
+{
+    (void)hwDev; (void)cmd; (void)arg;
+    return 0;
+}
+/* 0x13770: submit a queued transmit frame to the chip. */
+__attribute__((noipa)) static s32 sub_13770(void *hwDev, void *buf, s32 len)
+{
+    (void)hwDev; (void)buf; (void)len;
+    return 0;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Aliased exports (same code address in retail, exported under a second     */
