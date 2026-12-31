@@ -6304,6 +6304,59 @@ __attribute__((noipa)) static s32 sub_160c8(u32 key)
 }
 
 /*
+ * 0xe8c0: handles a device-queued command record (the event argument is
+ * ignored). The record sits at *(dev+0x40)+4; its command word at +8 indexes a
+ * twelve-way table that tags the reply at msg+8 and, for the power-up/down
+ * commands, toggles the device control word and the ready event flag.
+ */
+s32 sub_e8c0(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *dev = *(void **)((u8 *)hwDev + 0xB8);
+    const u8 *rec = (const u8 *)(*(u8 **)((u8 *)dev + 0x40)) + 4;
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 sel;
+
+    (void)ev;
+    memset(msg, 0, 188);
+    __builtin_memcpy(&sel, rec + 8, 4);
+    switch (sel) {
+    case 0:
+        *(u32 *)((u8 *)msg + 8) = 770;
+        *(u32 *)dev &= ~4u;
+        sceKernelSetEventFlag(*(SceUID *)((u8 *)dev + 0x34), 1);
+        break;
+    case 1:
+        *(u32 *)((u8 *)msg + 8) = 769;
+        if ((((u32)rec[7] << 8) | rec[6]) != 0) {
+            *(u32 *)dev &= ~4u;
+        } else {
+            sceKernelClearEventFlag(*(SceUID *)((u8 *)dev + 0x38), ~0x600u);
+            *(u32 *)((u8 *)dev + 0x48) = 0;
+            *(u32 *)dev |= 4;
+            *(u32 *)((u8 *)dev + 0x4c) = 0;
+        }
+        break;
+    case 7:
+        *(u32 *)((u8 *)msg + 8) = 773;
+        break;
+    case 9:
+        *(u32 *)((u8 *)msg + 8) = 774;
+        break;
+    case 10:
+        *(u32 *)((u8 *)msg + 8) = 775;
+        break;
+    case 11:
+        *(u32 *)((u8 *)msg + 8) = 776;
+        break;
+    default:
+        break;
+    }
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+/*
  * 0xe40c: type-12 power/radio-state handler. When the event is not flagged as
  * an error it acts on the sub-command in the second field: 48 sets bit 1 of the
  * device control word, 49 clears it, 52 raises the reset word at dev+0x30. The
