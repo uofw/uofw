@@ -4964,11 +4964,28 @@ __attribute__((noipa)) static s32 sub_16df4(void *hwDev, s32 cmd, void *arg)
     (void)hwDev; (void)cmd; (void)arg;
     return 0;
 }
-/* 0x13770: submit a queued transmit frame to the chip. */
-__attribute__((noipa)) static s32 sub_13770(void *hwDev, void *buf, s32 len)
+/*
+ * Submit a queued transmit frame to the chip (retail 0x13770), called from the
+ * GP send path. Rejects oversized frames (len > 0xFFFF) and bails when the
+ * controller is busy (hwDev+8 bit 0x20), both returning 0. Otherwise it rounds
+ * the length up to a multiple of four, programs it into register 66 and writes
+ * the frame (wlanHwCmdWrite, cmd 258), returning that transfer's status.
+ */
+static s32 sub_13770(void *hwDev, void *buf, s32 len)
 {
-    (void)hwDev; (void)buf; (void)len;
-    return 0;
+    u16 rounded16;
+    u32 rounded;
+
+    if ((u32)len > 0xFFFF)
+        return 0;
+
+    rounded = ((u32)len + 3) & ~3u;
+    if ((*(u32 *)((u8 *)hwDev + 8) & 0x20) != 0)
+        return 0;
+
+    rounded16 = (u16)rounded;
+    wlanHwReg16Write(hwDev, 66, &rounded16);
+    return wlanHwCmdWrite(hwDev, 258, rounded16, buf);
 }
 /* 0x1625c: chip worker behind sceWlanDrv_driver_90E5530F (four-arg request). */
 __attribute__((noipa)) static s32 sub_1625c(void *hwDev, s32 a, s32 b, s32 c, s32 d)
