@@ -43,11 +43,16 @@ extern int sceKernelDeleteMbx(SceUID mbxid);
 
 /*
  * sceNetIfhandle_driver imports (external library, no uOFW module yet; linked
- * against a local stub). Named by NID; the pair below register/unregister the
- * WLAN network interface embedded in the device context.
+ * against a local stub). Named by NID. 54D1AEA1/C9344A59 unregister the WLAN
+ * network interface (sceWlanDevDetach); 16042084/C6D14282/AE81C0CB register,
+ * bind and publish it (sceWlanDevAttach).
  */
 extern s32 sceNetIfhandle_driver_54D1AEA1(void *iface);
 extern s32 sceNetIfhandle_driver_C9344A59(void *iface);
+extern s32 sceNetIfhandle_driver_16042084(void *iface);
+extern s32 sceNetIfhandle_driver_C6D14282(void *iface, void *ctx);
+extern s32 sceNetIfhandle_driver_AE81C0CB(void *iface, void *macAddr,
+                                          const char *name, u32 arg);
 
 /*
  * uOFW note: value taken from the 6.60 disassembly; no published SCE name.
@@ -62,6 +67,7 @@ extern s32 sceNetIfhandle_driver_C9344A59(void *iface);
 #define SCE_WLAN_ERROR_DEVICE_NOT_READY         0x80410D0C  /* chip powered off / no HW handle */
 #define SCE_WLAN_ERROR_NOT_ATTACHED             0x80410D0D  /* no device context */
 #define SCE_WLAN_ERROR_NO_ETHER_ADDR            0x80410D0E  /* cached MAC not valid yet */
+#define SCE_WLAN_ERROR_ALREADY_ATTACHED         0x80410D0F  /* network interface already registered */
 #define SCE_WLAN_ERROR_NOT_IN_GAMEMODE          0x80410D14  /* not in the GameMode-active state */
 #define SCE_WLAN_ERROR_IN_GAMEMODE              0x80410D82  /* op needs the non-GameMode state */
 #define SCE_WLAN_ERROR_INVALID_ID               0x80410D83  /* id value does not fit the field width */
@@ -208,6 +214,7 @@ static int wlanFreeBuffer(WlanContext *ctx, void *buf);
 s32 module_start(SceSize args, void *argp);
 s32 module_stop(SceSize args, void *argp);
 s32 module_reboot_before(SceSize args, void *argp);
+void sceWlanDevDetach(void);
 
 s32 module_start(SceSize args, void *argp)
 {
@@ -215,9 +222,76 @@ s32 module_start(SceSize args, void *argp)
     return 0;
 }
 
+/* Network-interface operation handlers installed by sceWlanDevAttach (WIP). */
+static s32 sub_9fc(void *iface);
+static s32 sub_b08(void *iface);
+static s32 sub_3fb4(void *iface);
+static s32 sub_be4(void *iface);
+
+/*
+ * Attach the WLAN device to the sceNetIfhandle network-interface layer.
+ *
+ * Requires a device context whose chip is powered on (hwDev[0] bit0), whose
+ * cached MAC is valid (flags bit 0x200) and that has no interface registered
+ * yet (ctx+0x188 == 0). The interface object embedded at ctx+0x188 is created
+ * (16042084), bound to the context (C6D14282) and published under the name
+ * "wlan" with the cached MAC and the 0x20000 attribute word (AE81C0CB), after
+ * installing the four operation handlers at ctx+0x190..0x19C. On any error
+ * path the partially built interface is torn down with sceWlanDevDetach and the
+ * SCE status is returned. The receive thread, when present (ctx+0x16C > 0), is
+ * raised to priority 39 first.
+ */
 s32 sceWlanDevAttach(void)
 {
-    return 0;
+    WlanContext *ctx = g_wlanCtx;
+    s32 oldK1 = pspShiftK1();
+    s32 ret = SCE_WLAN_ERROR_NOT_ATTACHED;
+
+    if (ctx != NULL) {
+        void *hwDev;
+
+        if (*(s32 *)((u8 *)ctx + 0x16C) > 0)
+            sceKernelChangeThreadPriority(*(SceUID *)((u8 *)ctx + 0x16C), 39);
+
+        hwDev = ctx->hwDev;
+        if (hwDev != NULL && (*(u32 *)hwDev & 1) != 0) {
+            if ((ctx->flags & 0x200) == 0) {
+                ret = SCE_WLAN_ERROR_NO_ETHER_ADDR;
+            } else if (*(u32 *)((u8 *)ctx + 0x188) != 0) {
+                ret = SCE_WLAN_ERROR_ALREADY_ATTACHED;
+            } else {
+                void *iface = (u8 *)ctx + 0x188;
+
+                if (sceNetIfhandle_driver_16042084(iface) < 0) {
+                    ret = SCE_WLAN_ERROR_NOT_ATTACHED;
+                } else {
+                    u32 macAddr[2];
+
+                    sceNetIfhandle_driver_C6D14282(iface, ctx);
+                    macAddr[0] = *(u32 *)((u8 *)ctx + 0xB8);
+                    *(u16 *)((u8 *)macAddr + 4) = *(u16 *)((u8 *)ctx + 0xBC);
+
+                    *(void **)((u8 *)ctx + 0x190) = (void *)sub_9fc;
+                    *(void **)((u8 *)ctx + 0x194) = (void *)sub_b08;
+                    *(void **)((u8 *)ctx + 0x198) = (void *)sub_3fb4;
+                    *(void **)((u8 *)ctx + 0x19C) = (void *)sub_be4;
+
+                    ret = sceNetIfhandle_driver_AE81C0CB(iface, macAddr,
+                                                         "wlan", 0x20000);
+                }
+            }
+        } else {
+            ret = (*(s32 *)((u8 *)ctx + 0x1D0) != 1)
+                    ? SCE_WLAN_ERROR_DEVICE_NOT_READY
+                    : SCE_WLAN_ERROR_NO_ETHER_ADDR;
+        }
+    }
+
+    if (ret < 0 && ret != (s32)SCE_WLAN_ERROR_ALREADY_ATTACHED)
+        sceWlanDevDetach();
+
+    pspSetK1(oldK1);
+    return ret;
 }
 
 /*
@@ -3050,10 +3124,26 @@ s32 sceWlanDrv_lib_8D5F551B(s32 id)
     return 0;
 }
 
-s32 sceWlanDrv_driver_90E5530F(s32 arg0)
+static s32 sub_1625c(void *hwDev, s32 a, s32 b, s32 c, s32 d);
+
+/*
+ * sub_b3ec (retail 0xb3ec): thin forwarder that passes its arguments straight
+ * through to the chip worker sub_1625c.
+ */
+static s32 sub_b3ec(void *hwDev, s32 a, s32 b, s32 c, s32 d)
 {
-    (void)arg0;
-    return 0;
+    return sub_1625c(hwDev, a, b, c, d);
+}
+
+/*
+ * sceWlanDrv_driver_90E5530F (retail 0x3e78): forward a four-argument request to
+ * the chip worker (via sub_b3ec), prepending the device object from the context.
+ */
+s32 sceWlanDrv_driver_90E5530F(s32 arg0, s32 arg1, s32 arg2, s32 arg3)
+{
+    WlanContext *ctx = g_wlanCtx;
+
+    return sub_b3ec(ctx->hwDev, arg0, arg1, arg2, arg3);
 }
 
 /*
@@ -4415,6 +4505,17 @@ __attribute__((noipa)) static s32 sub_13770(void *hwDev, void *buf, s32 len)
     (void)hwDev; (void)buf; (void)len;
     return 0;
 }
+/* 0x1625c: chip worker behind sceWlanDrv_driver_90E5530F (four-arg request). */
+__attribute__((noipa)) static s32 sub_1625c(void *hwDev, s32 a, s32 b, s32 c, s32 d)
+{
+    (void)hwDev; (void)a; (void)b; (void)c; (void)d;
+    return 0;
+}
+/* netif operation handlers installed by sceWlanDevAttach at ctx+0x190..0x19C. */
+/* 0x09fc */ static s32 sub_9fc(void *iface)  { (void)iface; return 0; }
+/* 0x0b08 */ static s32 sub_b08(void *iface)  { (void)iface; return 0; }
+/* 0x3fb4 */ static s32 sub_3fb4(void *iface) { (void)iface; return 0; }
+/* 0x0be4 */ static s32 sub_be4(void *iface)  { (void)iface; return 0; }
 
 /* ------------------------------------------------------------------------- */
 /* Aliased exports (same code address in retail, exported under a second     */
