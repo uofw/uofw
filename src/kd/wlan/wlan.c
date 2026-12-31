@@ -777,6 +777,60 @@ static s32 wlanHwSendCmd(WlanHwXfer *x, const u32 *data)
 }
 
 /*
+ * Wait on the controller IRQ event flag for a receive-path status transition
+ * (retail 0xafc4). Returns 0 at once when the status register already shows the
+ * ready pattern (bits 1 and 3 set); otherwise waits up to `ms` milliseconds for
+ * event-flag bits 0x18, then clears bit 3. Reports -3 when the IRQ error bit
+ * (0x10) latched during the wait, -1 on a wait release, and 0 otherwise.
+ */
+s32 sub_afc4(void *hwDev, u32 ms)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u32 outbits;
+    SceUInt timeout = ms * 1000;
+    SceUInt *toPtr = (timeout != 0) ? &timeout : NULL;
+    u32 status = *x->statReg;
+    s32 r;
+
+    if ((status & 0xA) == 0xA)
+        return 0;
+    r = sceKernelWaitEventFlag(x->evFlag, 24, SCE_KERNEL_EW_OR, &outbits, toPtr);
+    sceKernelClearEventFlag(x->evFlag, ~8u);
+    if ((outbits & 0x10) != 0)
+        return -3;
+    if (r == (s32)SCE_ERROR_KERNEL_WAIT_STATUS_RELEASED)
+        return -1;
+    return 0;
+}
+
+/*
+ * Wait on the controller IRQ event flag for a transmit-path status transition
+ * (retail 0xb06c). Skips the wait when the status register's busy bit (0x2000)
+ * is set; otherwise waits up to `ms` milliseconds for event-flag bits 0x11 and
+ * clears bit 0. Returns -3 if the IRQ error bit (0x10) latched, -1 on a wait
+ * timeout, and finally -1 or 0 depending on the status error bit (0x100).
+ */
+s32 sub_b06c(void *hwDev, u32 ms)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u32 outbits;
+    SceUInt timeout = ms * 1000;
+    SceUInt *toPtr = (timeout != 0) ? &timeout : NULL;
+    u32 status = *x->statReg;
+    s32 r;
+
+    if ((status & 0x2000) == 0) {
+        r = sceKernelWaitEventFlag(x->evFlag, 17, SCE_KERNEL_EW_OR, &outbits, toPtr);
+        sceKernelClearEventFlag(x->evFlag, ~1u);
+        if ((outbits & 0x10) != 0)
+            return -3;
+        if (r == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+    }
+    return (status & 0x100) ? -1 : 0;
+}
+
+/*
  * Drive the chip GPIO-power control line down (inferred name). When armed
  * (keep != 0) and the context id field selects the slow rail, wait a second for
  * it to settle; then send GPIO command 17 and set hwDev flags2 bit 0x20.
