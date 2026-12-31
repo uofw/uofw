@@ -3871,6 +3871,7 @@ static void sub_156d0(void *hwDev);
 static void sub_1582c(void *hwDev);
 static void sub_168ec(void *hwDev);
 static void sub_cf00(void *hwDev);
+s32 sub_8f80(void *hwDev, s32 mode);
 
 /* ========================================================================= */
 /* Chip method table (DESC vtable, retail 0x137f0..0x16198).                  */
@@ -4753,6 +4754,51 @@ s32 wlanHwChipDetect(void *hwDev)
         *(u16 *)(d + 0x7C) = 0x1b11;
 
     return ret;
+}
+
+/*
+ * Reprogram the chip interrupt/handshake enables (retail 0x8f80). Run with
+ * interrupts suspended, it updates the device flags word at hwDev+8 and the
+ * control register pointed to by hwDev+0x28 according to the bits of `mode`:
+ *   bit2  - enter the command/reset state: flags = (flags & ~0xC) | 0x10 and
+ *           nothing else (early return);
+ *   otherwise clear flags bit4, then
+ *     bit0 set   - flags |= 0x4,  *ctrl |= 0x10020
+ *     bit0 clear - flags &= ~0x4, *ctrl = (*ctrl | 0x10000) & ~0x20
+ *     bit1 set   - flags |= 0x8,  *ctrl |= 0x10400
+ *     bit1 clear - flags &= ~0x8, *ctrl = (*ctrl | 0x10000) & ~0x400
+ * Always returns 0.
+ */
+s32 sub_8f80(void *hwDev, s32 mode)
+{
+    u8 *d = hwDev;
+    vu32 *ctrl;
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    if (mode & 4) {
+        *(u32 *)(d + 8) = (*(u32 *)(d + 8) & ~0xCu) | 0x10;
+    } else {
+        ctrl = *(vu32 **)(d + 0x28);
+        if (mode & 1) {
+            *(u32 *)(d + 8) = (*(u32 *)(d + 8) & ~0x10u) | 0x4;
+            *ctrl |= 0x10020;
+        } else {
+            *(u32 *)(d + 8) &= ~0x14u;
+            *ctrl |= 0x10000;
+            *ctrl &= ~0x20u;
+        }
+        if (mode & 2) {
+            *(u32 *)(d + 8) |= 0x8;
+            *ctrl |= 0x10400;
+        } else {
+            *(u32 *)(d + 8) &= ~0x8u;
+            *ctrl |= 0x10000;
+            *ctrl &= ~0x400u;
+        }
+    }
+    sceKernelCpuResumeIntr(intr);
+    return 0;
 }
 
 /* chip-engine subtree callees (forward-declared above), still to be reversed.  */
