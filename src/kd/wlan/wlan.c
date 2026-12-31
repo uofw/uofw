@@ -1051,6 +1051,87 @@ s32 sceWlanDevGetStateGPIO(s32 pin)
     return ret;
 }
 
+/*
+ * Post a Wi-Fi driver event (inferred name). The internal event code selects
+ * how the upper layer is notified. Codes 257/258/769 allocate a 36-byte worker
+ * message, tag word 2 with a notification type (0x80000008, 0x80000009, 1537)
+ * and send it to ctx->mbx. Codes 1/2/3/513/514/1025 raise a net-ifhandle
+ * indication (5/6/10/11/13) through the callback object at ctx+0x188 when one
+ * is registered; for codes 2/3 the indication is 6 once the chip activity count
+ * at ctx+0x1D4 passes 0x1FFFF, otherwise 5. Event 0x80000001 flags the chip
+ * fault state and, the first time, posts the reset message. Always returns 0.
+ * WIP: external linkage until the callers that raise these events are reversed.
+ */
+s32 wlanPostEvent(WlanContext *ctx, s32 event)
+{
+    void *msg;
+
+    if (event == 258) {
+        msg = wlanAllocateBuf(ctx, 36);
+        *(u32 *)((u8 *)msg + 8)  = 0x80000009;
+        *(u32 *)((u8 *)msg + 24) = 0;
+        sceKernelSendMbx(ctx->mbx, msg);
+        return 0;
+    }
+    if ((u32)event >= 259) {
+        if (event == 769) {
+            msg = wlanAllocateBuf(ctx, 36);
+            *(u32 *)((u8 *)msg + 8)  = 1537;
+            *(u32 *)((u8 *)msg + 24) = 0;
+            sceKernelSendMbx(ctx->mbx, msg);
+            return 0;
+        }
+        if ((u32)event < 770) {
+            if (event == 513) {
+                if (*(u32 *)((u8 *)ctx + 0x188) != 0)
+                    sceNetIfhandle_driver_263767F6((u8 *)ctx + 0x188, 10, 0);
+                return 0;
+            }
+            if (event == 514) {
+                if (*(u32 *)((u8 *)ctx + 0x188) != 0)
+                    sceNetIfhandle_driver_263767F6((u8 *)ctx + 0x188, 11, 0);
+            }
+            return 0;
+        }
+        if (event == 1025) {
+            if (*(u32 *)((u8 *)ctx + 0x188) != 0)
+                sceNetIfhandle_driver_263767F6((u8 *)ctx + 0x188, 13, 0);
+            return 0;
+        }
+        if (event == (s32)0x80000001) {
+            u32 state = g_wlanFaultMsg[6];
+
+            g_wlanFaultMsg[2] = 0xC0000000;
+            if ((state & 1) == 0) {
+                g_wlanFaultMsg[6] = 3;
+                sceKernelSendMbx(ctx->mbx, g_wlanFaultMsg);
+            }
+        }
+        return 0;
+    }
+    if ((u32)event >= 4) {
+        if (event == 257) {
+            msg = wlanAllocateBuf(ctx, 36);
+            *(u32 *)((u8 *)msg + 8)  = 0x80000008;
+            *(u32 *)((u8 *)msg + 24) = 0;
+            sceKernelSendMbx(ctx->mbx, msg);
+        }
+        return 0;
+    }
+    if ((u32)event >= 2) {
+        if (*(u32 *)((u8 *)ctx + 0x188) != 0) {
+            s32 code = (*(u32 *)((u8 *)ctx + 0x1D4) > 0x1FFFF) ? 6 : 5;
+            sceNetIfhandle_driver_263767F6((u8 *)ctx + 0x188, code, 0);
+        }
+        return 0;
+    }
+    if (event == 1) {
+        if (*(u32 *)((u8 *)ctx + 0x188) != 0)
+            sceNetIfhandle_driver_263767F6((u8 *)ctx + 0x188, 5, 0);
+    }
+    return 0;
+}
+
 /* ------------------------------------------------------------------------- */
 /* MS-bus controller register access (internal; names inferred).             */
 /* The chip's SDIO-style registers are read/written one at a time under the   */
