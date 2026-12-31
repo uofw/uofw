@@ -162,6 +162,10 @@ static u16 g_wlanTxSeqNo;
  * all-stations broadcast address. */
 static const u8 g_wlanBcastAddr[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
+/* The four words of a sceWlanDrv_driver_90E5530F request, latched for the
+ * worker thread (retail .data 0x134/0x138/0x13C/0x140). */
+static s32 g_wlanReqArg0, g_wlanReqArg1, g_wlanReqArg2, g_wlanReqArg3;
+
 /*
  * Forward declaration for the device re-initialisation / power sequence
  * (reverse-engineering in progress). It becomes an internal static once its body
@@ -5351,10 +5355,18 @@ static s32 sub_13770(void *hwDev, void *buf, s32 len)
     wlanHwReg16Write(hwDev, 66, &rounded16);
     return wlanHwCmdWrite(hwDev, 258, rounded16, buf);
 }
-/* 0x1625c: chip worker behind sceWlanDrv_driver_90E5530F (four-arg request). */
-__attribute__((noipa)) static s32 sub_1625c(void *hwDev, s32 a, s32 b, s32 c, s32 d)
+/*
+ * Chip worker behind sceWlanDrv_driver_90E5530F (retail 0x1625c): latches the
+ * request's four words into the module request globals and marks the device
+ * object as configured (hwDev+0x5ED). The return value is unused by callers.
+ */
+static s32 sub_1625c(void *hwDev, s32 a, s32 b, s32 c, s32 d)
 {
-    (void)hwDev; (void)a; (void)b; (void)c; (void)d;
+    g_wlanReqArg0 = a;
+    g_wlanReqArg1 = b;
+    g_wlanReqArg2 = c;
+    g_wlanReqArg3 = d;
+    *((u8 *)hwDev + 0x5ED) = 1;
     return 0;
 }
 /* netif operation handlers installed by sceWlanDevAttach at ctx+0x190..0x19C. */
