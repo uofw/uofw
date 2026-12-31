@@ -41,6 +41,7 @@ extern SceUID sceKernelCreateMbx(const char *name, u32 attr, void *option);
 extern int sceKernelSendMbx(SceUID mbxId, void *msg);
 extern int sceKernelPollMbx(SceUID mbxId, void **pmsg);
 extern int sceKernelCancelReceiveMbx(SceUID mbxId, int *pnum);
+extern int sceKernelReceiveMbx(SceUID mbxId, void **pmsg, SceUInt *timeout);
 extern int sceKernelTerminateThread(SceUID thid);
 extern int sceKernelWakeupThread(SceUID thid);
 extern int sceKernelDeleteMbx(SceUID mbxid);
@@ -3989,6 +3990,7 @@ void sub_b398(void *buf, s32 len);
 s32 sub_17014(void *hwDev, s32 cmd, u32 *out);
 static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg);
 static s32 sub_16df4(void *hwDev, s32 cmd, void *arg);
+static s32 sub_171d0(void *hwDev, void *msg, void *arg);
 static s32 sub_13770(void *hwDev, void *buf, s32 len);
 static void sub_156d0(void *hwDev);
 static void sub_15cd8(void *hwDev);
@@ -5450,10 +5452,98 @@ __attribute__((noipa)) static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg)
     (void)hwDev; (void)cmd; (void)arg;
     return 0;
 }
-/* 0x16df4: post-command completion / submit command buffer. */
-__attribute__((noipa)) static s32 sub_16df4(void *hwDev, s32 cmd, void *arg)
+/*
+ * Worker command dispatch / mailbox-pump (retail 0x16df4). Pumps the device
+ * mailbox for up to a timeout budget (g_gpChipTimeoutUs, plus a per-channel
+ * term for a scan command cmd==2), receiving in <=1 s slices. Each received
+ * message is dispatched by its type word (msg+8): a matching command (or a 514
+ * message when the command is 8/0xB, retagged) goes to sub_171d0; an
+ * 0x80000001 marker and a zero remaining budget fall through to the post
+ * handler sub_170ec; types 2/257/258 free their payload buffers and the pump
+ * continues. Each pass frees the message packet. Returns the dispatch result.
+ */
+static s32 sub_16df4(void *hwDev, s32 cmd, void *arg)
 {
-    (void)hwDev; (void)cmd; (void)arg;
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    s32 result = 0;
+    s32 flag8 = (cmd == 8 || cmd == 0xB);
+
+    for (;;) {
+        void *freebuf = NULL;
+        u32 budget = g_gpChipTimeoutUs;
+        s32 again = 0;
+
+        if (cmd == 2) {
+            u32 bits = *(u32 *)((u8 *)arg + 0x30);
+            s32 n = 0;
+            s32 i;
+
+            for (i = 0; i < 14; i++) {
+                if ((bits & (1u << i)) != 0)
+                    n++;
+            }
+            budget += (u32)(n * (*(s32 *)((u8 *)arg + 0x2C)
+                                 + *(s32 *)((u8 *)arg + 0x34)
+                                 + *(s32 *)((u8 *)arg + 0x38)) * 1000);
+        }
+
+        for (;;) {
+            s32 chunk;
+            s32 remaining;
+            void *msg;
+            s32 mtype;
+
+            if (budget == 0)
+                goto dispatch;
+
+            chunk = (budget <= 1000000u) ? (s32)budget : 1000000;
+            budget -= (u32)chunk;
+            remaining = chunk;
+            sceKernelReceiveMbx(*(SceUID *)((u8 *)hwDev + 0xF8), &msg,
+                                (SceUInt *)&remaining);
+            if (remaining == 0) {
+                if ((*(u32 *)ctx & 0x3000) != 0)
+                    goto dispatch;
+                continue;
+            }
+            if (budget + (u32)remaining == 0)
+                goto dispatch;
+
+            freebuf = msg;
+            mtype = *(s32 *)((u8 *)msg + 8);
+            if (cmd == mtype) {
+                result = sub_171d0(hwDev, msg, arg);
+                break;
+            }
+            if (flag8 && mtype == 514) {
+                *(s32 *)((u8 *)msg + 8) = cmd;
+                result = sub_171d0(hwDev, msg, arg);
+                break;
+            }
+            if ((u32)mtype == 0x80000001)
+                goto dispatch;
+            if (mtype == 2 && *(void **)((u8 *)msg + 0x14) != NULL)
+                wlanFreeBuffer(ctx, *(void **)((u8 *)msg + 0x14));
+            if (mtype == 257 || mtype == 258)
+                wlanFreeBuffer(ctx, *(void **)((u8 *)msg + 0x18));
+            again = 1;
+            break;
+        }
+
+        goto free_chk;
+    dispatch:
+        result = sub_170ec(hwDev, cmd, arg);
+    free_chk:
+        if (freebuf != NULL)
+            wlanFreeBuffer(ctx, freebuf);
+        if (!again)
+            return result;
+    }
+}
+/* 0x171d0: worker message handler, dispatched from sub_16df4. */
+__attribute__((noipa)) static s32 sub_171d0(void *hwDev, void *msg, void *arg)
+{
+    (void)hwDev; (void)msg; (void)arg;
     return 0;
 }
 /*
