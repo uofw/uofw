@@ -42,6 +42,7 @@ extern int sceKernelSendMbx(SceUID mbxId, void *msg);
 extern int sceKernelPollMbx(SceUID mbxId, void **pmsg);
 extern int sceKernelCancelReceiveMbx(SceUID mbxId, int *pnum);
 extern int sceKernelTerminateThread(SceUID thid);
+extern int sceKernelWakeupThread(SceUID thid);
 extern int sceKernelDeleteMbx(SceUID mbxid);
 extern int sceKernelCancelSema(SceUID semaId, int newCount, int *numWaitThreads);
 
@@ -5692,8 +5693,32 @@ static void sub_29dc(s32 enable, void *argp)
     }
 }
 
-/* 0x4cf0: alarm handler re-arming the switch callback (not yet reversed). */
-__attribute__((noipa)) static SceUInt sub_4cf0(void *common) { (void)common; return 0; }
+/*
+ * Switch-off re-arm alarm handler (retail 0x4cf0). Fires ~1.68 s after the
+ * WLAN switch turned off (armed by sub_29dc). Clears the stored alarm UID,
+ * re-stamps the switch message (0x80000007) and, if it is not already queued,
+ * marks it queued and posts it to the worker mailbox, then wakes the worker
+ * thread. Returns 0 so the alarm does not repeat.
+ */
+static SceUInt sub_4cf0(void *common)
+{
+    u8 *ctx = (u8 *)common;
+    s32 flags;
+    SceUID thid;
+
+    *(s32 *)(ctx + 0x1C8) = 0;
+    flags = sceKernelCpuSuspendIntr();
+    g_wlanSwitchMsg[2] = 0x80000007;
+    if ((g_wlanSwitchMsg[6] & 1) == 0) {
+        g_wlanSwitchMsg[6] = 3;
+        sceKernelSendMbx(*(SceUID *)(ctx + 0x174), g_wlanSwitchMsg);
+    }
+    sceKernelCpuResumeIntr(flags);
+    thid = *(SceUID *)(ctx + 0x16C);
+    if (thid > 0)
+        sceKernelWakeupThread(thid);
+    return 0;
+}
 
 /* ------------------------------------------------------------------------- */
 /* Aliased exports (same code address in retail, exported under a second     */
