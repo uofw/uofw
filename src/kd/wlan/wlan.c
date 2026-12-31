@@ -3955,7 +3955,6 @@ s32 wlanHwCreateRxThread(void *hwDev, s32 priority, SceSize stackSize)
 /* its real body as the subtree is reversed; the final module carries none.    */
 /* ------------------------------------------------------------------------- */
 static s32 sub_136b0(void *hwDev, void *frame, void *arg);
-static s32 wlanChipRegWrite(void *hwDev, s32 reg, u8 *pval);
 static s32 sub_16288(void *hwDev);
 static void sub_f434(void *hwDev, s32 arg);
 static s32 sub_16784(void *hwDev, u32 *evt);
@@ -4253,9 +4252,9 @@ static s32 wlanChipMethodC0(void *hwDev)
     s32 count = 0;
     u32 pat = 0;
 
-    wlanChipRegWrite(hwDev, 0x5A, &val);
-    wlanChipRegWrite(hwDev, 0x5C, &val);
-    wlanChipRegWrite(hwDev, 0x5E, &val);
+    wlanHwRegWrite(hwDev, 0x5A, &val);
+    wlanHwRegWrite(hwDev, 0x5C, &val);
+    wlanHwRegWrite(hwDev, 0x5E, &val);
 
     chip = *(u8 **)((u8 *)hwDev + 0xB8);
 
@@ -4277,9 +4276,9 @@ static s32 wlanChipMethodC0(void *hwDev)
     sceKernelDelayThread(20000);
 
     val = 0x7F;
-    wlanChipRegWrite(hwDev, 0x5E, &val);
-    wlanChipRegWrite(hwDev, 0x5C, &val);
-    wlanChipRegWrite(hwDev, 0x5A, &val);
+    wlanHwRegWrite(hwDev, 0x5E, &val);
+    wlanHwRegWrite(hwDev, 0x5C, &val);
+    wlanHwRegWrite(hwDev, 0x5A, &val);
 
     sub_f434(hwDev, 0);
     sceKernelDelayThread(100000);
@@ -4349,7 +4348,7 @@ static s32 wlanChipMethodC4(void *hwDev)
         if (evt & 0x8) {
             sub_168ec(hwDev);
             regval = 0xF7;
-            wlanChipRegWrite(hwDev, 0x54, &regval);
+            wlanHwRegWrite(hwDev, 0x54, &regval);
         }
 
         if (evt & 0x1)
@@ -4937,13 +4936,6 @@ static s32 sub_136b0(void *hwDev, void *frame, void *arg)
 
 /* chip-engine subtree callees (forward-declared above), still to be reversed.  */
 /* noipa keeps the stub opaque so callers emit their full code for funcdiff.     */
-
-/* 0x9818: locked chip register write (hwDev+0x0C lock; forwards to sub_bd88). */
-__attribute__((noipa)) static s32 wlanChipRegWrite(void *hwDev, s32 reg, u8 *pval)
-{
-    (void)hwDev; (void)reg; (void)pval;
-    return 0;
-}
 
 /* 0x16288: chip command/handshake helper (returns <0 on error). */
 __attribute__((noipa)) static s32 sub_16288(void *hwDev)
