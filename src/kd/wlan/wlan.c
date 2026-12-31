@@ -169,6 +169,10 @@ static s32 g_wlanReqArg0, g_wlanReqArg1, g_wlanReqArg2, g_wlanReqArg3;
 /* Rolling notification counter (retail .data 0x130); wraps 0xFF -> 0. */
 static u8 g_wlanNotifyCounter;
 
+/* 802.11b supported-rate template (retail .data 0x18C50), in 500 kbit/s units
+ * (1, 2, 5.5, 11, 22 Mbit/s); indexed when patching a scan entry's rate byte. */
+static const u32 g_wlanRateTemplate[6] = { 0, 2, 4, 0x0B, 0x16, 0x2C };
+
 /*
  * Forward declaration for the device re-initialisation / power sequence
  * (reverse-engineering in progress). It becomes an internal static once its body
@@ -5349,8 +5353,55 @@ static void sub_156d0(void *hwDev)
     }
 }
 
-/* 0x15cd8: scan-table bookkeeping helper used by sub_156d0 (not yet reversed). */
-__attribute__((noipa)) static void sub_15cd8(void *hwDev) { (void)hwDev; }
+/*
+ * Patch the selected scan entry's rate and channel/flags fields (retail
+ * 0x15cd8). The entry (chip+0x54) stores big-endian words: the low byte of the
+ * word at +4 is overwritten with the data-rate template entry chosen by
+ * hwDev[idx+0x5E4], and the high halfword of the word at +0x24 is set to the
+ * current channel value (hwDev+0x5CA), optionally OR'd with a flag bit when
+ * hwDev+0x5DC == 1. idx selects the active scan slot the same way sub_156d0 does.
+ */
+static void sub_15cd8(void *hwDev)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    u32 idx;
+    u8 *entry;
+    u8 rate;
+    u32 v;
+    u32 t;
+    u16 val;
+
+    if (*(u16 *)((u8 *)hwDev + 0x5CA) != 0 || *(s32 *)((u8 *)hwDev + 0x5DC) == 1)
+        idx = (u32)(*(s32 *)((u8 *)hwDev + 0x5D4) - 1);
+    else
+        idx = *(u32 *)((u8 *)hwDev + 0x5CC);
+
+    if (*(void **)((u8 *)hwDev + 0x570) == NULL)
+        return;
+
+    entry = *(u8 **)(chip + 0x54);
+
+    /* rate byte: low byte of the big-endian word at entry+4 */
+    rate = *((u8 *)hwDev + idx + 0x5E4);
+    __builtin_memcpy(&v, entry + 4, 4);
+    v = __builtin_bswap32(v);
+    v = (v & ~0xFFu) | ((const u8 *)g_wlanRateTemplate)[rate * 4];
+    v = __builtin_bswap32(v);
+    __builtin_memcpy(entry + 4, &v, 4);
+
+    /* channel/flags: high halfword of the big-endian word at entry+0x24 */
+    __builtin_memcpy(&t, entry + 0x24, 4);
+    t = __builtin_bswap32(t);
+    if (*(s32 *)((u8 *)hwDev + 0x5DC) == 1)
+        val = (u16)(*(u16 *)((u8 *)hwDev + 0x5CA)
+                    | (*(s32 *)((u8 *)hwDev + 0x5DC)
+                       << *(s16 *)((u8 *)hwDev + 0x54E)));
+    else
+        val = *(u16 *)((u8 *)hwDev + 0x5CA);
+    *(u16 *)((u8 *)&t + 2) = val;
+    t = __builtin_bswap32(t);
+    __builtin_memcpy(entry + 0x24, &t, 4);
+}
 /* 0x1582c: command-complete follow-up. */
 __attribute__((noipa)) static void sub_1582c(void *hwDev) { (void)hwDev; }
 /* 0x168ec: reset-request handler. */
