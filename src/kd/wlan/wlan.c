@@ -3959,7 +3959,7 @@ static s32 sub_16288(void *hwDev);
 static void sub_f434(void *hwDev, s32 arg);
 static s32 sub_16784(void *hwDev, u32 *evt);
 void sub_b398(void *buf, s32 len);
-static void sub_17014(void *hwDev, s32 cmd, u32 *out);
+s32 sub_17014(void *hwDev, s32 cmd, u32 *out);
 static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg);
 static s32 sub_16df4(void *hwDev, s32 cmd, void *arg);
 static s32 sub_13770(void *hwDev, void *buf, s32 len);
@@ -4922,6 +4922,35 @@ s32 sub_f33c(void *hwDev, void *buf, s32 count)
 }
 
 /*
+ * Worker keep-alive / reassociation step (retail 0x17014). When the chip is in
+ * state 1 (chip+0x30) it first waits up to 5 s for event-flag bit 0x200 on the
+ * chip event flag (chip+0x38). Unless the command is 12 it then issues command
+ * 12 through sub_13c1c with the sub-result slot primed to 2; if that succeeds it
+ * forwards command 12 to sub_16df4, and when the slot still reads 2 afterwards it
+ * records 1 in the caller's output word. Always returns 0.
+ */
+s32 sub_17014(void *hwDev, s32 cmd, u32 *out)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    SceUInt timeout = 5000000;
+    u16 sub = 2;
+
+    if (*(s32 *)(chip + 0x30) == 1)
+        sceKernelWaitEventFlag(*(SceUID *)(chip + 0x38), 0x200,
+                               SCE_KERNEL_EW_OR, NULL, &timeout);
+
+    if (cmd == 12)
+        return 0;
+    if (sub_13c1c(hwDev, 12, &sub) != 0)
+        return 0;
+    if (sub_16df4(hwDev, 12, &sub) != 0)
+        return 0;
+    if (sub == 2)
+        *out = 1;
+    return 0;
+}
+
+/*
  * Worker command post-handler (retail 0x170ec), called by sub_16df4 with the
  * context lock held. For a few command codes it performs the command's required
  * settling action before unlocking: command 2 clears arg2+0x3C, commands 6/7/8
@@ -5248,11 +5277,6 @@ void sub_b398(void *buf, s32 len)
         *p = __builtin_bswap32(*p) << ((4 - rem) << 3);
 }
 
-/* 0x17014: pre-dispatch hook (chip+0x00 bit 1); may set a follow-up flag. */
-__attribute__((noipa)) static void sub_17014(void *hwDev, s32 cmd, u32 *out)
-{
-    (void)hwDev; (void)cmd; (void)out;
-}
 /* 0x13c1c: issue a command synchronously / build command buffer. */
 __attribute__((noipa)) static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg)
 {
