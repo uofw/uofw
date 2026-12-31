@@ -21,9 +21,11 @@
 #include <threadman_kernel.h>
 #include <idstorage.h>
 #include <interruptman.h>
+#include <lowio_sysreg.h>
 #include <syscon.h>
 #include <sysmem_sysclib.h>
 #include <sysmem_sysevent.h>
+#include <sysmem_utils_kernel.h>
 #include <dmacman.h>
 #include <net/psp_net_error.h>
 
@@ -34,6 +36,8 @@ SCE_SDK_VERSION(SDK_VERSION);
 
 /* Kernel imports not declared in the public uOFW headers. */
 extern int sceKernelSendMbx(SceUID mbxId, void *msg);
+extern int sceKernelPollMbx(SceUID mbxId, void **pmsg);
+extern int sceKernelCancelReceiveMbx(SceUID mbxId, int *pnum);
 extern int sceKernelTerminateThread(SceUID thid);
 extern int sceKernelDeleteMbx(SceUID mbxid);
 
@@ -88,6 +92,22 @@ typedef struct {
     s32 switchState;        /* 0x1D0: cached WLAN switch position */
 } WlanContext;
 
+/*
+ * Transfer/command register block embedded in the low-level device object at
+ * hwDev+0x0C. Holds the controller semaphore and IRQ event flag followed by the
+ * five memory-mapped controller registers (volatile, polled in busy-wait loops).
+ */
+typedef struct {
+    SceUID sema;            /* +0x00: controller access semaphore */
+    SceUID evFlag;          /* +0x04: controller IRQ event flag */
+    u32    unk08;           /* +0x08: cached register-window base */
+    vu32  *cmdReg;          /* +0x0C: command register */
+    vu32  *dataReg;         /* +0x10: data FIFO register */
+    vu32  *statReg;         /* +0x14: status register */
+    vu32  *ctrlReg;         /* +0x18: control register */
+    vu32  *intReg;          /* +0x1C: interrupt-enable register */
+} WlanHwXfer;
+
 /* Global device-context pointer (retail: single relocated global). */
 static WlanContext *g_wlanCtx;
 
@@ -109,6 +129,22 @@ static u32 g_wakeUpParams[10];
  * g_wakeUpParams for the host-discover feature.
  */
 static u32 g_hostDiscoverParams[10];
+
+/*
+ * Pre-built worker-thread mailbox message for the chip-fault / reset path. Word
+ * +0x08 carries the command code, word +0x18 the handler state. It is posted to
+ * the device mailbox from the command dispatcher when the chip reports a fault
+ * and is shared with the worker thread and module_start (same layout as the
+ * stack messages they build).
+ */
+static u32 g_wlanFaultMsg[8];
+
+/*
+ * Forward declaration for the device re-initialisation / power sequence
+ * (reverse-engineering in progress). It becomes an internal static once its body
+ * is reversed; the command dispatcher below reaches it only on the cmd-514 path.
+ */
+s32 wlanHwReinit(void *hwDev);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -139,6 +175,23 @@ static void *wlanTryAllocateBuf(WlanContext *ctx, SceSize size)
 
     return buf;
 }
+
+/*
+ * Allocate a buffer from the packet-buffer pool, blocking until one is free.
+ * Returns the buffer, or NULL on error.
+ */
+static void *wlanAllocateBuf(WlanContext *ctx, SceSize size)
+{
+    void *buf = NULL;
+
+    if (sceKernelAllocateVpl(ctx->vpl, size, &buf, NULL) < 0)
+        return NULL;
+
+    return buf;
+}
+
+/* Return a pool buffer (defined with the teardown cluster, below). */
+static int wlanFreeBuffer(WlanContext *ctx, void *buf);
 
 /* ------------------------------------------------------------------------- */
 /* Scaffolding - temporary stub bodies (replaced incrementally).             */
@@ -342,15 +395,1948 @@ s32 sceWlanSetHostDiscover(s32 enable, const void *params)
     return 0;
 }
 
-s32 sceWlanDevSetGPIO(s32 arg0, s32 arg1)
+/* ------------------------------------------------------------------------- */
+/* Hardware command dispatch + GPIO power engine (internal; inferred names).   */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Issue an 8-byte command (two 32-bit words) to the chip over the MMIO command
+ * FIFO, with the controller handshake and IRQ event-flag synchronisation
+ * (inferred name). Returns 0 on success, -1 on a controller timeout or error.
+ */
+static s32 wlanHwSendCmd(WlanHwXfer *x, const u32 *data)
 {
-    (void)arg0; (void)arg1;
+    u32 status;
+    u32 out;
+    SceUInt t;
+    s32 i;
+
+    *x->ctrlReg |= 0xA00;
+    pspSync();
+    for (i = 0; (*x->ctrlReg & 0x200) != 0; ) {
+        sceKernelDelayThread(10000);
+        if (++i >= 100)
+            break;
+    }
+    if (i == 100)
+        return -1;
+
+    *x->ctrlReg |= 0x100;
+    pspSync();
+    for (i = 0; (*x->statReg & 0x1000) == 0; ) {
+        sceKernelDelayThread(10000);
+        if (++i >= 100)
+            break;
+    }
+    if (i == 100)
+        return -1;
+
+    *x->cmdReg = 0x9007;
+    pspSync();
+
+    if ((*x->statReg & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &out, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    *x->dataReg = data[0];
+    pspSync();
+
+    if ((*x->statReg & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &out, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    *x->dataReg = data[1];
+    pspSync();
+
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &out, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+        status = *x->statReg;
+    }
+
+    if (status & 0x200)
+        return -1;
+    if (status & 0x100)
+        return -1;
     return 0;
 }
 
-s32 sceWlanDevGetStateGPIO(void *arg0)
+/*
+ * Drive the chip GPIO-power control line down (inferred name). When armed
+ * (keep != 0) and the context id field selects the slow rail, wait a second for
+ * it to settle; then send GPIO command 17 and set hwDev flags2 bit 0x20.
+ * Returns 0, or -1 if the chip is not powered.
+ */
+static s32 wlanGpioPowerDown(void *hwDev, s32 keep)
+{
+    u8 *d = (u8 *)hwDev;
+    u32 cmd[2];
+
+    if ((*(u32 *)d & 1) == 0)
+        return -1;
+
+    if (keep != 0) {
+        WlanContext *ctx = *(WlanContext **)(d + 0xFC);
+        if (*(s32 *)((u8 *)ctx + 0x1D4) == 0x10000)
+            sceKernelDelayThread(1000000);
+    }
+
+    cmd[0] = 0;
+    cmd[1] = 0;
+    ((u8 *)cmd)[0] = 17;
+    wlanHwSendCmd((WlanHwXfer *)(d + 0x0C), cmd);
+
+    *(u32 *)(d + 8) |= 0x20;
+    return 0;
+}
+
+/*
+ * Drive the chip GPIO-power control line up (inferred name). Only while powered:
+ * send GPIO command 18, wait half a second, then clear hwDev flags2 bit 0x20.
+ * Returns 0 while powered, -1 otherwise.
+ */
+static s32 wlanGpioPowerUp(void *hwDev)
+{
+    u8 *d = (u8 *)hwDev;
+    u32 cmd[2];
+    s32 ret = -1;
+
+    cmd[0] = 0;
+    cmd[1] = 0;
+    ((u8 *)cmd)[0] = 18;
+
+    if ((*(u32 *)d & 1) != 0) {
+        wlanHwSendCmd((WlanHwXfer *)(d + 0x0C), cmd);
+        sceKernelDelayThread(500000);
+        *(u32 *)(d + 8) &= ~0x20u;
+        ret = 0;
+    }
+    return ret;
+}
+
+/*
+ * Central hardware-command dispatcher (inferred name). Gates on the chip power
+ * bit, services a few commands locally and otherwise forwards to the device
+ * command method at hwDev+0xD0, mapping its small negative status codes (-1..-7)
+ * to the driver error space via the retail jump table at 0x19060.
+ */
+static s32 wlanHwDispatch(void *hwDev, u32 cmd, void *out)
+{
+    u8 *d = (u8 *)hwDev;
+    s32 (*method)(void *, u32, void *);
+    s32 r;
+
+    if ((*(u32 *)d & 1) == 0)
+        return SCE_WLAN_ERROR_DEVICE_NOT_READY;
+
+    if (cmd == 514) {
+        if (*(s32 *)out == 1) {
+            r = wlanHwReinit(hwDev);
+            if (r == -1)
+                return SCE_WLAN_ERROR_NOT_ATTACHED;
+            if (r == 0)
+                return 0;
+            return SCE_WLAN_ERROR_NOT_ATTACHED;
+        }
+        /* *out != 1: fall through to the device method */
+    } else if (cmd == 0x80000002) {
+        sceKernelSignalSema(*(SceUID *)(d + 0x0C), 1);
+    } else if (cmd == 513) {
+        *(u16 *)out             = *(u16 *)(d + 0x78);
+        *(u16 *)((u8 *)out + 2) = *(u16 *)(d + 0x7A);
+        *(u16 *)((u8 *)out + 4) = *(u16 *)(d + 0x7C);
+    }
+
+    method = *(s32 (**)(void *, u32, void *))(d + 0xD0);
+    if (method == NULL)
+        return SCE_WLAN_ERROR_NO_ETHER_ADDR;
+
+    r = method(hwDev, cmd, out);
+    if ((u32)(r + 7) >= 8)
+        return SCE_WLAN_ERROR_NOT_ATTACHED;
+
+    switch (r) {
+    case 0:
+        return 0;
+    case -1:
+    case -4:
+        return SCE_WLAN_ERROR_NOT_ATTACHED;
+    case -2:
+        return (s32)0x80410D04;   /* HW method status -2; no published SCE name */
+    case -3:
+        return (s32)0x80410D11;   /* HW method status -3; no published SCE name */
+    case -5: {
+        /* Chip fault: flag the fault state and, the first time, post the reset
+         * message to the worker mailbox. */
+        WlanContext *ctx = *(WlanContext **)(d + 0xFC);
+        u32 state = g_wlanFaultMsg[6];
+
+        g_wlanFaultMsg[2] = 0xC0000000;
+        if ((state & 1) == 0) {
+            g_wlanFaultMsg[6] = 3;
+            sceKernelSendMbx(ctx->mbx, g_wlanFaultMsg);
+        }
+        return SCE_WLAN_ERROR_DEVICE_NOT_READY;
+    }
+    case -6:
+        return (s32)0x80410D84;   /* HW method status -6; no published SCE name */
+    case -7:
+        return (s32)0x80410D85;   /* HW method status -7; no published SCE name */
+    }
+    return SCE_WLAN_ERROR_NOT_ATTACHED;
+}
+
+/*
+ * Set a Wi-Fi chip GPIO pin (0..7) to a value. Powers the GPIO rail up around
+ * the access when it is not already held up (flags bit 0x80), issues the "GPIO
+ * configure" command (518) and the "GPIO write" command (520), and returns the
+ * write command's status.
+ */
+s32 sceWlanDevSetGPIO(s32 pin, s32 value)
+{
+    s32 ret = (s32)0x800001FE;
+    s32 oldK1 = pspShiftK1();
+
+    if ((u32)pin < 8) {
+        WlanContext *ctx = g_wlanCtx;
+        u32 cfg[2];
+        u32 wr[2];
+
+        if ((ctx->flags & 0x80) == 0)
+            wlanGpioPowerUp(ctx->hwDev);
+
+        cfg[0] = (u32)pin;
+        cfg[1] = 1;
+        wlanHwDispatch(ctx->hwDev, 518, cfg);
+
+        wr[0] = (u32)pin;
+        wr[1] = (value == 1);
+        ret = wlanHwDispatch(ctx->hwDev, 520, wr);
+
+        if ((ctx->flags & 0x80) == 0)
+            wlanGpioPowerDown(ctx->hwDev, 1);
+    }
+
+    pspSetK1(oldK1);
+    return ret;
+}
+
+/*
+ * Read the state of a Wi-Fi chip GPIO pin (0..7). Powers the GPIO rail up around
+ * the access when needed, issues the "GPIO read" command (521) and, on success,
+ * returns 1 when the pin reads high, 0 otherwise. Returns -1 on an invalid pin
+ * or a dispatch error.
+ */
+s32 sceWlanDevGetStateGPIO(s32 pin)
+{
+    s32 ret = -1;
+    s32 oldK1 = pspShiftK1();
+
+    if ((u32)pin < 8) {
+        WlanContext *ctx = g_wlanCtx;
+        u32 b[2];
+
+        b[0] = (u32)pin;
+
+        if ((ctx->flags & 0x80) == 0)
+            wlanGpioPowerUp(ctx->hwDev);
+        ret = wlanHwDispatch(ctx->hwDev, 521, b);
+        if ((ctx->flags & 0x80) == 0)
+            wlanGpioPowerDown(ctx->hwDev, 1);
+
+        if (ret == 0)
+            ret = (b[1] == 1);
+    }
+
+    pspSetK1(oldK1);
+    return ret;
+}
+
+/* ------------------------------------------------------------------------- */
+/* MS-bus controller register access (internal; names inferred).             */
+/* The chip's SDIO-style registers are read/written one at a time under the   */
+/* controller semaphore: a short command issue (wlanMmioIssue) followed by a  */
+/* response or data phase, retried a few times on bus contention.            */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Issue a command to the MS-bus controller (inferred name). Requests the bus
+ * (control bit 0xA00, wait for 0x200 to clear), asserts the start bit 0x100,
+ * waits for the controller-ready status (bit 0x1000) via the IRQ event flag,
+ * then latches a 32-bit command word built from up to four source bytes (any
+ * NULL pointer contributes a zero byte) and pushes it through the data FIFO,
+ * each phase gated on the FIFO-ready status (bit 0x4000). Status bits 0x200 /
+ * 0x100 and an event-flag timeout map to the 0 / -1 return. `p0`/`p1` carry a
+ * register+count read request; `p2`/`p3` carry a register+end write request.
+ * Returns 0 on success, -1 on a bus timeout or controller error.
+ */
+static s32 wlanMmioIssue(WlanHwXfer *x, u8 *p0, u8 *p1, u8 *p2, u8 *p3)
+{
+    union { u8 b[4]; u32 w; } cmd;
+    vu32 *dataReg;
+    u32 status;
+    u32 out;
+    SceUInt t;
+    s32 ret = 0;
+    s32 i;
+
+    /* Phase A: request the bus */
+    *x->ctrlReg |= 0xA00;
+    pspSync();
+    for (i = 0; (*x->ctrlReg & 0x200) != 0; ) {
+        sceKernelDelayThread(10000);
+        if (++i >= 100)
+            break;
+    }
+    if (i == 100)
+        return -1;
+
+    /* Phase B: assert the start bit, wait for the controller-ready status */
+    *x->ctrlReg |= 0x100;
+    pspSync();
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &out, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT) {
+            ret = -1;
+            goto cmd_phase;
+        }
+        status = *x->statReg;
+    }
+    if (status & 0x200)
+        return ret;
+    if (status & 0x100)
+        ret = -1;
+
+cmd_phase:
+    /* build the command word from the four source bytes (NULL -> 0) */
+    cmd.b[0] = p0 ? *p0 : 0;
+    cmd.b[1] = p1 ? *p1 : 0;
+    cmd.b[2] = p2 ? *p2 : 0;
+    cmd.b[3] = p3 ? *p3 : 0;
+    *x->cmdReg = 0x8004;
+    pspSync();
+
+    status = *x->statReg;
+    if ((status & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &out, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    dataReg = x->dataReg;
+    *dataReg = cmd.w;
+    pspSync();
+
+    status = *x->statReg;
+    if ((status & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &out, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    *dataReg = 0;
+    pspSync();
+
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &out, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+        status = *x->statReg;
+    }
+    if (status & 0x200)
+        return ret;
+    if (status & 0x100)
+        ret = -1;
+    return ret;
+}
+
+/*
+ * Read the controller's response into `buf` (inferred name). Mirror of
+ * wlanMmioIssue: request the bus, clear the start bit, wait for the ready
+ * status (event flag, bit 0x1000), issue the response command (cmdReg =
+ * count | 0x4000), then read two FIFO words into buf[0]/buf[1], each gated on
+ * the FIFO-ready status (bit 0x4000). Acknowledges with control bit 0x800.
+ * Returns 0, or -1 on a timeout or a controller error (status 0x100/0x200).
+ */
+static s32 wlanMmioReadResp(WlanHwXfer *x, void *buf, u32 count)
+{
+    u32 *out = (u32 *)buf;
+    u32 status;
+    u32 ev;
+    SceUInt t;
+    s32 ret = 0;
+    s32 i;
+
+    /* Phase A: request the bus */
+    *x->ctrlReg |= 0xA00;
+    pspSync();
+    for (i = 0; (*x->ctrlReg & 0x200) != 0; ) {
+        sceKernelDelayThread(10000);
+        if (++i >= 100)
+            break;
+    }
+    if (i == 100)
+        return -1;
+
+    /* Phase B: clear the start bit, wait for the controller-ready status */
+    *x->ctrlReg &= ~0x100u;
+    pspSync();
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &ev, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+        status = *x->statReg;
+    }
+    if (status & 0x200)
+        return ret;
+    if (status & 0x100)
+        return -1;
+
+    /* issue the response read */
+    *x->cmdReg = count | 0x4000;
+    pspSync();
+
+    status = *x->statReg;
+    if ((status & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &ev, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    out[0] = *x->dataReg;
+
+    status = *x->statReg;
+    if ((status & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &ev, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    out[1] = *x->dataReg;
+
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &ev, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT) {
+            ret = -1;
+            goto ack;
+        }
+        status = *x->statReg;
+    }
+    if (status & 0x200)
+        return ret;
+    if (status & 0x100)
+        ret = -1;
+ack:
+    *x->ctrlReg |= 0x800;
+    pspSync();
+    return ret;
+}
+
+/*
+ * Push a two-word payload to the controller (inferred name). Mirror of
+ * wlanMmioReadResp for writes: request the bus, set the start bit, wait for the
+ * ready status via a bounded delay poll (bit 0x1000), issue the write command
+ * (cmdReg = end | 0xB000), then write in[0]/in[1] through the data FIFO, each
+ * gated on the FIFO-ready status (bit 0x4000). Acknowledges with control bit
+ * 0x800. Returns 0, or -1 on a timeout or a controller error.
+ */
+static s32 wlanMmioWriteData(WlanHwXfer *x, const void *inbuf, u32 end)
+{
+    const u32 *in = (const u32 *)inbuf;
+    vu32 *dataReg;
+    u32 status;
+    u32 ev;
+    SceUInt t;
+    s32 ret = 0;
+    s32 i;
+
+    /* Phase A: request the bus */
+    *x->ctrlReg |= 0xA00;
+    pspSync();
+    for (i = 0; (*x->ctrlReg & 0x200) != 0; ) {
+        sceKernelDelayThread(10000);
+        if (++i >= 100)
+            break;
+    }
+    if (i == 100)
+        return -1;
+
+    /* Phase B: set the start bit, wait (delay poll) for the ready status */
+    *x->ctrlReg |= 0x100;
+    pspSync();
+    for (i = 0; (*x->statReg & 0x1000) == 0; ) {
+        sceKernelDelayThread(10000);
+        if (++i >= 100)
+            break;
+    }
+    if (i == 100)
+        return -1;
+
+    /* issue the write */
+    *x->cmdReg = end | 0xB000;
+    pspSync();
+
+    status = *x->statReg;
+    if ((status & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &ev, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    dataReg = x->dataReg;
+    *dataReg = in[0];
+    pspSync();
+
+    status = *x->statReg;
+    if ((status & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &ev, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    *dataReg = in[1];
+    pspSync();
+
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &ev, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT) {
+            ret = -1;
+            goto ack;
+        }
+        status = *x->statReg;
+    }
+    if (status & 0x200)
+        return ret;
+    if (status & 0x100)
+        ret = -1;
+ack:
+    *x->ctrlReg |= 0x800;
+    pspSync();
+    return ret;
+}
+
+/*
+ * Read the controller's one-byte status/response through the data FIFO
+ * (command 0x7001), with retries (inferred name). Drains two FIFO words -- the
+ * first byte is returned in *out, the second word is read only to advance the
+ * FIFO and is discarded. A 0x200 (bus-busy) status retries unconditionally; a
+ * 0x100 status or a ready-wait timeout retries up to six times, then fails.
+ * Returns 0 on success, -1 on failure. Caller already holds the bus semaphore.
+ */
+s32 wlanMmioReadStatus(WlanHwXfer *x, u8 *out)
+{
+    u32 w0;
+    u32 status;
+    u32 ev;
+    SceUInt t;
+    s32 ret = 0;
+    s32 retries = 0;
+    s32 i;
+    s32 cls;
+
+    *out = 0;
+    w0 = 0;
+retry:
+    /* Phase A: request the bus */
+    *x->ctrlReg |= 0xA00;
+    pspSync();
+    for (i = 0; (*x->ctrlReg & 0x200) != 0; ) {
+        sceKernelDelayThread(10000);
+        if (++i >= 100)
+            break;
+    }
+    if (i == 100) {
+        ret = -1;
+        goto out;
+    }
+    /* clear the start bit, issue the status command */
+    *x->ctrlReg &= ~0x100u;
+    pspSync();
+    *x->cmdReg = 0x7001;
+    pspSync();
+
+    status = *x->statReg;
+    if ((status & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &ev, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    w0 = *x->dataReg;
+
+    status = *x->statReg;
+    if ((status & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &ev, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    (void)*x->dataReg;          /* drain the second FIFO word; value unused */
+
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &ev, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT) {
+            cls = -1;
+            goto decide;
+        }
+        status = *x->statReg;
+    }
+    if (status & 0x200) {
+        cls = -2;
+        goto decide;
+    }
+    if ((status & 0x100) == 0)
+        goto out;               /* success, ret stays 0 */
+    cls = -1;
+decide:
+    if (cls != -1)
+        goto retry;             /* bus-busy (0x200): retry without limit */
+    if (retries < 6) {
+        retries++;
+        goto retry;
+    }
+    ret = -1;
+out:
+    *out = (u8)w0;
+    return ret;
+}
+
+/*
+ * Read `count` bytes of controller register `reg` into `out` (inferred name).
+ * Issues the read command, then drains the response FIFO, each retried up to
+ * five times. Returns 0, -1 for a bad register index, or -3 on a bus timeout.
+ */
+static s32 wlanMmioRead(WlanHwXfer *x, u32 reg, u32 count, u8 *out)
+{
+    u8 regb, cntb;
+    u8 buf[16];
+    s32 i;
+
+    if (reg >= 256)
+        return -1;
+
+    regb = (u8)reg;
+    cntb = (u8)count;
+    for (i = 0; i < 5; i++) {
+        if (wlanMmioIssue(x, &regb, &cntb, NULL, NULL) == 0)
+            break;
+    }
+    if (i == 5)
+        return -3;
+
+    for (i = 0; i < 5; i++) {
+        if (wlanMmioReadResp(x, buf, count) == 0)
+            break;
+    }
+    if (i == 5)
+        return -3;
+
+    memcpy(out, buf, count);
+    return 0;
+}
+
+/*
+ * Write the 32-bit `value` to controller register `reg` (inferred name). Issues
+ * the write command, then pushes the value word, each retried up to five times
+ * (with a 1 ms back-off on the data phase). `end` marks the final register of a
+ * burst. Returns 0, -1 for a bad register index, or -3 on a bus timeout.
+ */
+static s32 wlanMmioWrite(WlanHwXfer *x, u32 reg, u32 value, u32 end)
+{
+    u8 regb, endb;
+    u32 valw;
+    s32 i;
+
+    if (reg >= 256)
+        return -1;
+
+    regb = (u8)reg;
+    valw = value;
+    endb = (u8)end;
+    for (i = 0; i < 5; i++) {
+        if (wlanMmioIssue(x, NULL, NULL, &regb, &endb) == 0)
+            break;
+    }
+    if (i == 5)
+        return -3;
+
+    for (i = 0; i < 5; i++) {
+        if (wlanMmioWriteData(x, &valw, end) == 0)
+            break;
+        sceKernelDelayThread(1000);
+    }
+    return (i == 5) ? -3 : 0;
+}
+
+/*
+ * Locked single-register read (inferred name): take the controller semaphore,
+ * read one byte of register `reg` into *out, release. Error codes clamp to -1.
+ * WIP: external linkage until the command tree that calls it is reversed.
+ */
+s32 wlanHwRegRead(void *hwDev, u32 reg, u8 *out)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    s32 r;
+
+    *out = 0;
+    sceKernelWaitSema(x->sema, 1, NULL);
+    r = wlanMmioRead(x, reg, 1, out);
+    if (r < -1)
+        r = -1;
+    sceKernelSignalSema(x->sema, 1);
+    return r;
+}
+
+/*
+ * Locked single-register write (inferred name): take the controller semaphore,
+ * write the byte *pVal to register `reg`, release. Error codes clamp to -1.
+ * WIP: external linkage until the command tree that calls it is reversed.
+ */
+s32 wlanHwRegWrite(void *hwDev, u32 reg, const u8 *pVal)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u8 val = *pVal;
+    s32 r;
+
+    sceKernelWaitSema(x->sema, 1, NULL);
+    r = wlanMmioWrite(x, reg, val, 1);
+    if (r < -1)
+        r = -1;
+    sceKernelSignalSema(x->sema, 1);
+    return r;
+}
+
+/* ------------------------------------------------------------------------- */
+/* Controller bring-up helpers (command/protocol layer; names inferred).     */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Enable (flag != 0) or disable (flag == 0) the Memory-Stick-interface clock
+ * gate that feeds the WLAN controller, under an interrupt lock (inferred name).
+ * hwDev+0x08 bit0 tracks the gate state; the Msif register base in the transfer
+ * block (0xBD300000 selects Msif channel 1, otherwise channel 0) picks the
+ * channel; the optional read-timing tweak at ctx+0x1DA/+0x1DB is applied on
+ * enable. Runs with interrupts suspended. Always returns 0.
+ */
+s32 wlanHwMsifClockGate(void *hwDev, s32 flag)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    vu32 *flags = (vu32 *)((u8 *)hwDev + 0x08);
+    s32 sel;
+    s32 intr;
+
+    intr = sceKernelCpuSuspendIntr();
+    if (flag == 0) {
+        *x->ctrlReg |= 0x4010;
+        sel = (x->unk08 == 0xBD300000) ? 1 : 0;
+        sceSysregMsifClkSelect(sel, 0);
+        *flags &= ~1u;
+    } else {
+        *x->ctrlReg &= ~0x4010u;
+        sel = (x->unk08 == 0xBD300000) ? 1 : 0;
+        sceSysregMsifClkSelect(sel, 1);
+        if (((u8 *)ctx)[0x1DA] != 0)
+            sceSysregMsifDelaySelect(sel, ((u8 *)ctx)[0x1DB]);
+        *flags |= 1;
+    }
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/*
+ * Set bit `bitpos` in controller register 37 and poll (up to 256 * 10ms) until
+ * the hardware acknowledges by reading the bit back set (inferred name).
+ * Returns 0 once acknowledged, -1 on a register I/O error or on timeout.
+ */
+s32 wlanHwSetReg37Bit(void *hwDev, s32 bitpos)
+{
+    u8 mask = (u8)((1u << bitpos) & 0xFF);
+    u8 b;
+    s32 i;
+
+    if (wlanHwRegRead(hwDev, 37, &b) < 0)
+        return -1;
+    b = mask | b;
+    if (wlanHwRegWrite(hwDev, 37, &b) < 0)
+        return -1;
+    for (i = 0; ; ) {
+        if (wlanHwRegRead(hwDev, 37, &b) < 0)
+            return -1;
+        i++;
+        if (b & mask)
+            return 0;
+        sceKernelDelayThread(10000);
+        if (i >= 256)
+            break;
+    }
+    return -1;
+}
+
+/* ------------------------------------------------------------------------- */
+/* DMA block-transfer machinery (command/protocol layer; names inferred).    */
+/* ------------------------------------------------------------------------- */
+
+/* DMA-operation completion callback: nothing to do, always succeeds (0xBE6C). */
+static int wlanDmaCallback(int arg0, int arg1)
 {
     (void)arg0;
+    (void)arg1;
+    return 0;
+}
+
+/*
+ * Wait for the controller's DMA operation (hwDev+0xE8) to finish (inferred
+ * name). When `poll` is non-zero, first try a non-blocking sync; if that does
+ * not resolve it (returns -1), fall through to a blocking sync. `arg` is passed
+ * as the blocking sync's mode argument. Returns the sync result.
+ */
+s32 wlanDmaWait(void *hwDev, s32 arg, s32 poll)
+{
+    sceKernelDmaOperation *op = *(sceKernelDmaOperation **)((u8 *)hwDev + 0xE8);
+    s32 ret;
+
+    if (poll != 0) {
+        ret = sceKernelDmaOpSync(op, 0, 0);
+        if (ret != -1)
+            return ret;
+    }
+    return sceKernelDmaOpSync(op, 1, arg);
+}
+
+/*
+ * Issue a block-transfer start command to the controller (inferred name):
+ * request the bus, wait for the ready status, write `cmd | 0x5000` to the
+ * command register and wait for the controller to accept it. `dmaOp` is unused
+ * (passed by the caller for symmetry). Returns 0 on success, -1 on a timeout or
+ * a controller error (status bit 0x100/0x200).
+ */
+s32 wlanMmioStartBlock(WlanHwXfer *x, void *dmaOp, u32 cmd)
+{
+    u32 status;
+    u32 ev;
+    SceUInt t;
+    s32 i;
+
+    (void)dmaOp;
+
+    /* Phase A: request the bus */
+    *x->ctrlReg |= 0xA00;
+    pspSync();
+    for (i = 0; (*x->ctrlReg & 0x200) != 0; ) {
+        sceKernelDelayThread(10000);
+        if (++i >= 100)
+            break;
+    }
+    if (i == 100)
+        return -1;
+
+    /* clear the start bit, wait for the controller-ready status */
+    *x->ctrlReg &= ~0x100u;
+    pspSync();
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &ev, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+        status = *x->statReg;
+    }
+    if (status & 0x200)
+        return -1;
+    if (status & 0x100)
+        return -1;
+
+    /* issue the block command */
+    *x->cmdReg = cmd | 0x5000;
+    pspSync();
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &ev, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+        status = *x->statReg;
+    }
+    if (status & 0x200)
+        return -1;
+    if (status & 0x100)
+        return -1;
+    return 0;
+}
+
+/*
+ * Reserve and program a DMA channel for one block transfer (inferred name).
+ * Retries the channel assignment (quit + dequeue) until it succeeds, installs
+ * the completion callback, then programs a normal transfer. `ctrl` supplies the
+ * high control bits; the low bits carry the word count ceil(byteLen/4). Both
+ * addresses are masked to their physical form; the size word carries bit 31.
+ * Returns 0 on success, -1 on failure.
+ */
+s32 wlanDmaSetup(void *hwDev, u32 addr1, u32 addr2, u32 ctrl, s32 chan, u32 byteLen)
+{
+    sceKernelDmaOperation *op = *(sceKernelDmaOperation **)((u8 *)hwDev + 0xE8);
+    u32 words = (byteLen >> 2) + ((byteLen & 3) != 0 ? 1u : 0u);
+    u32 sz = ctrl | words;
+    s32 r;
+
+    for (;;) {
+        r = sceKernelDmaOpAssign(op, 255, 255, chan, 0);
+        if (r >= 0)
+            break;
+        sceKernelDmaOpQuit(op);
+        if (sceKernelDmaOpDeQueue(op) != 0)
+            return -1;
+    }
+    if (sceKernelDmaOpSetCallback(op, wlanDmaCallback, (int)hwDev) < 0)
+        return -1;
+    r = sceKernelDmaOpSetupNormal(op, (u32)chan, addr2 & 0x1FFFFFFF,
+                                  addr1 & 0x1FFFFFFF, sz | 0x80000000);
+    return (r < 0) ? -1 : 0;
+}
+
+/*
+ * Program and queue one DMA transfer between host memory `addr` and the
+ * controller's data FIFO at hwDev+0x1C (inferred name). `dir` selects the
+ * direction: 0 = host -> device (write; the host buffer is written back from
+ * the cache first), 1 = device -> host (read). For both directions `len` must
+ * be a multiple of 8. The transfer control/channel words are direction-
+ * specific. Returns 0 on success, -1 on a bad direction, misaligned length, or
+ * a DMA setup/enqueue failure.
+ */
+s32 wlanDmaTransfer(void *hwDev, u32 dir, u32 addr, u32 len)
+{
+    sceKernelDmaOperation *op = *(sceKernelDmaOperation **)((u8 *)hwDev + 0xE8);
+    u32 io = *(u32 *)((u8 *)hwDev + 0x1C);
+    s32 r;
+
+    if (dir < 2 && (len & 7) != 0)
+        return -1;
+    if (dir == 0) {
+        /* host -> device: flush the source buffer, then DMA out */
+        sceKernelDcacheWritebackRange((const void *)addr, len);
+        r = wlanDmaSetup(hwDev, addr, io, 0x4481000, 0x100C901, len);
+    } else if (dir == 1) {
+        /* device -> host */
+        r = wlanDmaSetup(hwDev, io, addr, 0x8488000, 0x100D009, len);
+    } else {
+        return -1;
+    }
+    if (r < 0)
+        return -1;
+    r = sceKernelDmaOpEnQueue(op);
+    return (r < 0) ? -1 : 0;
+}
+
+/*
+ * Read `len` bytes from the controller's data FIFO into `dst` using programmed
+ * I/O (inferred name), the fallback used when the DMA engine is not available.
+ * Requests the bus, issues the block command (len | 0x5000), then reads the
+ * FIFO two 32-bit words at a time - each word gated on status bit 0x4000, with
+ * an event-flag wait on bit 4 when the word is not yet available - and copies
+ * them to `dst` verbatim (the caller byte-swaps). Returns `len` on success, -1
+ * on a timeout or a controller error (status bit 0x100/0x200).
+ */
+s32 wlanPioBlockRead(WlanHwXfer *x, void *dst, u32 len)
+{
+    u8 *out = (u8 *)dst;
+    u32 status, ev;
+    SceUInt t;
+    u32 chunks;
+    s32 i;
+
+    /* Phase A: request the bus */
+    *x->ctrlReg |= 0xA00;
+    pspSync();
+    for (i = 0; (*x->ctrlReg & 0x200) != 0; ) {
+        sceKernelDelayThread(10000);
+        if (++i >= 100)
+            break;
+    }
+    if (i == 100)
+        return -1;
+
+    /* clear the start bit, wait for controller-ready */
+    *x->ctrlReg &= ~0x100u;
+    pspSync();
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &ev, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+        status = *x->statReg;
+    }
+    if (status & 0x200)
+        return -1;
+    if (status & 0x100)
+        return -1;
+
+    /* issue the block-read command */
+    *x->cmdReg = len | 0x5000;
+    pspSync();
+
+    /* drain the FIFO, two words per iteration */
+    chunks = (len >> 3) + ((len & 7) != 0 ? 1u : 0u);
+    for (i = (s32)chunks; i != 0; i--) {
+        u32 w1, w2;
+
+        if ((*x->statReg & 0x4000) == 0) {
+            t = 1000;
+            sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &ev, &t);
+            sceKernelClearEventFlag(x->evFlag, ~4u);
+        }
+        w1 = *x->dataReg;
+        if ((*x->statReg & 0x4000) == 0) {
+            t = 1000;
+            sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &ev, &t);
+            sceKernelClearEventFlag(x->evFlag, ~4u);
+        }
+        w2 = *x->dataReg;
+        __builtin_memcpy(out, &w1, 4);
+        __builtin_memcpy(out + 4, &w2, 4);
+        out += 8;
+    }
+
+    /* final ready-wait and status classify */
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &ev, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+        status = *x->statReg;
+    }
+    if (status & 0x200)
+        return -1;
+    if (status & 0x100)
+        return -1;
+    return (s32)len;
+}
+
+/*
+ * Read a `len`-byte block from the controller into the caller's buffer `dst`
+ * (inferred name). The data is first read into the device's scratch buffer at
+ * hwDev+0x544 - by DMA when the engine is available (hwDev[8] bit 2 set),
+ * otherwise by programmed I/O - and then copied to `dst` word by word with each
+ * 32-bit word byte-reversed (the controller streams big-endian words). The
+ * underlying transfer status is discarded: the function returns `len` on
+ * success, or -1 when `len` is zero or no scratch buffer is allocated.
+ */
+s32 wlanHwBlockRead(void *hwDev, void *dst, u32 len)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u8 *scratch;
+    u32 rounded;
+    u32 wordCount;
+    u32 rem;
+    u32 i;
+
+    if (len == 0)
+        return -1;
+    rounded = (len + 7) & ~7u;
+    scratch = *(u8 **)((u8 *)hwDev + 0x544);
+    if (scratch == NULL)
+        return -1;
+
+    if (*(u32 *)((u8 *)hwDev + 8) & 4) {
+        /* DMA path: device -> scratch, then invalidate the cache */
+        wlanDmaTransfer(hwDev, 1, (u32)scratch, rounded);
+        wlanMmioStartBlock(x, *(void **)((u8 *)hwDev + 0xE8), len);
+        wlanDmaWait(hwDev, 0, 0);
+        sceKernelDcacheInvalidateRange(scratch, (rounded + 63) & ~63u);
+    } else {
+        /* PIO path */
+        wlanPioBlockRead(x, scratch, len);
+    }
+
+    /* copy scratch -> dst, byte-reversing each word */
+    wordCount = len >> 2;
+    rem = len & 3;
+    for (i = 0; i < wordCount; i++) {
+        u32 w;
+        __builtin_memcpy(&w, scratch + i * 4, 4);
+        w = __builtin_bswap32(w);
+        __builtin_memcpy((u8 *)dst + i * 4, &w, 4);
+    }
+    if (rem != 0) {
+        u32 w;
+        __builtin_memcpy(&w, scratch + wordCount * 4, 4);
+        w = __builtin_bswap32(w);
+        w <<= (4 - rem);
+        memcpy((u8 *)dst + wordCount * 4, &w, rem);
+    }
+    return (s32)len;
+}
+
+/*
+ * Classify the controller's completion/interrupt status into a small result
+ * code (inferred name). If the status is not already signalled (bit 0x2000),
+ * wait on the controller event flag (bits 0x10|0x01); an event bit 0x10 or a
+ * wait timeout both yield code 6. The status is then decoded: an error bit
+ * (0x100) yields 6; if the device is idle (hwDev[8] bit 0 clear) the result is
+ * 1; otherwise a freshly read status is decoded into 1, 2, 5 or 6 from its low
+ * bits. Consumed by the command-transaction FSM.
+ */
+s32 wlanHwClassifyEvent(void *hwDev)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u32 status;
+    u32 st2;
+    u32 out;
+    SceUInt t;
+    s32 cr;
+
+    status = *x->statReg;
+    if ((status & 0x2000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 0x11, SCE_KERNEL_EW_OR, &out, &t);
+        cr = sceKernelClearEventFlag(x->evFlag, ~1u);
+        if (out & 0x10)
+            return 6;
+        if (cr == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return 6;
+    }
+    if (status & 0x100)
+        return 6;
+    if ((*(u32 *)((u8 *)hwDev + 8) & 1) == 0)
+        return 1;
+    st2 = *x->statReg;
+    if (st2 & 1)
+        return 6;
+    if (st2 & 2)
+        return (st2 & 8) ? 1 : 2;
+    return (st2 & 8) ? 5 : 1;
+}
+
+/*
+ * Run one read command transaction against the controller (inferred name).
+ * Builds the 8-byte command packet [0xB2, len_hi, len_lo, cmd31..0, 0], takes
+ * the transfer lock, submits it, then drives a small state machine: it polls
+ * the controller status, reads the response status byte, and pulls data blocks
+ * into `buf` (accumulating the byte count), re-issuing a status-register probe
+ * (register 37) between phases, until the controller signals done or an error.
+ * Returns the total number of bytes read into `buf`. `cmd` and `len` (only the
+ * low 16 bits of `lenArg` are used) describe the controller command.
+ */
+s32 wlanHwCmdRead(void *hwDev, u32 cmd, u32 lenArg, void *buf)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u32 hdrw[2];
+    u8 *hdr = (u8 *)hdrw;
+    u32 len = lenArg & 0xFFFF;
+    s32 total = 0;
+    s32 state = 0;
+    u8 statusByte;
+
+    hdr[0] = 0xB2;
+    hdr[1] = (u8)(len >> 8);
+    hdr[2] = (u8)len;
+    hdr[3] = (u8)(cmd >> 24);
+    hdr[4] = (u8)(cmd >> 16);
+    hdr[5] = (u8)(cmd >> 8);
+    hdr[6] = (u8)cmd;
+    hdr[7] = 0;
+
+    sceKernelWaitSema(x->sema, 1, NULL);
+    if (wlanHwSendCmd(x, hdrw) < 0) {
+        sceKernelSignalSema(x->sema, 1);
+        return 0;
+    }
+
+    for (;;) {
+        if ((u32)state >= 7)
+            state = 3;
+        switch (state) {
+        case 0:
+            state = wlanHwClassifyEvent(hwDev);
+            break;
+        case 1:
+        case 5:
+            /* read the controller response status byte and classify it */
+            if (wlanMmioReadStatus(x, &statusByte) < 0)
+                state = 6;
+            else if (statusByte & 1)
+                state = 6;
+            else if (statusByte & 0x10)
+                state = 2;
+            else
+                state = ((statusByte & 0x60) == 0x60) ? 1 : 6;
+            break;
+        case 2: {
+            s32 r = wlanHwBlockRead(hwDev, buf, len);
+            if (r < 0) {
+                state = 3;
+            } else {
+                total += r;
+                state = 0;
+            }
+            break;
+        }
+        case 3: {
+            u32 st37w[2];
+            st37w[0] = 37;
+            st37w[1] = 0;
+            wlanHwSendCmd(x, st37w);
+            state = 4;
+            break;
+        }
+        case 4: {
+            u32 status = *x->statReg;
+            if ((status & 0x2000) == 0) {
+                u32 out;
+                SceUInt t = 1000;
+                s32 cr;
+                sceKernelWaitEventFlag(x->evFlag, 0x11, SCE_KERNEL_EW_OR, &out, &t);
+                cr = sceKernelClearEventFlag(x->evFlag, ~1u);
+                if (out & 0x10) {
+                    state = 6;
+                    break;
+                }
+                if (cr == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT) {
+                    state = 6;
+                    break;
+                }
+            }
+            if (status & 0x100)
+                state = 6;
+            else if ((*(u32 *)((u8 *)hwDev + 8) & 1) == 0)
+                state = 5;
+            else
+                state = (*x->statReg & 1) ? 6 : 5;
+            break;
+        }
+        case 6:
+        default:
+            sceKernelSignalSema(x->sema, 1);
+            return total;
+        }
+    }
+}
+
+/*
+ * Run one bulk read command transaction (inferred name): like wlanHwCmdRead but
+ * for larger transfers. Builds the 8-byte packet [0xB3, len_hi, len_lo,
+ * cmd31..0, 0] and, unless the controller is already busy (hwDev[8] bit 4),
+ * submits it and reads the response into `buf` in chunks of at most 512 bytes,
+ * advancing an offset until `len` bytes have been read. When the controller
+ * reports more data pending (final status bit 3) it raises the transfer event
+ * flag. Returns the total number of bytes read; 0 if the controller was busy or
+ * the command could not be submitted.
+ */
+s32 wlanHwCmdReadBulk(void *hwDev, u32 cmd, u32 lenArg, void *buf)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u32 hdrw[2];
+    u8 *hdr = (u8 *)hdrw;
+    s32 full = (s32)(lenArg & 0xFFFF);
+    s32 done = 0;
+    u32 chunk;
+    s32 state = 0;
+    u8 statusByte;
+
+    hdr[0] = 0xB3;
+    hdr[1] = (u8)((u32)full >> 8);
+    hdr[2] = (u8)full;
+    hdr[3] = (u8)(cmd >> 24);
+    hdr[4] = (u8)(cmd >> 16);
+    hdr[5] = (u8)(cmd >> 8);
+    hdr[6] = (u8)cmd;
+    hdr[7] = 0;
+
+    sceKernelWaitSema(x->sema, 1, NULL);
+    if ((*(u32 *)((u8 *)hwDev + 8) & 0x10) != 0 || wlanHwSendCmd(x, hdrw) < 0) {
+        sceKernelSignalSema(x->sema, 1);
+        return 0;
+    }
+    chunk = (full < 512) ? (u32)full : 512u;
+
+    for (;;) {
+        if ((u32)state >= 7)
+            state = 3;
+        switch (state) {
+        case 0:
+            state = wlanHwClassifyEvent(hwDev);
+            break;
+        case 1:
+        case 5:
+            if (wlanMmioReadStatus(x, &statusByte) < 0)
+                state = 6;
+            else if (statusByte & 1)
+                state = 6;
+            else if (statusByte & 0x10)
+                state = 2;
+            else
+                state = ((statusByte & 0x60) == 0x60) ? 1 : 6;
+            break;
+        case 2: {
+            s32 r = wlanHwBlockRead(hwDev, (u8 *)buf + done, chunk);
+            state = 3;
+            if (r >= 0) {
+                done += (s32)chunk;
+                if ((full - done) < (s32)chunk)
+                    chunk = (u32)(full - done);
+                else
+                    state = 0;
+            }
+            break;
+        }
+        case 3: {
+            u32 st37w[2];
+            st37w[0] = 37;
+            st37w[1] = 0;
+            wlanHwSendCmd(x, st37w);
+            state = 4;
+            break;
+        }
+        case 4: {
+            u32 status = *x->statReg;
+            if ((status & 0x2000) == 0) {
+                u32 out;
+                SceUInt t = 1000;
+                s32 cr;
+                sceKernelWaitEventFlag(x->evFlag, 0x11, SCE_KERNEL_EW_OR, &out, &t);
+                cr = sceKernelClearEventFlag(x->evFlag, ~1u);
+                if (out & 0x10) {
+                    state = 6;
+                    break;
+                }
+                if (cr == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT) {
+                    state = 6;
+                    break;
+                }
+            }
+            if (status & 0x100)
+                state = 6;
+            else if ((*(u32 *)((u8 *)hwDev + 8) & 1) == 0)
+                state = 5;
+            else
+                state = (*x->statReg & 1) ? 6 : 5;
+            break;
+        }
+        case 6:
+        default:
+            /* final status check: raise the event flag if more data is pending */
+            if (wlanMmioReadStatus(x, &statusByte) >= 0 && (statusByte & 8))
+                sceKernelSetEventFlag(x->evFlag, 1);
+            sceKernelSignalSema(x->sema, 1);
+            return done;
+        }
+    }
+}
+
+/*
+ * Bulk read transaction variant (inferred name): identical to wlanHwCmdReadBulk
+ * (opcode 0xB3, 512-byte chunks, busy-guard, event-flag finalize) except that
+ * every chunk is read into the same `buf` rather than advancing through it, so
+ * `buf` holds only the final chunk while the returned count reflects the whole
+ * transfer. Used where the caller consumes the controller stream without
+ * retaining all of it.
+ */
+s32 wlanHwCmdReadBulkInplace(void *hwDev, u32 cmd, u32 lenArg, void *buf)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u32 hdrw[2];
+    u8 *hdr = (u8 *)hdrw;
+    s32 full = (s32)(lenArg & 0xFFFF);
+    s32 done = 0;
+    u32 chunk;
+    s32 state = 0;
+    u8 statusByte;
+
+    hdr[0] = 0xB3;
+    hdr[1] = (u8)((u32)full >> 8);
+    hdr[2] = (u8)full;
+    hdr[3] = (u8)(cmd >> 24);
+    hdr[4] = (u8)(cmd >> 16);
+    hdr[5] = (u8)(cmd >> 8);
+    hdr[6] = (u8)cmd;
+    hdr[7] = 0;
+
+    sceKernelWaitSema(x->sema, 1, NULL);
+    if ((*(u32 *)((u8 *)hwDev + 8) & 0x10) != 0 || wlanHwSendCmd(x, hdrw) < 0) {
+        sceKernelSignalSema(x->sema, 1);
+        return 0;
+    }
+    chunk = (full < 512) ? (u32)full : 512u;
+
+    for (;;) {
+        if ((u32)state >= 7)
+            state = 3;
+        switch (state) {
+        case 0:
+            state = wlanHwClassifyEvent(hwDev);
+            break;
+        case 1:
+        case 5:
+            if (wlanMmioReadStatus(x, &statusByte) < 0)
+                state = 6;
+            else if (statusByte & 1)
+                state = 6;
+            else if (statusByte & 0x10)
+                state = 2;
+            else
+                state = ((statusByte & 0x60) == 0x60) ? 1 : 6;
+            break;
+        case 2: {
+            s32 r = wlanHwBlockRead(hwDev, buf, chunk);
+            state = 3;
+            if (r >= 0) {
+                done += (s32)chunk;
+                if ((full - done) < (s32)chunk)
+                    chunk = (u32)(full - done);
+                else
+                    state = 0;
+            }
+            break;
+        }
+        case 3: {
+            u32 st37w[2];
+            st37w[0] = 37;
+            st37w[1] = 0;
+            wlanHwSendCmd(x, st37w);
+            state = 4;
+            break;
+        }
+        case 4: {
+            u32 status = *x->statReg;
+            if ((status & 0x2000) == 0) {
+                u32 out;
+                SceUInt t = 1000;
+                s32 cr;
+                sceKernelWaitEventFlag(x->evFlag, 0x11, SCE_KERNEL_EW_OR, &out, &t);
+                cr = sceKernelClearEventFlag(x->evFlag, ~1u);
+                if (out & 0x10) {
+                    state = 6;
+                    break;
+                }
+                if (cr == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT) {
+                    state = 6;
+                    break;
+                }
+            }
+            if (status & 0x100)
+                state = 6;
+            else if ((*(u32 *)((u8 *)hwDev + 8) & 1) == 0)
+                state = 5;
+            else
+                state = (*x->statReg & 1) ? 6 : 5;
+            break;
+        }
+        case 6:
+        default:
+            if (wlanMmioReadStatus(x, &statusByte) >= 0 && (statusByte & 8))
+                sceKernelSetEventFlag(x->evFlag, 1);
+            sceKernelSignalSema(x->sema, 1);
+            return done;
+        }
+    }
+}
+
+/* ------------------------------------------------------------------------- */
+/* Write data path (block/PIO/DMA write primitives + write transaction).     */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Write a `len`-byte block to the controller by programmed I/O (inferred name;
+ * the write counterpart of wlanPioBlockRead). Requests the MS bus, issues the
+ * data-write command, then feeds the source buffer to the data FIFO one 8-byte
+ * word pair at a time, waiting on the transfer event flag whenever the FIFO is
+ * not ready. Returns 0 on success, -1 on timeout or a controller error.
+ */
+s32 wlanPioBlockWrite(WlanHwXfer *x, const void *src, u32 len)
+{
+    const u8 *s = (const u8 *)src;
+    u32 chunks, i;
+    s32 waitCount;
+    u32 status;
+    u32 out;
+    SceUInt t;
+
+    /* Phase A: request the bus and wait for it to be granted. */
+    *x->ctrlReg |= 0xA00;
+    pspSync();
+    waitCount = 0;
+    while (*x->ctrlReg & 0x200) {
+        sceKernelDelayThread(10000);
+        if (++waitCount >= 100)
+            break;
+    }
+    if (waitCount == 100)
+        return -1;
+
+    *x->ctrlReg |= 0x100;
+    pspSync();
+
+    /* Ready-wait: status bit 0x1000 set, bits 0x200/0x100 clear. */
+    status = *x->statReg;
+    for (;;) {
+        if (status & 0x1000) {
+            if (status & 0x200)
+                return -1;
+            if (status & 0x100)
+                return -1;
+            break;
+        }
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &out, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+        status = *x->statReg;
+    }
+
+    *x->cmdReg = len | 0xA000;
+    pspSync();
+
+    chunks = (len >> 3) + 1;
+    for (i = 0; i < chunks; i++) {
+        u32 w1, w2;
+        __builtin_memcpy(&w1, s, 4);
+        __builtin_memcpy(&w2, s + 4, 4);
+
+        if ((*x->statReg & 0x4000) == 0) {
+            t = 1000;
+            sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &out, &t);
+            sceKernelClearEventFlag(x->evFlag, ~4u);
+        }
+        *x->dataReg = w1;
+        pspSync();
+
+        if ((*x->statReg & 0x4000) == 0) {
+            t = 1000;
+            sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &out, &t);
+            sceKernelClearEventFlag(x->evFlag, ~4u);
+        }
+        *x->dataReg = w2;
+        pspSync();
+
+        s += 8;
+    }
+
+    /* Final ready-wait + classify. */
+    status = *x->statReg;
+    for (;;) {
+        if (status & 0x1000) {
+            if (status & 0x200)
+                return -1;
+            return (status & 0x100) ? -1 : 0;
+        }
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &out, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+        status = *x->statReg;
+    }
+}
+
+/*
+ * Issue a block-write start command to the controller (inferred name): the
+ * write counterpart of wlanMmioStartBlock. Identical sequence except that it
+ * sets the direction bit 0x100 (rather than clearing it) and writes
+ * `cmd | 0xA000` to the command register. `dmaOp` is unused (passed by the
+ * caller for symmetry). Returns 0 on success, -1 on a timeout or a controller
+ * error (status bit 0x100/0x200).
+ */
+s32 wlanMmioStartBlockWrite(WlanHwXfer *x, void *dmaOp, u32 cmd)
+{
+    u32 status;
+    u32 ev;
+    SceUInt t;
+    s32 i;
+
+    (void)dmaOp;
+
+    *x->ctrlReg |= 0xA00;
+    pspSync();
+    for (i = 0; (*x->ctrlReg & 0x200) != 0; ) {
+        sceKernelDelayThread(10000);
+        if (++i >= 100)
+            break;
+    }
+    if (i == 100)
+        return -1;
+
+    *x->ctrlReg |= 0x100;
+    pspSync();
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &ev, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+        status = *x->statReg;
+    }
+    if (status & 0x200)
+        return -1;
+    if (status & 0x100)
+        return -1;
+
+    *x->cmdReg = cmd | 0xA000;
+    pspSync();
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &ev, &t);
+        if (sceKernelClearEventFlag(x->evFlag, ~2u) == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return -1;
+        status = *x->statReg;
+    }
+    if (status & 0x200)
+        return -1;
+    if (status & 0x100)
+        return -1;
+    return 0;
+}
+
+/*
+ * Write a `len`-byte block to the controller from the caller's buffer `src`
+ * (inferred name; the write counterpart of wlanHwBlockRead). The data is first
+ * copied into the device's write scratch buffer at hwDev+0x540 (zero-padding the
+ * tail up to the next 8-byte boundary) - verbatim, with no byte swap, unlike the
+ * read path - then pushed to the controller by DMA when the engine is available
+ * (hwDev[8] bit 3 set), otherwise by programmed I/O. Returns 0 on success, -1
+ * when `len` is zero.
+ */
+s32 wlanHwBlockWrite(void *hwDev, const void *src, u32 len)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u8 *scratch;
+    u32 rounded;
+
+    if (len == 0)
+        return -1;
+    rounded = (len & 7) ? ((len & ~7u) + 8) : len;
+    scratch = *(u8 **)((u8 *)hwDev + 0x540);
+
+    __builtin_memcpy(scratch, src, len);
+    if (rounded > len)
+        memset(scratch + len, 0, rounded - len);
+
+    if (*(u32 *)((u8 *)hwDev + 8) & 8) {
+        wlanDmaTransfer(hwDev, 0, (u32)scratch, rounded);
+        wlanMmioStartBlockWrite(x, *(void **)((u8 *)hwDev + 0xE8), len);
+        wlanDmaWait(hwDev, 0, 0);
+    } else {
+        wlanPioBlockWrite(x, scratch, len);
+    }
+    return 0;
+}
+
+/*
+ * Run one write command transaction (inferred name; the write counterpart of
+ * wlanHwCmdReadBulk, opcode 0xB4). Builds the 8-byte packet
+ * [0xB4, len_hi, len_lo, cmd31..0, 0] and, unless the controller is busy
+ * (hwDev[8] bit 4), submits it and writes `buf` to the controller in chunks of
+ * at most 512 bytes, advancing an offset until `len` bytes have been written.
+ * Raises the transfer event flag when the controller's final status reports more
+ * data pending. Returns the last transfer's status value, or 0 if the controller
+ * was busy or the command could not be submitted.
+ */
+s32 wlanHwCmdWrite(void *hwDev, u32 cmd, u32 lenArg, void *buf)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u32 hdrw[2];
+    u8 *hdr = (u8 *)hdrw;
+    s32 full = (s32)(lenArg & 0xFFFF);
+    s32 off = 0;
+    s32 ret = 0;
+    u32 chunk;
+    s32 state = 0;
+    u8 statusByte;
+
+    hdr[0] = 0xB4;
+    hdr[1] = (u8)((u32)full >> 8);
+    hdr[2] = (u8)full;
+    hdr[3] = (u8)(cmd >> 24);
+    hdr[4] = (u8)(cmd >> 16);
+    hdr[5] = (u8)(cmd >> 8);
+    hdr[6] = (u8)cmd;
+    hdr[7] = 0;
+
+    sceKernelWaitSema(x->sema, 1, NULL);
+    if ((*(u32 *)((u8 *)hwDev + 8) & 0x10) != 0) {
+        sceKernelSignalSema(x->sema, 1);
+        return ret;
+    }
+    ret = wlanHwSendCmd(x, hdrw);
+    if (ret < 0) {
+        sceKernelSignalSema(x->sema, 1);
+        return ret;
+    }
+    chunk = (full < 512) ? (u32)full : 512u;
+
+    for (;;) {
+        if ((u32)state >= 7)
+            state = 3;
+        switch (state) {
+        case 0:
+            state = wlanHwClassifyEvent(hwDev);
+            break;
+        case 1:
+        case 5:
+            if (wlanMmioReadStatus(x, &statusByte) < 0)
+                state = 6;
+            else if (statusByte & 1)
+                state = 6;
+            else if (statusByte & 0x10)
+                state = 2;
+            else
+                state = ((statusByte & 0x60) == 0x60) ? 1 : 6;
+            break;
+        case 2:
+            ret = wlanHwBlockWrite(hwDev, (u8 *)buf + off, chunk);
+            if (ret < 0) {
+                state = 3;
+            } else {
+                off += (s32)chunk;
+                state = 0;
+                if ((full - off) < (s32)chunk)
+                    chunk = (u32)(full - off);
+            }
+            break;
+        case 3: {
+            u32 st37w[2];
+            st37w[0] = 37;
+            st37w[1] = 0;
+            wlanHwSendCmd(x, st37w);
+            state = 4;
+            break;
+        }
+        case 4: {
+            u32 status = *x->statReg;
+            if ((status & 0x2000) == 0) {
+                u32 out;
+                SceUInt t = 1000;
+                s32 cr;
+                sceKernelWaitEventFlag(x->evFlag, 0x11, SCE_KERNEL_EW_OR, &out, &t);
+                cr = sceKernelClearEventFlag(x->evFlag, ~1u);
+                if (out & 0x10) {
+                    state = 6;
+                    break;
+                }
+                if (cr == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT) {
+                    state = 6;
+                    break;
+                }
+            }
+            if (status & 0x100)
+                state = 6;
+            else if ((*(u32 *)((u8 *)hwDev + 8) & 1) == 0)
+                state = 5;
+            else
+                state = (*x->statReg & 1) ? 6 : 5;
+            break;
+        }
+        case 6:
+        default: {
+            s32 rs = wlanMmioReadStatus(x, &statusByte);
+            if (rs < 0)
+                ret = rs;
+            else if (statusByte & 8)
+                sceKernelSetEventFlag(x->evFlag, 1);
+            sceKernelSignalSema(x->sema, 1);
+            return ret;
+        }
+        }
+    }
+}
+
+/*
+ * Read the chip's capability/descriptor block (inferred name
+ * wlanHwReadChipDescriptor). Command 0 fetches a 64-byte descriptor whose
+ * big-endian header (3 halfwords) and 7 entries (3 big-endian halfwords each,
+ * 8-byte stride) are byte-swapped into hwDev at +0x78 / +0x7E. Each entry whose
+ * type lies in [1,8] names a register block: a scratch buffer is allocated, the
+ * block is read with wlanHwCmdRead, its TLV list is walked for validation (no
+ * fields are stored), and the buffer is freed. Always returns 0. (buf is used
+ * without a NULL check, mirroring retail.)
+ */
+s32 wlanHwReadChipDescriptor(void *hwDev)
+{
+    u8 *d = (u8 *)hwDev;
+    WlanContext *ctx = *(WlanContext **)(d + 0xFC);
+    s8 *buf;
+    s32 i;
+
+    buf = (s8 *)wlanAllocateBuf(ctx, 64);
+    memset(buf, 0, 64);
+    wlanHwCmdRead(hwDev, 0, 64, buf);
+
+    /* header: three big-endian halfwords at hwDev+0x78 */
+    d[0x78] = buf[0]; d[0x79] = buf[1];
+    *(u16 *)(d + 0x78) = __builtin_bswap16(*(u16 *)(d + 0x78));
+    d[0x7A] = buf[2]; d[0x7B] = buf[3];
+    *(u16 *)(d + 0x7A) = __builtin_bswap16(*(u16 *)(d + 0x7A));
+    d[0x7C] = buf[4]; d[0x7D] = buf[5];
+    *(u16 *)(d + 0x7C) = __builtin_bswap16(*(u16 *)(d + 0x7C));
+
+    /* seven entries: three big-endian halfwords each, 8-byte stride, at +0x7E */
+    for (i = 0; i < 7; i++) {
+        u8 *de = d + i * 8;
+        s8 *se = buf + i * 8;
+
+        de[0x7E] = se[8];  de[0x7F] = se[9];
+        *(u16 *)(de + 0x7E) = __builtin_bswap16(*(u16 *)(de + 0x7E));
+        de[0x80] = se[10]; de[0x81] = se[11];
+        *(u16 *)(de + 0x80) = __builtin_bswap16(*(u16 *)(de + 0x80));
+        de[0x82] = se[12]; de[0x83] = se[13];
+        *(u16 *)(de + 0x82) = __builtin_bswap16(*(u16 *)(de + 0x82));
+    }
+
+    /* for entries whose type is in [1,8], read the register block and scan TLVs */
+    for (i = 0; i < 7; i++) {
+        u8 *ent = d + 0x70 + i * 8;
+        u16 type = *(u16 *)(ent + 14);          /* entry[0] @ +0x7E */
+        void *tmp;
+        u16 cnt, reg;
+        s8 *p;
+        u32 off;
+
+        if ((u16)(type - 1) >= 8)
+            continue;
+
+        cnt = *(u16 *)(ent + 18);               /* entry[2] @ +0x82 = byte count */
+        tmp = wlanAllocateBuf(ctx, cnt);
+        if (tmp == NULL)
+            continue;
+
+        cnt = *(u16 *)(ent + 18);
+        reg = *(u16 *)(ent + 16);               /* entry[1] @ +0x80 = register */
+        wlanHwCmdRead(hwDev, reg, cnt, tmp);
+
+        p = (s8 *)tmp;
+        off = 0;
+        if (cnt != 0) {
+            for (;;) {
+                u8 tag = (u8)p[0];
+                u8 len;
+
+                if (tag == 21) {
+                    u8 sublen = (u8)p[1];
+
+                    /* validate the tag-21 payload: advance until a zero byte,
+                     * loosely bounded by the sub-length (no store). */
+                    if (sublen != 0) {
+                        s32 k = 0;
+
+                        for (;;) {
+                            if ((u8)p[k + 4] != 0) {
+                                k++;
+                                continue;
+                            }
+                            k++;
+                            if (k < (sublen & 0xff))
+                                continue;
+                            break;
+                        }
+                    }
+                    /* fall through to the tag==255 test with tag still 21 */
+                }
+
+                if (tag == 255)
+                    break;
+
+                len = (u8)p[1];
+                off = (off + len + 2) & 0xFFFF;
+                p = p + len + 2;
+                if (!(off < cnt))
+                    break;
+            }
+        }
+
+        wlanFreeBuffer(ctx, tmp);
+    }
+
+    return 0;
+}
+
+/*
+ * Enable the controller's DMA path (inferred name): set the control/interrupt
+ * register bits that route block transfers through DMA and mark the DMA engine
+ * available in hwDev[8] (bit 2 for reads, bit 3 for writes).
+ */
+void wlanHwEnableDma(void *hwDev)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+
+    *x->ctrlReg |= 0x2020;
+    *x->intReg |= 0x10000;
+    *(u32 *)((u8 *)hwDev + 8) |= 4;
+    *x->intReg |= 0x20;
+    *(u32 *)((u8 *)hwDev + 8) |= 8;
+    *x->intReg |= 0x400;
+}
+
+/*
+ * Report whether the controller is in the ready state (inferred name): read the
+ * MMIO status byte and return non-zero when it equals 0x88.
+ */
+int wlanHwIsReady(void *hwDev)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u8 byte = 0;
+
+    wlanMmioReadStatus(x, &byte);
+    return byte == 0x88;
+}
+
+/*
+ * Reset register 16 and re-check the controller (inferred name): write 0x80 to
+ * register 16 and gate the MSIF clock off; if the status read then succeeds the
+ * controller recovered (return 0). Otherwise write 0x7F, gate the clock back on
+ * and report whether the status read still fails.
+ */
+int wlanHwReg16Reset(void *hwDev)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u8 on = 0x80;
+    u8 off = 0x7F;
+    u8 statusByte;
+
+    wlanHwRegWrite(hwDev, 16, &on);
+    wlanHwMsifClockGate(hwDev, 0);
+    if (wlanMmioReadStatus(x, &statusByte) >= 0)
+        return 0;
+
+    wlanHwRegWrite(hwDev, 16, &off);
+    wlanHwMsifClockGate(hwDev, 1);
+    return wlanMmioReadStatus(x, &statusByte) < 0;
+}
+
+/*
+ * Power the MSIF/WLAN clock domain up (inferred name): assert reset, select the
+ * WLAN clock and transfer delay, enable the bus clock, the clock and the I/O
+ * pads, then release reset. All operations target MSIF controller 1.
+ */
+void wlanHwMsifPowerOn(void)
+{
+    sceSysregMsifResetEnable(1);
+    sceSysregMsifClkSelect(1, 0);
+    sceSysregMsifDelaySelect(1, 4);
+    sceSysregMsifBusClockEnable(1);
+    sceSysregMsifClkEnable(1);
+    sceSysregMsifIoEnable(1);
+    sceSysregMsifResetDisable(1);
+}
+
+/*
+ * Pulse the WLAN device reset through the system controller (inferred name):
+ * assert reset on Syscon device 4, wait, then release it. Returns 0.
+ */
+s32 wlanHwSysconReset(void)
+{
+    sceSysconResetDevice(4, 1);
+    sceKernelDelayThread(100);
+    sceSysconResetDevice(4, 0);
     return 0;
 }
 
@@ -368,6 +2354,100 @@ static int wlanFreeBuffer(WlanContext *ctx, void *buf)
 static int wlanDeleteBufferPool(SceUID vpl)
 {
     return sceKernelDeleteVpl(vpl);
+}
+
+/*
+ * Stop and tear down the receive thread and its interrupt plumbing (inferred
+ * name). Signals the thread to exit via the event flag, waits for it, then
+ * drains and cancels the receive mailbox and releases interrupt 8's handlers.
+ * If the thread fails to exit within the timeout it is force-terminated and its
+ * per-connection state block (hwDev+0x78..0xE7) is run through the optional
+ * cleanup callback and zeroed. Returns 0.
+ */
+s32 wlanHwStopRxThread(void *hwDev)
+{
+    u8 *d = (u8 *)hwDev;
+    WlanHwXfer *x = (WlanHwXfer *)(d + 0x0C);
+    SceUID *pThread = (SceUID *)(d + 0xF0);
+    u32 timeout = 10000;
+    void *msg;
+    s32 i;
+
+    if (*pThread == 0) {
+        *(s32 *)(d + 0xEC) = 0;
+        return 0;
+    }
+
+    sceKernelSetEventFlag(x->evFlag, 16);
+    *(s32 *)(d + 0xEC) = 0;
+
+    if (sceKernelWaitThreadEnd(*pThread, &timeout) == (s32)0x800201A8) {
+        void (*cleanup)(void *);
+
+        sceKernelTerminateDeleteThread(*pThread);
+        cleanup = *(void (**)(void *))(d + 0xBC);
+        if (cleanup != NULL)
+            cleanup(d);
+
+        memset(d + 0x78, 0, 62);
+        *(s32 *)(d + 0xB8) = 0;
+        *(s32 *)(d + 0xBC) = 0;
+        *(s32 *)(d + 0xC0) = 0;
+        *(s32 *)(d + 0xC4) = 0;
+        *(s32 *)(d + 0xC8) = 0;
+        *(s32 *)(d + 0xCC) = 0;
+        *(s32 *)(d + 0xD0) = 0;
+        *(s32 *)(d + 0xD4) = 0;
+        *(s32 *)(d + 0xD8) = 0;
+        *(s32 *)(d + 0xDC) = 0;
+        *(s32 *)(d + 0xE0) = 0;
+        *(s32 *)(d + 0xE4) = 0;
+    }
+
+    sceKernelClearEventFlag(x->evFlag, ~16);
+    sceKernelSignalSema(x->sema, 1);
+
+    /* Bounded drain of any packets still queued on the receive mailbox. */
+    i = 99;
+    do {
+        s32 r = sceKernelPollMbx(*(SceUID *)(d + 0xF8), &msg);
+        if (r != 0) {
+            if (r == (s32)0x800201B2)   /* mailbox empty */
+                break;
+        } else if (msg != NULL) {
+            wlanFreeBuffer(*(WlanContext **)(d + 0xFC), msg);
+        }
+        i--;
+    } while (i != 0);
+
+    {
+        int pending;
+        sceKernelCancelReceiveMbx(*(SceUID *)(d + 0xF8), &pending);
+    }
+    sceKernelDisableSubIntr(8, 0);
+    sceKernelDisableIntr(8);
+    sceKernelReleaseSubIntrHandler(8, 0);
+    sceKernelReleaseIntrHandler(8);
+    *pThread = 0;
+    return 0;
+}
+
+/*
+ * Power the MSIF/WLAN clock domain down (inferred name): stop the receive
+ * thread, then assert reset and disable the I/O pads, clock and bus clock
+ * before releasing reset. Mirror of wlanHwMsifPowerOn. Returns 0.
+ */
+s32 wlanHwMsifPowerOff(void *hwDev)
+{
+    wlanHwStopRxThread(hwDev);
+    sceSysregMsifResetEnable(1);
+    sceSysregMsifIoDisable(1);
+    sceSysregMsifClkDisable(1);
+    sceSysregMsifBusClockDisable(1);
+    sceSysregMsifClkSelect(1, 0);
+    sceSysregMsifDelaySelect(1, 4);
+    sceSysregMsifResetDisable(1);
+    return 0;
 }
 
 /*
@@ -1179,6 +3259,14 @@ s32 sceWlanDrv_driver_325F7172(u32 count, u32 base)
     return 0;
 }
 
+/* ========================================================================= */
+/* WIP weak stubs - TEMPORARY, NOT FOR COMMIT.                               */
+/* These let the module link so each reversed function can be funcdiff'd      */
+/* against retail. Each stub is deleted as its real body is reversed; the     */
+/* final module carries none of them.                                        */
+/* ========================================================================= */
+__attribute__((weak)) s32 wlanHwReinit(void *hwDev) { (void)hwDev; return 0; }
+
 /* ------------------------------------------------------------------------- */
 /* Aliased exports (same code address in retail, exported under a second     */
 /* NID in sceWlanDrv_driver / across libs).                                  */
@@ -1190,7 +3278,7 @@ void sceWlanDrv_driver_8DF43D4C(void) __attribute__((alias("sceWlanDevDetach")))
 s32 sceWlanDrv_driver_0CAB500F(s32, const void *) __attribute__((alias("sceWlanSetWakeUp")));
 s32 sceWlanDrv_driver_58EDD140(s32, const void *) __attribute__((alias("sceWlanSetHostDiscover")));
 s32 sceWlanDrv_driver_C4BCD411(s32, s32) __attribute__((alias("sceWlanDevSetGPIO")));
-s32 sceWlanDrv_driver_67645D5F(void *) __attribute__((alias("sceWlanDevGetStateGPIO")));
+s32 sceWlanDrv_driver_67645D5F(s32) __attribute__((alias("sceWlanDevGetStateGPIO")));
 s32 sceWlanDrv_driver_EE744B5C(SceSize, void *) __attribute__((alias("module_stop")));
 s32 sceWlanDrv_driver_0387523A(void) __attribute__((alias("sceWlanDevIsPowerOn")));
 s32 sceWlanDrv_driver_7C0EC2A9(void) __attribute__((alias("sceWlanDevIsGameMode")));
