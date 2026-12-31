@@ -888,6 +888,47 @@ done:
 }
 
 /*
+ * Wait for and classify a controller command/link status transition
+ * (retail 0xc9a4). When the status register already shows bit 0x2000 the
+ * current status is classified at once; otherwise it waits up to 1ms on the
+ * IRQ event flag (bits 0x11) and clears bit 0 first. The classify step maps
+ * the latched status into a small result code: 6 when the busy bit 0x100 is
+ * set, when the wait released with the error bit 0x10, or when the wait timed
+ * out; 1 when the device-ready bit (hwDev+8, bit 0) is clear; otherwise it
+ * re-reads the status register and returns 6/1/2/5 from its bits 0, 1 and 3.
+ */
+s32 sub_c9a4(void *hwDev)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u32 status = *x->statReg;
+
+    if ((status & 0x2000) == 0) {
+        u32 outbits;
+        SceUInt timeout = 1000;
+        s32 r = sceKernelWaitEventFlag(x->evFlag, 0x11, SCE_KERNEL_EW_OR,
+                                       &outbits, &timeout);
+        sceKernelClearEventFlag(x->evFlag, ~1u);
+        if (outbits & 0x10)
+            return 6;
+        if (r == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            return 6;
+    }
+
+    if (status & 0x100)
+        return 6;
+    if ((*(u32 *)((u8 *)hwDev + 8) & 1) == 0)
+        return 1;
+    {
+        u32 v = *x->statReg;
+        if (v & 1)
+            return 6;
+        if (v & 2)
+            return (v & 8) ? 1 : 2;
+        return (v & 8) ? 5 : 1;
+    }
+}
+
+/*
  * Wait on the controller IRQ event flag for a receive-path status transition
  * (retail 0xafc4). Returns 0 at once when the status register already shows the
  * ready pattern (bits 1 and 3 set); otherwise waits up to `ms` milliseconds for
