@@ -4844,13 +4844,45 @@ s32 sub_8f80(void *hwDev, s32 mode)
     return 0;
 }
 
+/*
+ * Low-level receive helper (retail 0x136b0), called by wlanChipMethodCC. If the
+ * controller is busy (hwDev+8 bit 0x20) it bails. Otherwise it reads the pending
+ * frame length from register 64, rounds it up to a multiple of 4 and rejects
+ * runt frames (< 24 bytes). When the caller's buffer capacity (arg) is large
+ * enough the frame is read into `frame` (wlanHwCmdReadBulk, cmd 258), the engine
+ * is re-armed (sub_8f80 mode 3) and the raw frame length is returned; when it is
+ * too small the controller stream is drained in place (wlanHwCmdReadBulkInplace)
+ * and 0 returned. Returns 0 on every busy/runt/overflow path.
+ */
+static s32 sub_136b0(void *hwDev, void *frame, void *arg)
+{
+    u16 len16;
+    s32 r;
+    u32 rounded;
+
+    if ((*(u32 *)((u8 *)hwDev + 8) & 0x20) != 0)
+        return 0;
+
+    r = wlanHwReg16Read(hwDev, 64, &len16);
+    if (r < 0)
+        return 0;
+
+    rounded = ((u32)len16 + 3) & 0xFFFC;
+    if (len16 < 24)
+        return 0;
+
+    if ((u32)arg < rounded) {
+        wlanHwCmdReadBulkInplace(hwDev, 258, rounded & 0xFFFF, frame);
+        return 0;
+    }
+
+    wlanHwCmdReadBulk(hwDev, 258, rounded & 0xFFFF, frame);
+    sub_8f80(hwDev, 3);
+    return len16;
+}
+
 /* chip-engine subtree callees (forward-declared above), still to be reversed.  */
 /* noipa keeps the stub opaque so callers emit their full code for funcdiff.     */
-__attribute__((noipa)) static s32 sub_136b0(void *hwDev, void *frame, void *arg)
-{
-    (void)hwDev; (void)frame; (void)arg;
-    return 0;
-}
 
 /* 0x9818: locked chip register write (hwDev+0x0C lock; forwards to sub_bd88). */
 __attribute__((noipa)) static s32 wlanChipRegWrite(void *hwDev, s32 reg, u8 *pval)
