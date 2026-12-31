@@ -166,6 +166,9 @@ static const u8 g_wlanBcastAddr[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
  * worker thread (retail .data 0x134/0x138/0x13C/0x140). */
 static s32 g_wlanReqArg0, g_wlanReqArg1, g_wlanReqArg2, g_wlanReqArg3;
 
+/* Rolling notification counter (retail .data 0x130); wraps 0xFF -> 0. */
+static u8 g_wlanNotifyCounter;
+
 /*
  * Forward declaration for the device re-initialisation / power sequence
  * (reverse-engineering in progress). It becomes an internal static once its body
@@ -3976,6 +3979,7 @@ static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg);
 static s32 sub_16df4(void *hwDev, s32 cmd, void *arg);
 static s32 sub_13770(void *hwDev, void *buf, s32 len);
 static void sub_156d0(void *hwDev);
+static void sub_15cd8(void *hwDev);
 static void sub_1582c(void *hwDev);
 static void sub_168ec(void *hwDev);
 static void sub_cf00(void *hwDev);
@@ -5285,7 +5289,68 @@ static s32 sub_16784(void *hwDev, u32 *evt)
 }
 
 /* 0x156d0: command-complete handler (chip+0x00 bit 2 path). */
-__attribute__((noipa)) static void sub_156d0(void *hwDev) { (void)hwDev; }
+/*
+ * Scan-table change notifier (retail 0x156d0): when the chip's active-entry
+ * count reached threshold, detect whether the selected scan entry changed and,
+ * if so, post an 0x8000000C notification to the worker mailbox; then, under an
+ * interrupt lock, let sub_15cd8 update bookkeeping and, if an output buffer is
+ * registered (hwDev+0x560), copy the entry table out and hand it to sub_13770.
+ */
+static void sub_156d0(void *hwDev)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    int flags;
+
+    if (*(s32 *)(chip + 0x6C) != 0)
+        return;
+    if (*(u32 *)(chip + 0x4C) < 25u) {
+        *(s32 *)(chip + 0x6C) = 1;
+        return;
+    }
+
+    if (*(void **)((u8 *)hwDev + 0x570) != NULL) {
+        u32 idx;
+        u8 cur;
+
+        if (*(u16 *)((u8 *)hwDev + 0x5CA) != 0 || *(s32 *)((u8 *)hwDev + 0x5DC) == 1)
+            idx = (u32)(*(s32 *)((u8 *)hwDev + 0x5D4) - 1);
+        else
+            idx = *(u32 *)((u8 *)hwDev + 0x5CC);
+
+        cur = *((u8 *)hwDev + idx + 0x5E0);
+        if ((s32)cur != *(s32 *)((u8 *)hwDev + 0x5D0)) {
+            void *ctx = *(void **)((u8 *)hwDev + 0xFC);
+            void *buf;
+
+            *(s32 *)((u8 *)hwDev + 0x5D0) = cur;
+            buf = wlanAllocateBuf(ctx, 36);
+            if (buf != NULL) {
+                *(u32 *)((u8 *)buf + 8) = 0x8000000C;
+                *(u32 *)((u8 *)buf + 0x18) = 0;
+                if (sceKernelSendMbx(*(SceUID *)((u8 *)ctx + 0x174), buf) != 0)
+                    wlanFreeBuffer(ctx, buf);
+            }
+        }
+    }
+
+    flags = sceKernelCpuSuspendIntr();
+    sub_15cd8(hwDev);
+    if (*(void **)((u8 *)hwDev + 0x560) != NULL) {
+        memcpy(*(void **)((u8 *)hwDev + 0x560), *(void **)(chip + 0x54),
+               *(s32 *)(chip + 0x4C));
+        sceKernelCpuResumeIntr(flags);
+        g_wlanNotifyCounter = (g_wlanNotifyCounter == 0xFF)
+                                  ? 0
+                                  : (u8)(g_wlanNotifyCounter + 1);
+        sub_13770(hwDev, *(void **)((u8 *)hwDev + 0x560), *(s32 *)(chip + 0x4C));
+        *(s32 *)(chip + 0x6C) = 1;
+    } else {
+        sceKernelCpuResumeIntr(flags);
+    }
+}
+
+/* 0x15cd8: scan-table bookkeeping helper used by sub_156d0 (not yet reversed). */
+__attribute__((noipa)) static void sub_15cd8(void *hwDev) { (void)hwDev; }
 /* 0x1582c: command-complete follow-up. */
 __attribute__((noipa)) static void sub_1582c(void *hwDev) { (void)hwDev; }
 /* 0x168ec: reset-request handler. */
