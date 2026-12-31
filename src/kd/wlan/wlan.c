@@ -154,6 +154,14 @@ static u32 g_hostDiscoverParams[10];
  */
 static u32 g_wlanFaultMsg[8];
 
+/* Rolling 16-bit sequence number stamped into broadcast management frames
+ * (retail .data 0x128); wraps 0xFFFF -> 0, with 0xFFFF itself never sent. */
+static u16 g_wlanTxSeqNo;
+
+/* Destination template copied into those frames (retail .data 0x18C00): the
+ * all-stations broadcast address. */
+static const u8 g_wlanBcastAddr[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
+
 /*
  * Forward declaration for the device re-initialisation / power sequence
  * (reverse-engineering in progress). It becomes an internal static once its body
@@ -3956,7 +3964,7 @@ s32 wlanHwCreateRxThread(void *hwDev, s32 priority, SceSize stackSize)
 /* ------------------------------------------------------------------------- */
 static s32 sub_136b0(void *hwDev, void *frame, void *arg);
 static s32 sub_16288(void *hwDev);
-static void sub_f434(void *hwDev, s32 arg);
+s32 sub_f434(void *hwDev, s32 arg);
 static s32 sub_16784(void *hwDev, u32 *evt);
 void sub_b398(void *buf, s32 len);
 s32 sub_17014(void *hwDev, s32 cmd, u32 *out);
@@ -5132,6 +5140,43 @@ s32 sub_f228(void *hwDev, void *buf, s32 len)
 }
 
 /*
+ * Broadcast management-frame sender (retail 0xf434). Builds a 48-byte frame in
+ * the chip send region (*(chip+0x40)+4) after taking that region's semaphore
+ * (its first word): a 4-byte header (type 3, length 46), the next 16-bit
+ * sequence number from g_wlanTxSeqNo, and the broadcast destination address at
+ * offset 16. The frame is byte-swapped (sub_b398) and transmitted (sub_f228).
+ * The second argument is unused. Always returns 0.
+ */
+s32 sub_f434(void *hwDev, s32 arg)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    u8 *region = *(u8 **)(chip + 0x40);
+    u8 *frame = region + 4;
+    u16 seq;
+
+    (void)arg;
+    sceKernelWaitSema(*(SceUID *)region, 1, NULL);
+    memset(frame, 0, 46);
+    frame[0] = 3;
+    frame[1] = 0;
+    frame[2] = 46;
+    frame[3] = 0;
+    if (g_wlanTxSeqNo == 0xFFFF) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        seq = g_wlanTxSeqNo;
+        g_wlanTxSeqNo = (u16)(g_wlanTxSeqNo + 1);
+    }
+    frame[4] = (u8)seq;
+    frame[5] = (u8)(seq >> 8);
+    memcpy(frame + 16, g_wlanBcastAddr, sizeof(g_wlanBcastAddr));
+    sub_b398(frame, 48);
+    sub_f228(hwDev, frame, 48);
+    return 0;
+}
+
+/*
  * Low-level receive helper (retail 0x136b0), called by wlanChipMethodCC. If the
  * controller is busy (hwDev+8 bit 0x20) it bails. Otherwise it reads the pending
  * frame length from register 64, rounds it up to a multiple of 4 and rejects
@@ -5176,12 +5221,6 @@ __attribute__((noipa)) static s32 sub_16288(void *hwDev)
 {
     (void)hwDev;
     return 0;
-}
-
-/* 0xf434: chip teardown/quiesce helper. */
-__attribute__((noipa)) static void sub_f434(void *hwDev, s32 arg)
-{
-    (void)hwDev; (void)arg;
 }
 
 /*
