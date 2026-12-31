@@ -4922,6 +4922,43 @@ s32 sub_f33c(void *hwDev, void *buf, s32 count)
 }
 
 /*
+ * Worker command post-handler (retail 0x170ec), called by sub_16df4 with the
+ * context lock held. For a few command codes it performs the command's required
+ * settling action before unlocking: command 2 clears arg2+0x3C, commands 6/7/8
+ * sleep 0.5 s / 1 s / 0.1 s. It then releases the context lock and returns 0 for
+ * the recognised no-op commands (3 and 514) or -2 for everything else.
+ */
+s32 sub_170ec(void *ctx, s32 cmd, void *arg2)
+{
+    s32 ret = -2;
+
+    switch (cmd) {
+    case 2:
+        *(u32 *)((u8 *)arg2 + 0x3C) = 0;
+        break;
+    case 3:
+        ret = 0;
+        break;
+    case 6:
+        sceKernelDelayThread(500000);
+        break;
+    case 7:
+        sceKernelDelayThread(1000000);
+        break;
+    case 8:
+        sceKernelDelayThread(100000);
+        break;
+    case 514:
+        ret = 0;
+        break;
+    default:
+        break;
+    }
+    wlanUnlock(ctx);
+    return ret;
+}
+
+/*
  * Low-level receive helper (retail 0x136b0), called by wlanChipMethodCC. If the
  * controller is busy (hwDev+8 bit 0x20) it bails. Otherwise it reads the pending
  * frame length from register 64, rounds it up to a multiple of 4 and rejects
