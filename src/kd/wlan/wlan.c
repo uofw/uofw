@@ -6284,6 +6284,49 @@ s32 sub_12d94(void *hwDev, const u8 *ev)
 }
 
 /*
+ * 0x160c8: {value, key} lookup table (5 entries). Returns the value whose key
+ * matches the low 16 bits of the argument, or -1 when none matches.
+ */
+static u32 g_wlan160c8Table[10] = {
+    0x0101010a, 0, 0x0101010b, 1, 0x02010101, 5, 0x02010104, 8, 0x02010102, 6,
+};
+
+__attribute__((noipa)) static s32 sub_160c8(u32 key)
+{
+    int i;
+
+    key &= 0xffff;
+    for (i = 0; i < 5; i++) {
+        if (g_wlan160c8Table[i * 2 + 1] == key)
+            return (s32)g_wlan160c8Table[i * 2];
+    }
+    return -1;
+}
+
+s32 sub_11f90(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    void *buf;
+    u32 len;
+
+    memset(msg, 0, 188);
+    if ((((u32)ev[9] << 8) | ev[8]) != 0)
+        *(u32 *)((u8 *)msg + 8) = 257;
+    else
+        *(u32 *)((u8 *)msg + 8) = 258;
+    *(u32 *)((u8 *)msg + 12) = ((u32)ev[7] << 8) | ev[6];
+    *(s32 *)((u8 *)msg + 16) = sub_160c8(((u32)ev[11] << 8) | ev[10]);
+    len = ((u32)ev[13] << 8) | ev[12];
+    *(u32 *)((u8 *)msg + 20) = len;
+    buf = wlanAllocateBuf(ctx, 4);
+    *(void **)((u8 *)msg + 24) = buf;
+    memcpy(buf, ev + 14, len);
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+/*
  * Byte-swap a buffer in place (retail 0xb398). Each full 32-bit word is
  * endian-reversed; a trailing partial word of 1..3 bytes is reversed and then
  * left-shifted so its meaningful bytes keep the high end of the word. Used by
