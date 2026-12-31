@@ -4950,11 +4950,61 @@ __attribute__((noipa)) static void sub_f434(void *hwDev, s32 arg)
     (void)hwDev; (void)arg;
 }
 
-/* 0x16784: fetch next pending chip event word (returns <0 on read error). */
-__attribute__((noipa)) static s32 sub_16784(void *hwDev, u32 *evt)
+/*
+ * Fetch the next pending chip event byte (retail 0x16784). Polls in a loop:
+ * wait for the controller (sub_afc4 when hwDev+8 bit0 is set, else sub_b06c,
+ * 50 ms); a wait release (-3) returns 0. Then reads status register 0x54. A
+ * read error backs off 100 ms and returns -1 with the stale byte. A zero byte
+ * re-polls. When the byte's high bit (0x80) is set and the chip's shared flag
+ * (chip+0x00 bit0) is clear, the flag is latched under an interrupt lock and
+ * HostEvent bit 0x80 is raised. If any of the low five event bits (0x1F) are
+ * set the byte is reported in *evt and the read status returned; otherwise the
+ * byte is acknowledged (its complement written back to register 0x54) and the
+ * loop repeats. chip = hwDev+0xB8; its event flag UID is at chip+0x34.
+ */
+static s32 sub_16784(void *hwDev, u32 *evt)
 {
-    (void)hwDev; (void)evt;
-    return 0;
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    u8 statusByte = 0;
+    u8 ackByte;
+    s32 r;
+
+    for (;;) {
+        if ((*(u32 *)((u8 *)hwDev + 8) & 1) != 0) {
+            r = sub_afc4(hwDev, 50);
+            if (r == -3)
+                return 0;
+        } else {
+            r = sub_b06c(hwDev, 50);
+            if (r != 0 && wlanHwIsReady(hwDev) == 0)
+                continue;
+            if (r == -3)
+                return 0;
+        }
+
+        r = wlanHwRegRead(hwDev, 0x54, &statusByte);
+        if (r < 0) {
+            sceKernelDelayThread(100000);
+            *evt = statusByte;
+            return -1;
+        }
+        if (statusByte == 0)
+            continue;
+
+        if ((*(u32 *)chip & 1) == 0 && (s8)statusByte < 0) {
+            s32 intr = sceKernelCpuSuspendIntr();
+            *(u32 *)chip |= 1;
+            sceKernelCpuResumeIntr(intr);
+            sceKernelSetEventFlag(*(SceUID *)(chip + 0x34), 0x80);
+        }
+
+        if ((statusByte & 0x1F) != 0) {
+            *evt = statusByte;
+            return r;
+        }
+        ackByte = ~statusByte;
+        wlanHwRegWrite(hwDev, 0x54, &ackByte);
+    }
 }
 
 /* 0x156d0: command-complete handler (chip+0x00 bit 2 path). */
