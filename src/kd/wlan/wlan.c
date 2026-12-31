@@ -3674,6 +3674,13 @@ s32 sceWlanDrv_driver_EDD207B1(s32 index, const u8 *id)
  * pool and the count/base parameters are seeded elsewhere; while count is 0 (not
  * seeded) the generator is inert and always denies.
  */
+/* Firmware image descriptors (module data 0x134..0x140), filled by the image
+ * loader: two blocks, each an address/length pair, streamed to the chip by the
+ * firmware upload routine (0x16288). */
+static const u8 *g_wlanFwBlockA;    /* module data +0x134 */
+static s32 g_wlanFwBlockALen;       /* module data +0x138 */
+static const u8 *g_wlanFwBlockB;    /* module data +0x13C */
+static s32 g_wlanFwBlockBLen;       /* module data +0x140 */
 static u32 g_wlanChipOpStart;       /* module data +0x144: sceKernelGetSystemTimeLow() captured when the current chip operation began */
 static u32 g_gpChipTimeoutUs;       /* module data +0x148: chip op timeout (us), default 5,000,000 */
 /* module data +0x14C: latched once (under the HAL lock) the first time a scan
@@ -5928,6 +5935,246 @@ void wlanForceOpComplete(void *hwDev)
 
     sceKernelSetEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x400);
     *(u32 *)((u8 *)dev + 0x74) = 1;
+}
+
+/*
+ * 0x16288: upload the Wi-Fi firmware image to the chip and wait for it to boot.
+ *
+ * Runs under the command-buffer semaphore (*(buf), buf = *(dev+0x40),
+ * dev = *(hwDev+0xB8)). Verifies the chip-ID register 0x22 reads 0x24 and that
+ * the ready byte *(hwDev+0x5ed) has come up (polled up to 50 times, 100 ms
+ * apart). The image is two blocks: A at g_wlanFwBlockA/..Len, B at
+ * g_wlanFwBlockB/..Len. If board-config byte *(hwDev+8) bit 0x20 is set the
+ * GPIO rail is powered up first.
+ *
+ * Block A is pushed in <=1536-byte chunks via a pool bounce buffer
+ * (ctx = *(hwDev+0xFC)): copy, byte-swap (sub_b398), hand to the chip
+ * (sub_f228), free, wait 20 ms. Then the chip is put in mode 1, register 0x44
+ * cleared, a 10 ms command issued (sub_138c0), a 16-byte command written
+ * (wlanHwCmdWrite 0x100), registers 0x54/0x56 primed and the chip put in mode
+ * 3. Register 0x4C is polled (up to 10000 times, 20 ms apart) for a non-zero
+ * chunk size and block B uploaded likewise, handshaking on event-flag bit 4
+ * (*(dev+0x34)) and registers 0x54/0x56 between chunks and taking each chunk
+ * size from register 0x4C. Finally register 0x4A is polled (up to 256 times,
+ * 20 ms apart) for the boot signature 0x46554755 ("FUGU").
+ *
+ * Returns 0 on success, -1 on failure. NOTE: the register-0x22 mismatch and
+ * the ready-byte timeout return -1 WITHOUT releasing the semaphore, matching
+ * retail.
+ */
+s32 wlanUploadFirmware(void *hwDev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *dev = *(void **)((u8 *)hwDev + 0xB8);
+    void *buf = *(void **)((u8 *)dev + 0x40);
+    s32 err = 0;
+    s32 ret;
+    s32 offset;
+    s32 retry;
+    s32 pollN;
+    s32 hs;
+    s32 chunk = 1536;
+    const u8 *srcA;
+    s32 lenA;
+    const u8 *srcB;
+    s32 lenB;
+    void *bb;
+    u16 reg4C;
+    u8 r22;
+    u16 statusWord;
+    u32 cmdbuf[4];
+    u8 cfg;
+    u8 cfg54;
+    u32 sig;
+    u32 evOut;
+    u32 evTimeout;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+
+    wlanHwRegRead(hwDev, 0x22, &r22);
+    if (r22 != 0x24) {
+        ret = -1;
+        goto out;
+    }
+
+    retry = 0;
+    if (*(u8 *)((u8 *)hwDev + 0x5ed) == 0) {
+        do {
+            sceKernelDelayThread(100000);
+            retry++;
+        } while (*(u8 *)((u8 *)hwDev + 0x5ed) == 0 && retry < 50);
+    }
+    if (retry == 50) {
+        ret = -1;
+        goto out;
+    }
+
+    srcA = g_wlanFwBlockA;
+    lenA = g_wlanFwBlockALen;
+    srcB = g_wlanFwBlockB;
+    lenB = g_wlanFwBlockBLen;
+
+    if (*(u32 *)((u8 *)hwDev + 8) & 0x20)
+        wlanGpioPowerUp(hwDev);
+
+    if (srcA == NULL) {
+        pollN = 10000;
+        goto poll_4c;
+    }
+    if (lenA <= 0)
+        goto config;
+
+    offset = 0;
+    do {
+        s32 rem = lenA - offset;
+
+        if (rem < chunk)
+            chunk = rem;
+        bb = wlanAllocateBuf(ctx, chunk);
+        *(void **)((u8 *)dev + 0x7C) = bb;
+        memcpy(bb, srcA + offset, chunk);
+        sub_b398(bb, chunk);
+        offset += chunk;
+        if (sub_f228(hwDev, bb, chunk) != 0)
+            goto err_free;
+        wlanFreeBuffer(ctx, bb);
+        *(void **)((u8 *)dev + 0x7C) = NULL;
+        sceKernelDelayThread(20000);
+    } while (offset < lenA);
+
+    if (err < 0)
+        goto unlock;
+
+config:
+    statusWord = 0;
+    cmdbuf[0] = cmdbuf[1] = cmdbuf[2] = cmdbuf[3] = 0;
+    sub_8f80(hwDev, 1);
+    wlanHwReg16Write(hwDev, 0x44, &statusWord);
+    if (sub_138c0(hwDev, 10) < 0)
+        goto config_done;
+    if (wlanHwCmdWrite(hwDev, 0x100, 16, cmdbuf) < 0)
+        goto config_done;
+    cfg = 0xfb;
+    wlanHwRegWrite(hwDev, 0x54, &cfg);
+    cfg = 8;
+    wlanHwRegWrite(hwDev, 0x56, &cfg);
+    sub_8f80(hwDev, 3);
+
+config_done:
+    if (err < 0)
+        goto unlock;
+    pollN = 10000;
+
+poll_4c:
+    for (;;) {
+        if (wlanHwReg16Read(hwDev, 0x4C, &reg4C) < 0) {
+            err = -1;
+            goto unlock;
+        }
+        sceKernelDelayThread(20000);
+        if (reg4C != 0)
+            break;
+        if (--pollN == 0) {
+            err = -1;
+            goto unlock;
+        }
+    }
+    if (pollN == 0) {
+        err = -1;
+        goto unlock;
+    }
+    reg4C &= ~1u;
+    if (lenB == 0)
+        goto finalize;
+
+    offset = 0;
+    do {
+        s32 rem = lenB - offset;
+        s32 chunkB;
+        s32 adv;
+        u32 rr;
+
+        chunkB = reg4C;
+        if ((u32)rem < (u32)chunkB)
+            chunkB = rem;
+        bb = wlanAllocateBuf(ctx, chunkB);
+        *(void **)((u8 *)dev + 0x7C) = bb;
+        memset(bb, 0, chunkB);
+        memcpy(bb, srcB + offset, chunkB);
+        sub_b398(bb, chunkB);
+        if (sub_f228(hwDev, bb, chunkB) != 0)
+            goto err_free;
+        wlanFreeBuffer(ctx, bb);
+        *(void **)((u8 *)dev + 0x7C) = NULL;
+
+        hs = 0;
+        for (;;) {
+            evTimeout = 1000;
+            if (sceKernelWaitEventFlag(*(SceUID *)((u8 *)dev + 0x34), 4,
+                                       SCE_KERNEL_EW_OR, &evOut, &evTimeout) == 0)
+                break;
+            wlanHwRegRead(hwDev, 0x54, &cfg54);
+            if (cfg54 & 4)
+                break;
+            cfg54 = 4;
+            wlanHwRegWrite(hwDev, 0x56, &cfg54);
+            evTimeout = 1000;
+            if (sceKernelWaitEventFlag(*(SceUID *)((u8 *)dev + 0x34), 4,
+                                       SCE_KERNEL_EW_OR, &evOut, &evTimeout) == 0)
+                break;
+            if (++hs >= 50)
+                break;
+        }
+        if (hs == 50)
+            goto finalize;
+
+        if (wlanHwReg16Read(hwDev, 0x4C, &reg4C) < 0) {
+            err = -1;
+            goto unlock;
+        }
+        rr = reg4C & 0xffff;
+        if (rr == 0)
+            goto finalize;
+        if (rr & 1) {
+            reg4C = (u16)(rr & ~1u);
+            adv = 0;
+        } else {
+            adv = chunkB;
+        }
+        offset += adv;
+    } while ((u32)offset < (u32)lenB);
+
+finalize:
+    if (err < 0)
+        goto unlock;
+    pollN = 0;
+    for (;;) {
+        if (wlanHwReg32Read(hwDev, 0x4A, &sig) < 0) {
+            err = -1;
+            goto unlock;
+        }
+        if (sig == 0x46554755)
+            break;
+        sceKernelDelayThread(20000);
+        if (++pollN >= 256) {
+            err = -1;
+            goto unlock;
+        }
+    }
+    err = 0;
+
+unlock:
+    sceKernelSignalSema(*(SceUID *)buf, 1);
+    ret = err;
+
+out:
+    return ret;
+
+err_free:
+    err = -1;
+    wlanFreeBuffer(ctx, bb);
+    *(void **)((u8 *)dev + 0x7C) = NULL;
+    goto unlock;
 }
 /*
  * 0x171d0: worker message handler. Dispatched from sub_16df4 for each queued
