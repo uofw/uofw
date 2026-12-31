@@ -6176,6 +6176,188 @@ err_free:
     *(void **)((u8 *)dev + 0x7C) = NULL;
     goto unlock;
 }
+
+/*
+ * 0x168ec: WLAN chip state-change handler.
+ *
+ * Reads the chip state register (0x4E) and derives a state code
+ *   code = (u32)(raw + 0xF0000000) >> 16
+ * then drives the host side of the state machine for that code: posting
+ * events to the GameMode/driver context, toggling the chip event flags
+ * (*(dev+0x34) / *(dev+0x38)) and, for the association states, re-running the
+ * channel-quality bookkeeping over the per-channel table at *(hwDev+0x588).
+ * Always returns 0.
+ */
+s32 wlanHandleChipState(void *hwDev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *dev = *(void **)((u8 *)hwDev + 0xB8);
+    u32 raw;
+    u32 code;
+
+    wlanHwReg32Read(hwDev, 0x4E, &raw);
+    code = (raw + 0xF0000000) >> 16;
+
+    switch (code) {
+    case 8:
+        *(u32 *)((u8 *)hwDev + 0x5e8) = 0;
+        *(u32 *)((u8 *)dev + 0x30) = 2;
+        if (sceKernelPollEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x200,
+                                   SCE_KERNEL_EW_OR, NULL) != 0)
+            sceKernelSetEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x200);
+        wlanPostEvent(ctx, 2);
+        break;
+
+    case 9:
+        *(u32 *)((u8 *)hwDev + 0x5e8) = 0;
+        *(u32 *)((u8 *)dev + 0x30) = 2;
+        if (sceKernelPollEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x200,
+                                   SCE_KERNEL_EW_OR, NULL) != 0)
+            sceKernelSetEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x200);
+        wlanPostEvent(ctx, 3);
+        break;
+
+    case 13:
+        wlanPostEvent(ctx, 0x202);
+        break;
+
+    case 14:
+        wlanPostEvent(ctx, 0x201);
+        break;
+
+    case 15:
+        wlanPostEvent(ctx, 0x301);
+        break;
+
+    case 64:
+    case 192:
+        if (*(u32 *)dev & 4) {
+            s32 t3 = 0;
+            s32 count = 0;
+
+            sceKernelClearEventFlag(*(SceUID *)((u8 *)dev + 0x38), ~0x400u);
+            if (sceKernelPollEventFlag(*(SceUID *)((u8 *)dev + 0x34), 0x100,
+                                       SCE_KERNEL_EW_OR, NULL) == 0) {
+                sceKernelSetEventFlag(*(SceUID *)((u8 *)dev + 0x34), 0x400);
+                sceKernelClearEventFlag(*(SceUID *)((u8 *)dev + 0x34), ~0x100u);
+                *(u32 *)((u8 *)dev + 0x60) =
+                    sub_13c1c(hwDev, *(s32 *)((u8 *)dev + 0x58),
+                              *(void **)((u8 *)dev + 0x5c));
+                sceKernelSetEventFlag(*(SceUID *)((u8 *)dev + 0x34), 0x200);
+            }
+            g_wlanChipOpStart = sceKernelGetSystemTimeLow();
+            *(s32 *)((u8 *)dev + 0x74) = -1;
+            *(u32 *)((u8 *)dev + 0x6c) = 0;
+            *(u32 *)((u8 *)dev + 0x70) = 0;
+            *(u32 *)((u8 *)dev + 0x30) = 2;
+            if (*(u32 *)((u8 *)hwDev + 0x570) != 0) {
+                s32 n = *(s32 *)((u8 *)hwDev + 0x584) + 1;
+
+                *(s32 *)((u8 *)hwDev + 0x584) = n;
+                if (n >= *(s32 *)((u8 *)hwDev + 0x574)) {
+                    count = *(s16 *)((u8 *)hwDev + 0x54a);
+                    if (count > 0) {
+                        s16 skip = *(s16 *)((u8 *)hwDev + 0x54e);
+                        u8 *e = (u8 *)hwDev + 0x588;
+                        s32 i;
+
+                        for (i = 0; i < count; i++, e += 4) {
+                            if (i == skip)
+                                continue;
+                            if ((*(u16 *)((u8 *)hwDev + 0x5c8) >> i) & 1) {
+                                s32 denom = *(s32 *)((u8 *)hwDev + 0x584);
+                                s32 pct = (denom - *(s32 *)e) * 100 / denom;
+
+                                if (pct < 0)
+                                    pct = 0;
+                                if (pct >= *(s32 *)((u8 *)hwDev + 0x578))
+                                    *(u16 *)((u8 *)hwDev + 0x5ca) |= (u16)(1u << i);
+                                *(s32 *)e = 0;
+                                if (*(s32 *)((u8 *)hwDev + 0x57c) >= pct)
+                                    t3++;
+                            } else if (*(s32 *)e > 0) {
+                                *(u16 *)((u8 *)hwDev + 0x5c8) |= (u16)(1u << i);
+                                *(s32 *)e = 0;
+                            }
+                        }
+                    }
+                    if (t3 == count - 1) {
+                        *(s32 *)((u8 *)hwDev + 0x5d8) += 1;
+                        if (*(s32 *)((u8 *)hwDev + 0x5d8) >= *(s32 *)((u8 *)hwDev + 0x580)) {
+                            if (*(s32 *)((u8 *)hwDev + 0x5cc) > 0)
+                                *(s32 *)((u8 *)hwDev + 0x5cc) -= 1;
+                            *(s32 *)((u8 *)hwDev + 0x5d8) = 0;
+                        }
+                    } else {
+                        *(s32 *)((u8 *)hwDev + 0x5d8) = 0;
+                    }
+                    *(s32 *)((u8 *)hwDev + 0x584) = 0;
+                }
+            }
+            sceKernelSetEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x200);
+            if (*(s32 *)((u8 *)ctx + 0x1CC) > 0)
+                sceKernelNotifyCallback(*(s32 *)((u8 *)ctx + 0x1CC), 1);
+        } else {
+            *(u32 *)((u8 *)hwDev + 0x5e8) = 0;
+            *(u32 *)((u8 *)dev + 0x30) = 2;
+            if (sceKernelPollEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x200,
+                                       SCE_KERNEL_EW_OR, NULL) != 0) {
+                wlanPostEvent(ctx, 0x102);
+                sceKernelSetEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x200);
+            }
+        }
+        break;
+
+    case 32:
+    case 160:
+        if (*(u32 *)dev & 4) {
+            if (*(s32 *)((u8 *)ctx + 0x1CC) > 0)
+                sceKernelNotifyCallback(*(s32 *)((u8 *)ctx + 0x1CC), 3);
+            wlanPostEvent(ctx, 1);
+        } else {
+            *(u32 *)((u8 *)hwDev + 0x5e8) = 0;
+            *(u32 *)((u8 *)dev + 0x30) = 2;
+            if (sceKernelPollEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x200,
+                                       SCE_KERNEL_EW_OR, NULL) != 0)
+                sceKernelSetEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x200);
+            wlanPostEvent(ctx, 1);
+        }
+        if (code == 32)
+            break;
+        /* code == 160 falls through into the 128 handler */
+        /* FALLTHROUGH */
+    case 128:
+        if (*(u32 *)dev & 4) {
+            sub_156d0(hwDev);
+            *(s32 *)((u8 *)dev + 0x74) = 0;
+            if (*(u32 *)((u8 *)dev + 0x70) == 0) {
+                u16 ver = *(u16 *)((u8 *)hwDev + 0x7c);
+
+                if (ver == 6929 || ver == 1 || ver == 6936) {
+                    if (sceKernelPollEventFlag(*(SceUID *)((u8 *)dev + 0x34), 2,
+                                               SCE_KERNEL_EW_OR, NULL) == 0)
+                        sub_1582c(hwDev);
+                }
+            }
+            wlanForceOpComplete(hwDev);
+        } else {
+            if (*(u32 *)((u8 *)dev + 0x30) != 1)
+                *(u32 *)((u8 *)dev + 0x30) = 3;
+            *(u32 *)((u8 *)hwDev + 0x5e8) = 1;
+            if (sceKernelPollEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x400,
+                                       SCE_KERNEL_EW_OR, NULL) != 0) {
+                wlanPostEvent(ctx, 0x101);
+                sceKernelSetEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x200);
+            }
+        }
+        break;
+
+    default:
+        break;
+    }
+
+    return 0;
+}
 /*
  * 0x171d0: worker message handler. Dispatched from sub_16df4 for each queued
  * command message; formats the per-command reply into the caller's output
