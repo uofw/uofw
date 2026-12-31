@@ -5,7 +5,7 @@
 #include "usersystemlib_int.h"
 #include <threadman_user.h>
 
-// Kernel_Library_293B45B8
+// sceKernelGetThreadId
 s32 sceKernelGetThreadId(void)
 {
     if (g_thread == NULL) {
@@ -16,27 +16,27 @@ s32 sceKernelGetThreadId(void)
     return g_thread->id;
 }
 
-// Kernel_Library_D13BDE95
+// sceKernelCheckThreadStack
 s32 _sceKernelCheckThreadStack(void)
 {
     s32 available;
 
     if (g_thread == NULL) {
-        // ThreadManForUser_D13BDE95
+        // sceKernelCheckThreadStack
         return sceKernelCheckThreadStack();
     }
 
     available = pspGetSp() - g_thread->stackBottom;
 
     if (available < 64) {
-        // ThreadManForUser_D13BDE95
+        // sceKernelCheckThreadStack
         return sceKernelCheckThreadStack();
     }
 
     return available;
 }
 
-// Kernel_Library_FA835CDE
+// sceKernelGetTlsAddr
 void *sceKernelGetTlsAddr(SceUID uid)
 {
     void *addr;

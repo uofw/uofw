@@ -1446,7 +1446,7 @@ resume:
 /*
  * Check a buffer of dynamic size against $k1. Same test as pspK1DynBufOk() (common/registers.h), with $k1
  * as the first operand of the AND as in the original: all of threadman's dynamic-size buffer checks
- * (sceKernelStartThread, sceKernelGetThreadmanIdList, ThreadManForUser_28BFD974, the MsgPipe senders and
+ * (sceKernelStartThread, sceKernelGetThreadmanIdList, sceKernelChangeThreadStackToBlock, the MsgPipe senders and
  * receivers) do `and rd, k1, mask`, while the static-size checks do `and rd, mask, k1`.
  */
 static inline int threadmanK1DynBufOk(const void *ptr, int size)
@@ -1609,7 +1609,7 @@ s32 sub_00014598(SceThreadmanThread *thread, s32 priority, s32 intr);
 void sub_00016BF4(SceThreadmanThread *thread, s32 priority);
 void sub_00016C48(SceThreadmanThread *thread, s32 intr);
 s32 sub_00016FA4(void);
-s32 ThreadManForKernel_D366D35A(s32 disable);
+s32 sceKernelThreadmanPatch(s32 disable);
 void sub_0001752C(SceSysmemUidCB *uid);
 void sub_000177C4(SceThreadmanThread *thread, s32 kernelStack, u32 sp);
 void sub_000180AC(SceSysmemUidCB *cb, SceKernelThreadKInfo *info, s32 isIntr);

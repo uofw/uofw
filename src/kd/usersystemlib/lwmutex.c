@@ -4,10 +4,10 @@
 
 #include "usersystemlib_int.h"
 
-// Kernel_Library_DC692EE3
+// sceKernelTryLockLwMutex
 s32 sceKernelTryLockLwMutex(SceLwMutex *mutex, s32 count)
 {
-    // Kernel_Library_37431849
+    // sceKernelTryLockLwMutex_600
     if (sceKernelTryLockLwMutex_600(mutex, count) != SCE_ERROR_OK) {
         // 0x800201C4
         return SCE_ERROR_KERNEL_MUTEX_LOCKED;
@@ -16,7 +16,7 @@ s32 sceKernelTryLockLwMutex(SceLwMutex *mutex, s32 count)
     return SCE_ERROR_OK;
 }
 
-// Kernel_Library_37431849
+// sceKernelTryLockLwMutex_600
 // reference: http://linux.die.net/man/3/pthread_mutex_trylock
 s32 sceKernelTryLockLwMutex_600(SceLwMutex *mutex, s32 count)
 {
@@ -73,7 +73,7 @@ s32 sceKernelTryLockLwMutex_600(SceLwMutex *mutex, s32 count)
     return SCE_ERROR_OK;
 }
 
-// Kernel_Library_1FC64E09
+// sceKernelLockLwMutexCB
 s32 sceKernelLockLwMutexCB(SceLwMutex *mutex, s32 count, SceUInt *timeout)
 {
     s32 ret;
@@ -92,14 +92,14 @@ s32 sceKernelLockLwMutexCB(SceLwMutex *mutex, s32 count, SceUInt *timeout)
 
     /* mutex already locked, block until it is available */
     if ((u32)ret == SCE_ERROR_KERNEL_LWMUTEX_LOCKED) {
-        // ThreadManForUser_31327F19
+        // _sceKernelLockLwMutexCB
         return _sceKernelLockLwMutexCB(mutex, count, timeout);
     }
 
     return ret;
 }
 
-// Kernel_Library_BEA46419
+// sceKernelLockLwMutex
 s32 sceKernelLockLwMutex(SceLwMutex *mutex, s32 count, SceUInt *timeout)
 {
     s32 ret;
@@ -118,14 +118,14 @@ s32 sceKernelLockLwMutex(SceLwMutex *mutex, s32 count, SceUInt *timeout)
 
     /* mutex already locked, block until it is available */
     if ((u32)ret == SCE_ERROR_KERNEL_LWMUTEX_LOCKED) {
-        // ThreadManForUser_7CFF8CF3
+        // _sceKernelLockLwMutex
         return _sceKernelLockLwMutex(mutex, count, timeout);
     }
 
     return ret;
 }
 
-// Kernel_Library_15B6446B
+// sceKernelUnlockLwMutex
 // reference: http://linux.die.net/man/3/pthread_mutex_unlock
 s32 sceKernelUnlockLwMutex(SceLwMutex *mutex, s32 count)
 {
@@ -172,13 +172,13 @@ s32 sceKernelUnlockLwMutex(SceLwMutex *mutex, s32 count)
 
     if (pspLl(&mutex->numWaitThreads) != 0) {
         mutex->lockCount = prevCount;
-        // ThreadManForUser_BEED3A47
+        // _sceKernelUnlockLwMutex
         return _sceKernelUnlockLwMutex(mutex, count);
     }
 
     if (pspSc(0, &mutex->thid) == 0) {
         mutex->lockCount = prevCount;
-        // ThreadManForUser_BEED3A47
+        // _sceKernelUnlockLwMutex
         return _sceKernelUnlockLwMutex(mutex, count);
     }
 
@@ -209,9 +209,9 @@ s32 sceKernelQueryLwMutexLockCount(SceLwMutex *mutex)
     return mutex->lockCount;
 }
 
-// Kernel_Library_C1734599
+// sceKernelReferLwMutexStatus
 s32 sceKernelReferLwMutexStatus(SceLwMutex *mutex, SceKernelLwMutexInfo *info)
 {
-    // ThreadManForUser_4C145944
+    // sceKernelReferLwMutexStatusByID
     return sceKernelReferLwMutexStatusByID(mutex->id, info);
 }
