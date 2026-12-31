@@ -39,6 +39,7 @@ SCE_SDK_VERSION(SDK_VERSION);
 /* Kernel imports not declared in the public uOFW headers. */
 extern SceUID sceKernelCreateMbx(const char *name, u32 attr, void *option);
 extern int sceKernelSendMbx(SceUID mbxId, void *msg);
+extern s32 ThreadManForKernel_B736E9FF(SceUID uid);
 extern int sceKernelPollMbx(SceUID mbxId, void **pmsg);
 extern int sceKernelCancelReceiveMbx(SceUID mbxId, int *pnum);
 extern int sceKernelReceiveMbx(SceUID mbxId, void **pmsg, SceUInt *timeout);
@@ -484,7 +485,8 @@ out:
 static void sub_9fc(void *iface);
 static void sub_b08(void *iface);
 static void sub_3fb4(void *iface);
-static s32 sub_be4(void *iface);
+static s32 sub_8bd4(void *ctx);
+static s32 sub_be4(void *iface, s32 cmd, void *arg, void *arg4);
 
 /*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
@@ -7853,7 +7855,294 @@ static s32 sub_1625c(void *hwDev, s32 a, s32 b, s32 c, s32 d)
     }
     sceKernelCpuResumeIntr(intr);
 }
-/* 0x0be4 */ static s32 sub_be4(void *iface)  { (void)iface; return 0; }
+/*
+ * SEG1 (.data/.bss) module flag at segment-relative offset 0xB0.  The 6.60
+ * image references this global from exactly one instruction - the read below
+ * in sub_be4 - and never writes it or takes its address anywhere in wlan.prx,
+ * so it is cleared by the loader (.bss) and only ever set from outside this
+ * module.  When set, it arms the "activity overrun" error path of the ioctl
+ * dispatcher.
+ */
+u32 g_wlanIoctlErrorArm;
+
+/* Signal-quality lookup copied to the stack by the RSSI ioctl (cmd 57). */
+static const u8 g_wlanSignalTbl[5] = { 5, 0, 8, 0, 0xC0 };
+
+/* 0x8bd4: release the worker waiting on the context's packet-pool VPL. */
+/* 0x8bd4 */ __attribute__((noipa)) static s32 sub_8bd4(void *ctx)
+{
+    return ThreadManForKernel_B736E9FF(*(SceUID *)((u8 *)ctx + 0x17C));
+}
+
+/*
+ * 0x0be4: ioctl dispatcher installed as the interface's control handler
+ * (ctx+0x19C).  Maps an ioctl command - together with the status bits cached
+ * in the device-context flag word - into a worker-mailbox message, or reports
+ * the failure through the interface error callback.  Several commands decode a
+ * status value back into the caller's argument block before replying, and the
+ * RSSI command (57) averages the per-station signal list in place.
+ */
+/* 0x0be4 */ static s32 sub_be4(void *iface, s32 cmd, void *arg, void *arg4)
+{
+    WlanContext *ctx = (WlanContext *)sceNetIfhandle_driver_D5AD6DEA(iface);
+    s32 *msg;
+    u32 stat;
+    s32 type = cmd;
+    s32 err = 0;
+    s32 saved;
+    s32 cbMode;
+    u32 cbArg;
+    void *msgArg = arg;
+
+    if (*(u32 *)((u8 *)ctx + 0x1D4) > 0x1FFFF && (g_wlanIoctlErrorArm & 1))
+        goto err_suspend;
+
+    msg = (s32 *)wlanAllocateBuf(ctx, 36);
+    stat = *(u32 *)ctx;
+    if ((stat & 0x200) == 0) {
+        err = 0x80410D0E;
+        goto err_check;
+    }
+
+    switch (cmd) {
+    case 2:  type = 7;    goto build;
+    case 3:  type = 8;    goto build;
+    case 6:  type = 11;   goto build;
+    case 7:  type = 12;   goto build;
+    case 51: type = 259;  goto build;
+    case 66: type = 269;  goto build;
+    case 67: type = 270;  goto build;
+    case 69: type = 1280; goto build;
+    case 70: type = 1281; goto build;
+
+    case 50:
+        err = 0x80410D02;
+        if (stat & 4) goto err_report;
+        err = 0x80410D01;
+        if (stat & 1) goto err_report;
+        err = 0x80410D01;
+        type = 258;
+        if ((stat & 8) == 0) { *(s32 *)((u8 *)msg + 8) = type; goto build_notype; }
+        goto err_report;
+
+    case 52:
+        type = 2;
+        if ((stat & 2) == 0) goto build;
+        *(s32 *)((u8 *)arg + 28) = -2;
+        err = 0x80410D03;
+        goto err_report;
+
+    case 54:
+        type = 3;
+        goto c53;
+    case 53:
+        type = 5;
+    c53:
+        {
+            s32 *sub;
+            s32 v;
+
+            if (stat & 2) { err = 0x80410D03; v = -2; goto c53_store; }
+            err = 0x80410D02;
+            if (stat & 4) { v = -3; goto c53_store; }
+            err = 0x80410D01;
+            if (stat & 1) { v = -4; goto c53_store; }
+            err = 0x80410D01;
+            if (stat & 8) { v = -5; goto c53_store; }
+            sub = *(s32 **)((u8 *)arg + 16);
+            if (*(s32 *)((u8 *)sub + 40) == 1) {
+                err = 0x80410D04;
+                v = -101;
+                if ((*(u16 *)((u8 *)sub + 62) & 3) != (u32)*(s32 *)((u8 *)sub + 40))
+                    goto c53_store;
+                *(s32 *)((u8 *)msg + 8) = type;
+                goto build_notype;
+            }
+            v = -201;
+            err = 0x80410D04;
+            if ((*(u16 *)((u8 *)sub + 62) & 3) == 2) goto build;
+        c53_store:
+            *(s32 *)((u8 *)arg + 20) = v;
+            goto err_report;
+        }
+
+    case 55:
+        type = 268;
+        err = ((*(u32 *)ctx & 9) == 0) ? 0x80410D06 : 0;
+        goto err_check;
+
+    case 56:
+        {
+            u32 cs = *(u32 *)ctx;
+
+            type = (stat & 0x800) ? 769 : 4;
+            err = 0x80410D06;
+            if ((cs & 9) == 0) goto err_report;
+            if (cs & 2) {
+                err = 0x80410D03;
+                *(s32 *)((u8 *)arg + 16) = -2;
+                goto err_report;
+            }
+            if ((cs & 4) == 0) { *(s32 *)((u8 *)msg + 8) = type; goto build_notype; }
+            err = 0x80410D02;
+            *(s32 *)((u8 *)arg + 16) = -3;
+            goto err_report;
+        }
+
+    case 57:
+        {
+            u8 tbl[5];
+            s32 count, sum, avg;
+            void *head, *node;
+
+            __builtin_memcpy(tbl, g_wlanSignalTbl, sizeof(tbl));
+            *(u8 *)((u8 *)arg + 16) = *(u8 *)((u8 *)ctx + 179);
+            *(u8 *)((u8 *)arg + 17) = tbl[*(u32 *)((u8 *)ctx + 172)];
+
+            head = *(void **)((u8 *)ctx + 344);
+            count = 0;
+            sum = 0;
+            for (node = *(void **)((u8 *)head + 4); node != head;
+                 node = *(void **)((u8 *)node + 4)) {
+                if (*(u16 *)((u8 *)node + 0) & 1) {
+                    count = (s16)(count + 1);
+                    sum = (s16)(sum + *(u16 *)((u8 *)node + 2));
+                }
+            }
+            avg = (count > 0) ? (s16)(sum / count) : 0;
+            *(u16 *)((u8 *)arg + 18) = (u16)avg;
+            *(u16 *)((u8 *)arg + 20) = *(u16 *)((u8 *)ctx + 350);
+            if (avg > 0 && avg < 40)
+                *(u8 *)((u8 *)arg + 22) = (u8)(avg * 100 / 40);
+            goto report3;
+        }
+
+    case 58:
+        {
+            s32 v;
+
+            if (stat & 2) v = 2;
+            else if (stat & 4) v = 3;
+            else if (stat & 9) v = 5;
+            else if (stat & 0x400) v = 4;
+            else v = 1;
+            *(s32 *)((u8 *)arg + 16) = v;
+            goto report3;
+        }
+
+    case 62:
+        {
+            u32 sub = *(u32 *)((u8 *)arg + 16);
+
+            if (sub >= 13) goto inval;
+            msgArg = *(void **)arg4;
+            switch (sub) {
+            case 1:  type = 257;  break;
+            case 2:  type = 272;  break;
+            case 3:  type = 514;  break;
+            case 5:  type = 533;  break;
+            case 6:  type = 531;  break;
+            case 7:  type = 529;  break;
+            case 8:  type = 516;  break;
+            case 10: type = 1024; break;
+            case 11: type = 561;  break;
+            case 12: type = 563;  break;
+            default: goto inval;
+            }
+            goto build;
+        }
+
+    case 63:
+        {
+            u32 sub = *(u32 *)((u8 *)arg + 16);
+
+            if (sub >= 13) goto inval;
+            msgArg = *(void **)arg4;
+            switch (sub) {
+            case 2:  type = 273; break;
+            case 3:  type = 513; break;
+            case 5:  type = 532; break;
+            case 6:  type = 530; break;
+            case 7:  type = 528; break;
+            case 8:  type = 515; break;
+            case 9:  type = 544; break;
+            case 11: type = 560; break;
+            case 12: type = 562; break;
+            default: goto inval;
+            }
+            goto build;
+        }
+
+    case 64:
+        err = 0x80410D01;
+        if (stat & 1) goto err_report;
+        err = 0x80410D01;
+        type = 266;
+        if ((stat & 8) == 0) { *(s32 *)((u8 *)msg + 8) = type; goto build_notype; }
+        goto err_report;
+
+    case 68:
+        err = 0x80410D01;
+        if (stat & 1) goto err_report;
+        if (stat & 8) { type = 768; goto build; }
+        *(s32 *)((u8 *)msg + 8) = type;
+        goto build_notype;
+
+    case 71:
+        err = 0x80410D01;
+        if (stat & 1) goto err_report;
+        err = 0x80410D01;
+        type = 271;
+        if ((stat & 8) == 0) goto build;
+        goto err_report;
+
+    case 0:
+    case 1:
+    default:
+    inval:
+        err = 0x80410D05;
+        goto err_report;
+    }
+
+build:
+    *(s32 *)((u8 *)msg + 8) = type;
+build_notype:
+    *(void **)((u8 *)msg + 16) = msgArg;
+    *(s32 *)((u8 *)msg + 24) = 0;
+    *(s32 *)((u8 *)msg + 28) = ((s32 *)arg4)[0];
+    *(s32 *)((u8 *)msg + 32) = ((s32 *)arg4)[1];
+    return sceKernelSendMbx(ctx->mbx, msg);
+
+err_check:
+    if (err == 0) {
+        *(s32 *)((u8 *)msg + 8) = type;
+        goto build_notype;
+    }
+err_report:
+    sub_8bd4(ctx);
+    saved = sceKernelCpuSuspendIntr();
+    cbMode = 4;
+    cbArg = (u32)err;
+    goto do_resume;
+
+report3:
+    sub_8bd4(ctx);
+    saved = sceKernelCpuSuspendIntr();
+    cbMode = 3;
+    cbArg = 0;
+    goto do_resume;
+
+err_suspend:
+    saved = sceKernelCpuSuspendIntr();
+    cbMode = 4;
+    cbArg = 0x80410D0C;
+
+do_resume:
+    if (*(u32 *)((u8 *)ctx + 392) != 0)
+        sceNetIfhandle_driver_F94BAF52(iface, cbMode, cbArg);
+    sceKernelCpuResumeIntr(saved);
+    return err;
+}
 
 /*
  * Low-level WLAN HAL device-object constructor (retail 0x8bf0). Allocates and
