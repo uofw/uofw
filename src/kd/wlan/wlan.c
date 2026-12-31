@@ -3259,6 +3259,122 @@ s32 sceWlanDrv_driver_325F7172(u32 count, u32 base)
     return 0;
 }
 
+/* ------------------------------------------------------------------------- */
+/* Device re-initialisation support: interrupt handlers, init-ready wait and  */
+/* the full device power-down. Reached (and address-taken) only from          */
+/* wlanHwReinit; kept non-static as WIP until that root is reversed.          */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * Top-level WLAN interrupt handler (retail 0xb56c). Registered on intr 8 by
+ * wlanHwReinit with the device object as its argument. Under an interrupt
+ * lock it peeks the controller's shared status word (a pointer kept at
+ * hwDev+0x30): if its "sub-handler busy" bit (4) is clear it dispatches the
+ * registered sub-interrupt handler, then always reports the interrupt as
+ * handled (-1).
+ */
+int wlanHwIntrHandler(int intrNum, void *hwDev, int arg)
+{
+    u8 *d = hwDev;
+    int flags = sceKernelCpuSuspendIntr();
+
+    if ((*(volatile u16 *)*(void **)(d + 0x30) & 4) == 0)
+        sceKernelCallSubIntrHandler(intrNum, 0, intrNum, arg);
+
+    sceKernelCpuResumeIntr(flags);
+    return -1;
+}
+
+/*
+ * WLAN sub-interrupt handler (retail 0xb5f0). Reads the controller status
+ * register, acknowledges by setting control bit 0x800, then wakes the device
+ * event flag (hwDev+0x10) per pending cause: command-complete (status 0x1000)
+ * -> bit 2; data ready (0x2000) -> bit 1, or bit 8 when the device advertises
+ * the fast-path (flags2 bit 0) and both status bits 0x2 and 0x8 are set;
+ * error/fault (0x4000) -> bit 4. Reports the interrupt as handled (-1).
+ */
+int wlanHwSubIntrHandler(int unused, void *hwDev)
+{
+    u8 *d = hwDev;
+    vu32 *statReg = *(vu32 **)(d + 0x20);
+    vu32 *ctrlReg = *(vu32 **)(d + 0x24);
+    u32 st;
+    int flags;
+
+    (void)unused;
+    flags = sceKernelCpuSuspendIntr();
+    st = *statReg;
+    *ctrlReg = *ctrlReg | 0x800;
+
+    if (st & 0x1000)
+        sceKernelSetEventFlag(*(SceUID *)(d + 0x10), 2);
+    if (st & 0x2000) {
+        if ((*(u32 *)(d + 8) & 1) && (st & 0xa) == 0xa)
+            sceKernelSetEventFlag(*(SceUID *)(d + 0x10), 8);
+        else
+            sceKernelSetEventFlag(*(SceUID *)(d + 0x10), 1);
+    }
+    if (st & 0x4000)
+        sceKernelSetEventFlag(*(SceUID *)(d + 0x10), 4);
+
+    sceKernelCpuResumeIntr(flags);
+    return -1;
+}
+
+/*
+ * Wait for the controller to finish its power-on self-init (retail 0xb408).
+ * Polls the one-byte MMIO status until it reports ready (0x80); a status read
+ * error returns -3, a hard-fault code (0xC0) returns -1 and a soft-fault code
+ * (0xC1) returns -2. On ready, reads back config register 36 to confirm the
+ * link is alive: returns 0 on success, -3 if that read fails.
+ */
+s32 wlanHwWaitInitReady(void *hwDev)
+{
+    u8 *d = hwDev;
+    WlanHwXfer *x = (WlanHwXfer *)(d + 0x0C);
+    u8 buf;
+    s32 r;
+
+    for (;;) {
+        if (wlanMmioReadStatus(x, &buf) < 0)
+            return -3;
+        if (buf == 0x80)
+            break;
+        if (buf == 0xC0)
+            return -1;
+        if (buf == 0xC1)
+            return -2;
+    }
+
+    buf = 0;
+    r = wlanHwRegRead(d, 36, &buf);
+    return (r == 0) ? 0 : -3;
+}
+
+/*
+ * Full device power-down (retail 0x9430). Stops the receive thread, gates the
+ * MSIF/WLAN clock domain off (mirror of wlanHwMsifPowerOff), then, if the chip
+ * is still powered (flags bit 0), cuts WLAN power at the syscon and clears the
+ * power flag. Returns 0.
+ */
+s32 wlanHwPowerDown(void *hwDev)
+{
+    wlanHwStopRxThread(hwDev);
+    sceSysregMsifResetEnable(1);
+    sceSysregMsifIoDisable(1);
+    sceSysregMsifClkDisable(1);
+    sceSysregMsifBusClockDisable(1);
+    sceSysregMsifClkSelect(1, 0);
+    sceSysregMsifDelaySelect(1, 4);
+    sceSysregMsifResetDisable(1);
+
+    if (*(u32 *)hwDev & 1) {
+        sceSysconCtrlWlanPower(0);
+        *(u32 *)hwDev &= ~1u;
+    }
+    return 0;
+}
+
 /* ========================================================================= */
 /* WIP weak stubs - TEMPORARY, NOT FOR COMMIT.                               */
 /* These let the module link so each reversed function can be funcdiff'd      */
