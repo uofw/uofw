@@ -807,6 +807,87 @@ static s32 wlanHwSendCmd(WlanHwXfer *x, const u32 *data)
 }
 
 /*
+ * Issue a 0x7001 read command to the chip and latch the one-byte response into
+ * *pByte (retail 0x988c). Shares wlanHwSendCmd's controller handshake, but reads
+ * two words from the data FIFO (only the first word's low byte is returned) and
+ * wraps the whole exchange in a bounded retry: a controller-busy status (0x200)
+ * re-issues the command unconditionally, while an error status (0x100) or a
+ * completion-wait timeout re-issues up to six times before giving up. Returns 0
+ * on success, -1 on a controller timeout, error, or exhausted retries.
+ */
+s32 sub_988c(WlanHwXfer *x, u8 *pByte)
+{
+    u8 result = 0;
+    s32 ret = 0;
+    s32 retry = 0;
+    u32 status;
+    u32 out;
+    SceUInt t;
+    s32 i;
+
+    *pByte = 0;
+
+reissue:
+    *x->ctrlReg |= 0xA00;
+    pspSync();
+    for (i = 0; (*x->ctrlReg & 0x200) != 0; ) {
+        sceKernelDelayThread(10000);
+        if (++i >= 100)
+            break;
+    }
+    if (i == 100) {
+        ret = -1;
+        goto done;
+    }
+
+    *x->ctrlReg &= ~0x100u;
+    pspSync();
+    *x->cmdReg = 0x7001;
+    pspSync();
+
+    if ((*x->statReg & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &out, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    result = (u8)*x->dataReg;
+
+    if ((*x->statReg & 0x4000) == 0) {
+        t = 1000;
+        sceKernelWaitEventFlag(x->evFlag, 4, SCE_KERNEL_EW_OR, &out, &t);
+        sceKernelClearEventFlag(x->evFlag, ~4u);
+    }
+    (void)*x->dataReg;
+
+    status = *x->statReg;
+    if ((status & 0x1000) == 0) {
+        s32 wr;
+        t = 1000;
+        wr = sceKernelWaitEventFlag(x->evFlag, 2, SCE_KERNEL_EW_OR, &out, &t);
+        sceKernelClearEventFlag(x->evFlag, ~2u);
+        if (wr == (s32)SCE_ERROR_KERNEL_WAIT_TIMEOUT)
+            goto retry;
+        status = *x->statReg;
+    }
+
+    if (status & 0x200)
+        goto reissue;
+    if ((status & 0x100) == 0)
+        goto done;
+
+retry:
+    if (retry < 6) {
+        retry++;
+        goto reissue;
+    }
+    ret = -1;
+
+done:
+    *pByte = result;
+    return ret;
+}
+
+/*
  * Wait on the controller IRQ event flag for a receive-path status transition
  * (retail 0xafc4). Returns 0 at once when the status register already shows the
  * ready pattern (bits 1 and 3 set); otherwise waits up to `ms` milliseconds for
