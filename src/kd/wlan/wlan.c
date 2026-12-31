@@ -974,6 +974,39 @@ s32 sub_bb94(void *hwDev, u32 addrA, u32 addrB, u32 ctrl, s32 chCfg, s32 len)
 }
 
 /*
+ * Dispatch a DMA transfer between a memory buffer and the device data port
+ * (retail 0x94c0). `dir` selects the direction: 0 writes the buffer back from
+ * the data cache and programs a transfer out of memory, 1 programs a transfer
+ * into memory; both require an 8-byte-aligned length and anything else returns
+ * -1. The device endpoint is the data-port address cached at hwDev+0x1C, and
+ * the control/config words are fixed per direction. sub_bb94 sets the transfer
+ * up, then it is enqueued. Returns 0 on success, -1 on any failure.
+ */
+s32 sub_94c0(void *hwDev, s32 dir, u32 memAddr, s32 len)
+{
+    sceKernelDmaOperation *op = *(sceKernelDmaOperation **)((u8 *)hwDev + 0xE8);
+    s32 r;
+
+    if ((u32)dir < 2 && (len & 7) != 0)
+        return -1;
+
+    if (dir == 0) {
+        u32 port = *(u32 *)((u8 *)hwDev + 0x1C);
+        sceKernelDcacheWritebackRange((const void *)memAddr, len);
+        r = sub_bb94(hwDev, memAddr, port, 0x4481000, 0x100c901, len);
+    } else if (dir == 1) {
+        u32 port = *(u32 *)((u8 *)hwDev + 0x1C);
+        r = sub_bb94(hwDev, port, memAddr, 0x8488000, 0x100d009, len);
+    } else {
+        return -1;
+    }
+
+    if (r < 0)
+        return -1;
+    return (sceKernelDmaOpEnQueue(op) < 0) ? -1 : 0;
+}
+
+/*
  * Synchronise the device DMA operation (retail 0xaf30). When `poll` is set it
  * first issues a non-blocking sync (sceKernelDmaOpSync(op, 0, 0)); a result of
  * 0 or more, or any error other than -1, is returned directly, and only the
