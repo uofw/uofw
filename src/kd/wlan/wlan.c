@@ -4111,7 +4111,7 @@ static void sub_156d0(void *hwDev);
 static void sub_15cd8(void *hwDev);
 static void sub_1582c(void *hwDev);
 static s32 sub_168ec(void *hwDev);
-static void sub_cf00(void *hwDev);
+s32 sub_cf00(void *hwDev);
 s32 sub_8f80(void *hwDev, s32 mode);
 
 /* ========================================================================= */
@@ -5653,8 +5653,6 @@ static void sub_1582c(void *hwDevp)
         sceKernelNotifyCallback(*(s32 *)((u8 *)ctx + 0x1CC), 2);
     *(s32 *)(chip + 0x70) = 1;
 }
-/* 0xcf00: chip-fault handler (event bit 0x10). */
-__attribute__((noipa)) static void sub_cf00(void *hwDev) { (void)hwDev; }
 
 /*
  * Chip-event notification handlers (retail 0xd000-0xe000 and 0x11000-0x13000).
@@ -6543,6 +6541,141 @@ s32 sub_11f90(void *hwDev, const u8 *ev)
     *(void **)((u8 *)msg + 24) = buf;
     memcpy(buf, ev + 14, len);
     sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+/* Default (empty-slot) event handler (retail 0xd0ac): ignores the event and
+ * returns 0. Every NULL entry in the dispatch tables falls through to it. */
+__attribute__((noipa)) static s32 sub_d0ac(void *hwDev, const u8 *ev)
+{
+    (void)hwDev;
+    (void)ev;
+    return 0;
+}
+
+/*
+ * Command-engine transaction wrapper (retail 0xb120): take the command-engine
+ * semaphore, run a type-2 transaction for command `cmd` into `out`, byte-swap
+ * the 16-bit result the chip returns big-endian, release the semaphore and
+ * return the transaction status. sub_bc8c (the raw transaction) is a WIP stub
+ * of the command subsystem.
+ */
+__attribute__((noipa)) static s32 sub_bc8c(void *port, s32 cmd, s32 kind, u16 *out);
+
+__attribute__((noipa)) static s32 sub_b120(void *hwDev, s32 cmd, u16 *out)
+{
+    s32 status;
+
+    *out = 0;
+    sceKernelWaitSema(*(SceUID *)((u8 *)hwDev + 12), 1, NULL);
+    status = sub_bc8c((u8 *)hwDev + 12, cmd, 2, out);
+    *out = __builtin_bswap16(*out);
+    sceKernelSignalSema(*(SceUID *)((u8 *)hwDev + 12), 1);
+    return status;
+}
+
+/*
+ * Chip-event dispatch tables (retail module data 0x19080 and 0x191c0). Table 1
+ * is indexed by (event code - 0x8000) for codes 0x8000..0x804f; table 2 by
+ * (event code - 0x8079) for codes 0x8079..0x807d. Empty slots are NULL and
+ * fall through to sub_d0ac.
+ */
+typedef s32 (*WlanEventHandler)(void *hwDev, const u8 *ev);
+
+static const WlanEventHandler g_wlanEventTable1[80] = {
+    [3]  = sub_11944, [5]  = sub_119e0, [6]  = sub_11b7c, [16] = sub_de20,
+    [17] = sub_11e90, [18] = sub_11c48, [19] = sub_11ae4, [22] = sub_11f90,
+    [25] = sub_12108, [26] = sub_121d0, [27] = sub_12298, [28] = sub_e1ec,
+    [29] = sub_124c8, [30] = sub_d0b4,  [31] = sub_11a60, [32] = sub_123dc,
+    [33] = sub_e40c,  [34] = sub_dfa8,  [36] = sub_11f10, [37] = sub_11c48,
+    [38] = sub_11cc8, [40] = sub_12078, [42] = sub_e8c0,  [43] = sub_11ddc,
+    [44] = sub_11d48, [47] = sub_128ac, [48] = sub_1293c, [50] = sub_12804,
+    [52] = sub_129cc, [53] = sub_12a84, [64] = sub_12344, [65] = sub_ebf4,
+    [66] = sub_12744, [67] = sub_126ac, [71] = sub_1261c, [73] = sub_12584,
+};
+
+static const WlanEventHandler g_wlanEventTable2[5] = {
+    sub_12b54, sub_12be4, sub_12c74, sub_12d04, sub_12d94,
+};
+
+/*
+ * 0xcf00: chip-event dispatcher. Runs a 74-byte "read event" command through
+ * the command engine, then decodes the returned event packet and routes it to
+ * the matching handler in one of the two dispatch tables (or sub_d0ac for an
+ * empty slot). On a command-engine failure it posts an error notification
+ * (0x80000001) to the control mailbox. The command-engine semaphore at the
+ * head of the receive buffer is always released before returning.
+ */
+s32 sub_cf00(void *hwDev)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    void *buf = *(void **)((u8 *)chip + 0x40);
+    WlanEventHandler h;
+    u16 len;
+    s32 ret;
+
+    ret = sub_b120(hwDev, 74, &len);
+    if (ret < 0) {
+        WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+
+        if (sceKernelPollSema(*(SceUID *)buf, 1) != 0) {
+            void *msg = wlanAllocateBuf(ctx, 188);
+
+            memset(msg, 0, 188);
+            *(u32 *)((u8 *)msg + 8)  = 0x80000001;
+            *(s32 *)((u8 *)msg + 12) = -1;
+            sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+        } else {
+            wlanPostEvent(ctx, (s32)0x80000001);
+        }
+    } else if (len < 4) {
+        ret = -1;
+    } else {
+        u8 *rec = (u8 *)buf + 4;
+        u32 code;
+
+        if (len >= 3073)
+            len = 3072;
+        memset(rec, 0, 3072);
+        if (sub_f33c(hwDev, rec, len) != 0) {
+            ret = 0;
+        } else {
+            code = ((u32)*(u16 *)rec - 0x8000) & 0xFFFF;
+            if (code < 80) {
+                h = g_wlanEventTable1[code];
+            } else {
+                u32 idx = (code - 121) & 0xFFFF;
+
+                if (idx >= 5) {
+                    ret = 0;
+                    goto release;
+                }
+                h = g_wlanEventTable2[idx];
+            }
+            if (h != NULL)
+                h(hwDev, rec);
+            else
+                sub_d0ac(hwDev, rec);
+            ret = 0;
+        }
+    }
+
+release:
+    {
+        void *c = *(void **)((u8 *)hwDev + 0xB8);
+        void *b = *(void **)((u8 *)c + 0x40);
+
+        sceKernelSignalSema(*(SceUID *)b, 1);
+    }
+    return ret;
+}
+
+__attribute__((noipa)) static s32 sub_bc8c(void *port, s32 cmd, s32 kind, u16 *out)
+{
+    (void)port;
+    (void)cmd;
+    (void)kind;
+    (void)out;
     return 0;
 }
 
