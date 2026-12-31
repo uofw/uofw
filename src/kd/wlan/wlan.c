@@ -6303,6 +6303,50 @@ __attribute__((noipa)) static s32 sub_160c8(u32 key)
     return -1;
 }
 
+/*
+ * 0xde20: posts a BSS/scan-table update (type 17 when the reported count is at
+ * or above the stored capacity, 18 otherwise). On a valid report it refreshes
+ * the device-side record array: it clears 32 six-byte slots at dev+0x84 and
+ * refills the first "count" of them from the event, then stores the new count
+ * at dev+0x80.
+ */
+s32 sub_de20(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *dev = *(void **)((u8 *)hwDev + 0xB8);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 count;
+    int i;
+
+    memset(msg, 0, 188);
+    if ((((u32)ev[9] << 8) | ev[8]) != 0) {
+        count = ((u32)ev[11] << 8) | ev[10];
+        if (count < *(u32 *)((u8 *)dev + 0x80))
+            *(u32 *)((u8 *)msg + 8) = 18;
+        else
+            *(u32 *)((u8 *)msg + 8) = 17;
+        if ((((u32)ev[7] << 8) | ev[6]) != 0) {
+            *(s32 *)((u8 *)msg + 12) = -1;
+        } else {
+            memset((u8 *)dev + 132, 0, 32 * 6);
+            count = ((u32)ev[11] << 8) | ev[10];
+            if (count != 0) {
+                u32 off = 0;
+                for (i = 0; (u32)i < count; i++) {
+                    __builtin_memcpy((u8 *)dev + off + 132, ev + off + 12, 4);
+                    *((u8 *)dev + off + 136) = ev[off + 16];
+                    *((u8 *)dev + off + 137) = ev[off + 17];
+                    off += 6;
+                }
+            }
+            *(u32 *)((u8 *)dev + 0x80) = ((u32)ev[11] << 8) | ev[10];
+            *(s32 *)((u8 *)msg + 12) = 0;
+        }
+    }
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
 s32 sub_11f90(void *hwDev, const u8 *ev)
 {
     WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
