@@ -4110,7 +4110,7 @@ static s32 sub_13770(void *hwDev, void *buf, s32 len);
 static void sub_156d0(void *hwDev);
 static void sub_15cd8(void *hwDev);
 static void sub_1582c(void *hwDev);
-static void sub_168ec(void *hwDev);
+static s32 sub_168ec(void *hwDev);
 static void sub_cf00(void *hwDev);
 s32 sub_8f80(void *hwDev, s32 mode);
 
@@ -5353,13 +5353,6 @@ static s32 sub_136b0(void *hwDev, void *frame, void *arg)
 /* chip-engine subtree callees (forward-declared above), still to be reversed.  */
 /* noipa keeps the stub opaque so callers emit their full code for funcdiff.     */
 
-/* 0x16288: chip command/handshake helper (returns <0 on error). */
-__attribute__((noipa)) static s32 sub_16288(void *hwDev)
-{
-    (void)hwDev;
-    return 0;
-}
-
 /*
  * Fetch the next pending chip event byte (retail 0x16784). Polls in a loop:
  * wait for the controller (sub_afc4 when hwDev+8 bit0 is set, else sub_b06c,
@@ -5660,8 +5653,6 @@ static void sub_1582c(void *hwDevp)
         sceKernelNotifyCallback(*(s32 *)((u8 *)ctx + 0x1CC), 2);
     *(s32 *)(chip + 0x70) = 1;
 }
-/* 0x168ec: reset-request handler. */
-__attribute__((noipa)) static void sub_168ec(void *hwDev) { (void)hwDev; }
 /* 0xcf00: chip-fault handler (event bit 0x10). */
 __attribute__((noipa)) static void sub_cf00(void *hwDev) { (void)hwDev; }
 
@@ -5962,7 +5953,7 @@ void wlanForceOpComplete(void *hwDev)
  * the ready-byte timeout return -1 WITHOUT releasing the semaphore, matching
  * retail.
  */
-s32 wlanUploadFirmware(void *hwDev)
+__attribute__((noipa)) static s32 sub_16288(void *hwDev)
 {
     WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
     void *dev = *(void **)((u8 *)hwDev + 0xB8);
@@ -6188,7 +6179,7 @@ err_free:
  * channel-quality bookkeeping over the per-channel table at *(hwDev+0x588).
  * Always returns 0.
  */
-s32 wlanHandleChipState(void *hwDev)
+__attribute__((noipa)) static s32 sub_168ec(void *hwDev)
 {
     WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
     void *dev = *(void **)((u8 *)hwDev + 0xB8);
