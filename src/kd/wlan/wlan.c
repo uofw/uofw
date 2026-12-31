@@ -49,7 +49,9 @@ extern int sceKernelCancelSema(SceUID semaId, int newCount, int *numWaitThreads)
  * sceNetIfhandle_driver imports (external library, no uOFW module yet; linked
  * against a local stub). Named by NID. 54D1AEA1/C9344A59 unregister the WLAN
  * network interface (sceWlanDevDetach); 16042084/C6D14282/AE81C0CB register,
- * bind and publish it (sceWlanDevAttach).
+ * bind and publish it (sceWlanDevAttach). D5AD6DEA returns the device context
+ * bound to an interface; F94BAF52/FD8585E1 are invoked from the interface
+ * operation handlers.
  */
 extern s32 sceNetIfhandle_driver_54D1AEA1(void *iface);
 extern s32 sceNetIfhandle_driver_C9344A59(void *iface);
@@ -57,6 +59,9 @@ extern s32 sceNetIfhandle_driver_16042084(void *iface);
 extern s32 sceNetIfhandle_driver_C6D14282(void *iface, void *ctx);
 extern s32 sceNetIfhandle_driver_AE81C0CB(void *iface, void *macAddr,
                                           const char *name, u32 arg);
+extern void *sceNetIfhandle_driver_D5AD6DEA(void *iface);
+extern s32 sceNetIfhandle_driver_F94BAF52(void *arg, s32 a, u32 b);
+extern s32 sceNetIfhandle_driver_FD8585E1(s32 a, s32 b);
 
 /*
  * uOFW note: value taken from the 6.60 disassembly; no published SCE name.
@@ -446,8 +451,8 @@ out:
 }
 
 /* Network-interface operation handlers installed by sceWlanDevAttach (WIP). */
-static s32 sub_9fc(void *iface);
-static s32 sub_b08(void *iface);
+static void sub_9fc(void *iface);
+static void sub_b08(void *iface);
 static s32 sub_3fb4(void *iface);
 static s32 sub_be4(void *iface);
 
@@ -4940,8 +4945,79 @@ __attribute__((noipa)) static s32 sub_1625c(void *hwDev, s32 a, s32 b, s32 c, s3
     return 0;
 }
 /* netif operation handlers installed by sceWlanDevAttach at ctx+0x190..0x19C. */
-/* 0x09fc */ static s32 sub_9fc(void *iface)  { (void)iface; return 0; }
-/* 0x0b08 */ static s32 sub_b08(void *iface)  { (void)iface; return 0; }
+/*
+ * Interface "up"/link-notify operation handler (installed at ctx+0x190).
+ *
+ * Fetches the device context bound to the interface. When the link-busy flag
+ * (flags bit 0x80) is clear, a 36-byte "link up" message (command 0x8000000a)
+ * is queued to the worker mailbox; if no buffer is available the interface is
+ * flagged (F94BAF52, code 0x80410d12) under interrupts-disabled instead. When
+ * the busy flag is set, the interface slot is poked (F94BAF52, selector 1) and
+ * the message is skipped. Either non-failure path then kicks a debug hook
+ * (FD8585E1) when developer switch 20 is set.
+ */
+/* 0x09fc */ static void sub_9fc(void *iface)
+{
+    WlanContext *ctx = sceNetIfhandle_driver_D5AD6DEA(iface);
+
+    if ((ctx->flags & 0x80) == 0) {
+        u32 *msg = wlanTryAllocateBuf(ctx, 36);
+
+        if (msg == NULL) {
+            s32 intr = sceKernelCpuSuspendIntr();
+            if (*(u32 *)((u8 *)ctx + 0x188) != 0)
+                sceNetIfhandle_driver_F94BAF52(iface, 4, 0x80410d12);
+            sceKernelCpuResumeIntr(intr);
+            return;
+        }
+
+        msg[2] = 0x8000000au;
+        msg[6] = 0;
+        sceKernelSendMbx(ctx->mbx, msg);
+    } else {
+        s32 intr = sceKernelCpuSuspendIntr();
+        if (*(u32 *)((u8 *)ctx + 0x188) != 0)
+            sceNetIfhandle_driver_F94BAF52((u8 *)ctx + 0x188, 1, 0);
+        sceKernelCpuResumeIntr(intr);
+    }
+
+    if (sceKernelDipsw(20) != 0)
+        sceNetIfhandle_driver_FD8585E1(10, 5);
+}
+
+/*
+ * Interface "down"/link-lost operation handler (installed at ctx+0x194).
+ *
+ * Mirror of sub_9fc: when the link-busy flag (flags bit 0x80) is set a 36-byte
+ * "link down" message (command 0x8000000b) is queued to the worker mailbox, or
+ * the interface is flagged (F94BAF52, code 0x80410d12) on allocation failure.
+ * When the busy flag is clear the interface slot is poked (F94BAF52,
+ * selector 2). No debug hook is invoked.
+ */
+/* 0x0b08 */ static void sub_b08(void *iface)
+{
+    WlanContext *ctx = sceNetIfhandle_driver_D5AD6DEA(iface);
+
+    if ((ctx->flags & 0x80) != 0) {
+        u32 *msg = wlanTryAllocateBuf(ctx, 36);
+
+        if (msg != NULL) {
+            msg[2] = 0x8000000bu;
+            msg[6] = 0;
+            sceKernelSendMbx(ctx->mbx, msg);
+        } else {
+            s32 intr = sceKernelCpuSuspendIntr();
+            if (*(u32 *)((u8 *)ctx + 0x188) != 0)
+                sceNetIfhandle_driver_F94BAF52(iface, 4, 0x80410d12);
+            sceKernelCpuResumeIntr(intr);
+        }
+    } else {
+        s32 intr = sceKernelCpuSuspendIntr();
+        if (*(u32 *)((u8 *)ctx + 0x188) != 0)
+            sceNetIfhandle_driver_F94BAF52((u8 *)ctx + 0x188, 2, 0);
+        sceKernelCpuResumeIntr(intr);
+    }
+}
 /* 0x3fb4 */ static s32 sub_3fb4(void *iface) { (void)iface; return 0; }
 /* 0x0be4 */ static s32 sub_be4(void *iface)  { (void)iface; return 0; }
 
