@@ -6304,6 +6304,43 @@ __attribute__((noipa)) static s32 sub_160c8(u32 key)
 }
 
 /*
+ * 0x191d4: ascending u16 thresholds searched by sub_d0b4.
+ */
+static u16 g_wlanD0b4Table[8] = { 3, 4, 5, 6, 7, 8, 9, 10 };
+
+/*
+ * 0xd0b4: maps a 16-bit event field onto a bucket index (0..7) with the
+ * threshold table above, reporting both the index at msg+0x11 and the matching
+ * threshold at msg+0x12. Retail scans the table with a two-sided comparison;
+ * the single "<=" test here selects the same bucket.
+ */
+s32 sub_d0b4(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 field;
+    int i;
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 12) = ((u32)ev[7] << 8) | ev[6];
+    if ((((u32)ev[9] << 8) | ev[8]) != 0)
+        *(u32 *)((u8 *)msg + 8) = 261;
+    else
+        *(u32 *)((u8 *)msg + 8) = 262;
+    field = ((u32)ev[11] << 8) | ev[10];
+    for (i = 0; i < 8; i++) {
+        if (field <= g_wlanD0b4Table[i])
+            break;
+    }
+    if (i >= 8)
+        i = 7;
+    *((u8 *)msg + 17) = (u8)i;
+    *(u16 *)((u8 *)msg + 18) = g_wlanD0b4Table[i];
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+/*
  * 0xde20: posts a BSS/scan-table update (type 17 when the reported count is at
  * or above the stored capacity, 18 otherwise). On a valid report it refreshes
  * the device-side record array: it clears 32 six-byte slots at dev+0x84 and
