@@ -1547,6 +1547,26 @@ s32 wlanHwReg16Write(void *hwDev, u32 reg, const u16 *pVal)
     return r;
 }
 
+/*
+ * Locked 32-bit register read (inferred name): take the controller semaphore,
+ * read the full 32-bit register `reg` into *out and release. Unlike the 8- and
+ * 16-bit variants the word is returned in the chip's native byte order with no
+ * swap and the result is not clamped. Used to poll the firmware "FUGU" ready
+ * signature during download.
+ * WIP: external linkage until the callers that use it are reversed.
+ */
+s32 wlanHwReg32Read(void *hwDev, u32 reg, u32 *out)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    s32 r;
+
+    *out = 0;
+    sceKernelWaitSema(x->sema, 1, NULL);
+    r = wlanMmioRead(x, reg, 4, (u8 *)out);
+    sceKernelSignalSema(x->sema, 1);
+    return r;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Controller bring-up helpers (command/protocol layer; names inferred).     */
 /* ------------------------------------------------------------------------- */
