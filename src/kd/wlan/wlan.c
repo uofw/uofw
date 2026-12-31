@@ -453,7 +453,7 @@ out:
 /* Network-interface operation handlers installed by sceWlanDevAttach (WIP). */
 static void sub_9fc(void *iface);
 static void sub_b08(void *iface);
-static s32 sub_3fb4(void *iface);
+static void sub_3fb4(void *iface);
 static s32 sub_be4(void *iface);
 
 /*
@@ -5018,7 +5018,27 @@ __attribute__((noipa)) static s32 sub_1625c(void *hwDev, s32 a, s32 b, s32 c, s3
         sceKernelCpuResumeIntr(intr);
     }
 }
-/* 0x3fb4 */ static s32 sub_3fb4(void *iface) { (void)iface; return 0; }
+/*
+ * Interface poll/keep-alive operation handler (installed at ctx+0x198).
+ *
+ * Under interrupts-disabled, stamps the shared fault/reset mailbox message
+ * (g_wlanFaultMsg) with command 0x8000000d and, the first time (state word
+ * bit0 clear), marks it posted and queues it to the worker mailbox. Mirrors
+ * the chip-fault reset path in wlanHwDispatch's -5 case.
+ */
+/* 0x3fb4 */ static void sub_3fb4(void *iface)
+{
+    WlanContext *ctx = sceNetIfhandle_driver_D5AD6DEA(iface);
+    s32 intr = sceKernelCpuSuspendIntr();
+    u32 state = g_wlanFaultMsg[6];
+
+    g_wlanFaultMsg[2] = 0x8000000du;
+    if ((state & 1) == 0) {
+        g_wlanFaultMsg[6] = 3;
+        sceKernelSendMbx(ctx->mbx, g_wlanFaultMsg);
+    }
+    sceKernelCpuResumeIntr(intr);
+}
 /* 0x0be4 */ static s32 sub_be4(void *iface)  { (void)iface; return 0; }
 
 /* 0x8bf0: low-level device-object constructor, result stored at ctx->hwDev. */
