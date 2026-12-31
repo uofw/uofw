@@ -19,10 +19,12 @@
 
 #include <common_imp.h>
 #include <threadman_kernel.h>
+#include <modulemgr_kernel.h>
 #include <idstorage.h>
 #include <interruptman.h>
 #include <lowio_sysreg.h>
 #include <syscon.h>
+#include <sysmem_kdebug.h>
 #include <sysmem_sysclib.h>
 #include <sysmem_sysevent.h>
 #include <sysmem_utils_kernel.h>
@@ -35,6 +37,7 @@ SCE_MODULE_INFO("sceWlan_Driver", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP
 SCE_SDK_VERSION(SDK_VERSION);
 
 /* Kernel imports not declared in the public uOFW headers. */
+extern SceUID sceKernelCreateMbx(const char *name, u32 attr, void *option);
 extern int sceKernelSendMbx(SceUID mbxId, void *msg);
 extern int sceKernelPollMbx(SceUID mbxId, void **pmsg);
 extern int sceKernelCancelReceiveMbx(SceUID mbxId, int *pnum);
@@ -216,10 +219,229 @@ s32 module_stop(SceSize args, void *argp);
 s32 module_reboot_before(SceSize args, void *argp);
 void sceWlanDevDetach(void);
 
+/*
+ * Low-level device-object constructor (retail 0x8bf0): allocates and wires up
+ * the device handle stored at ctx->hwDev. Reverse-engineering in progress; a
+ * WIP stub below stands in for it.
+ */
+static void *sub_8bf0(WlanContext *ctx);
+
+/*
+ * MAC worker-thread entry (retail 0x157c) and the Wi-Fi hardware-switch syscon
+ * callback (retail 0x29dc). Both are address-taken by the start-up path;
+ * reverse-engineering in progress, WIP stubs below.
+ */
+static s32  sub_157c(SceSize args, void *argp);
+static void sub_29dc(s32 enable, void *argp);
+
+/*
+ * Create the driver's private memory pool (retail 0x8b24): a single kernel VPL
+ * named "SceWlanDrvHeap" in partition 1. Every runtime allocation - the device
+ * context and the packet-buffer pools - is carved from it. Returns the VPL id.
+ */
+static SceUID wlanCreateHeap(SceSize size)
+{
+    return sceKernelCreateVpl("SceWlanDrvHeap", 1, 1, size, NULL);
+}
+
+/*
+ * Reset a two-word intrusive list head {head, tail} to empty (retail 0x8a00).
+ */
+static s32 wlanListInit(void *list)
+{
+    ((u32 *)list)[1] = 0;
+    ((u32 *)list)[0] = 0;
+    return 0;
+}
+
+/*
+ * Device bring-up (retail 0x610): load the default 802.11 MAC parameters into
+ * the context, construct the low-level device object (sub_8bf0) and arm the
+ * Wi-Fi hardware-switch callback. Returns 0, or -1 if the device object could
+ * not be created.
+ */
+static s32 wlanInitDevice(WlanContext *ctx)
+{
+    void *hwDev;
+
+    *(u8  *)((u8 *)ctx + 0xCC) = 4;
+    *(u32 *)((u8 *)ctx + 0xA0) = 6;
+    *(u32 *)((u8 *)ctx + 0xA8) = 2;
+    *(u16 *)((u8 *)ctx + 0xB0) = 16;
+    *(u32 *)((u8 *)ctx + 0xC0) = 99;
+    *(u16 *)((u8 *)ctx + 0xCA) = 2346;
+    *(u32 *)((u8 *)ctx + 0xC4) = 1;
+    *(u16 *)((u8 *)ctx + 0xCE) = 3;
+    *(u16 *)((u8 *)ctx + 0xD0) = 100;
+    *(u32 *)((u8 *)ctx + 0xA4) = 1;
+    *(u32 *)((u8 *)ctx + 0xAC) = 0;
+    *(u16 *)((u8 *)ctx + 0xC8) = 2346;
+    *(u16 *)((u8 *)ctx + 0xD2) = 0;
+    *(u32 *)((u8 *)ctx + 0xDC) = 0;
+
+    hwDev = sub_8bf0(ctx);
+    if (hwDev == NULL)
+        return -1;
+
+    sceSysconSetWlanSwitchCallback(sub_29dc, ctx);
+    ctx->hwDev = hwDev;
+    return 0;
+}
+
+/*
+ * Create and start the "SceWlanMac" command/worker thread (retail 0x1204). The
+ * thread id is cached at ctx+0x168 and the context pointer is handed to the new
+ * thread as its 4-byte argument. Returns 0 on success, -1 otherwise.
+ */
+static s32 wlanStartMacThread(WlanContext *ctx)
+{
+    WlanContext *argp = ctx;
+
+    *(SceUID *)((u8 *)ctx + 0x168) =
+        sceKernelCreateThread("SceWlanMac", sub_157c, 39, 3072, 0x100001, NULL);
+    if (*(SceUID *)((u8 *)ctx + 0x168) < 0)
+        return -1;
+
+    return sceKernelStartThread(*(SceUID *)((u8 *)ctx + 0x168), 4, &argp) == 0
+               ? 0 : -1;
+}
+
+/*
+ * module_start (retail 0x00b8): bring the Wi-Fi driver up.
+ *
+ * On a development unit (DIP switch 15 set) with the Deci2p WLAN debug driver
+ * resident, the hardware is owned elsewhere and we stay non-resident. Otherwise
+ * the private heap is created, the ~500-byte device context is allocated from
+ * it and zeroed, the device mutex / command mailbox / packet pools are set up,
+ * the stored region code is read from ID Storage leaf 0x45, and finally the
+ * device is brought up, the MAC worker started and the suspend/resume handler
+ * registered. Returns 0 (resident) on success, 1 (non-resident) otherwise.
+ */
 s32 module_start(SceSize args, void *argp)
 {
+    s32 oldK1 = pspShiftK1();
+    s32 ret = 0;
+    SceUID vplId;
+    WlanContext *ctx;
+    u8 *desc;
+    u8 *block;
+    u8 *slot;
+    s32 region = 0;
+    s32 i;
+    u8 idBuf[4];
+
     (void)args; (void)argp;
-    return 0;
+
+    if (sceKernelDipsw(15) != 0
+            && sceKernelSearchModuleByName("sceWlanDeci2p_Driver") >= 0) {
+        ret = 1;
+        goto out;
+    }
+
+    if (g_wlanCtx != NULL) {
+        ret = 1;
+        goto out;
+    }
+
+    vplId = wlanCreateHeap(0xE800);
+    if (vplId < 0) {
+        ret = 1;
+        goto out;
+    }
+
+    ctx = NULL;
+    if (sceKernelAllocateVpl(vplId, 504, (void **)&ctx, NULL) < 0)
+        ctx = NULL;
+    if (ctx == NULL) {
+        ret = 1;
+        goto out;
+    }
+    memset(ctx, 0, 504);
+
+    *(u32 *)((u8 *)ctx + 0x1D4) = 0x10000;
+    ctx->vpl  = vplId;
+    ctx->lock = sceKernelCreateSema("SceWlanMacIfLock", 0x101, 1, 1, NULL);
+    ctx->mbx  = sceKernelCreateMbx("SceWlanMac", 1, NULL);
+
+    wlanListInit((u8 *)ctx + 0x1B4);
+    wlanListInit((u8 *)ctx + 0x1BC);
+
+    /*
+     * Frame-buffer pool: 20 fixed-size (1540-byte) data blocks, each fronted by
+     * a 20-byte descriptor. The descriptors form a circular free list and point
+     * at their data block through descriptor+0x10.
+     */
+    desc = wlanAllocateBuf(ctx, 20 * 1540 + 400);
+    *(void **)((u8 *)ctx + 0x13C) = desc;
+    memset(desc, 0, 20 * 1540 + 400);
+
+    block = desc + 400;
+    for (i = 0; i < 20; i++) {
+        *(void **)(desc + 0x10) = block;
+        *(u32 *)(desc + 0x00)   = 0;
+        *(void **)(desc + 0x04) = desc + 20;
+        block += 1540;
+        desc += 20;
+    }
+    *(void **)((desc - 20) + 0x04) = *(void **)((u8 *)ctx + 0x13C);
+
+    *(u32 *)((u8 *)ctx + 0x134)   = 1540;
+    *(u32 *)((u8 *)ctx + 0x138)   = 20;
+    *(void **)((u8 *)ctx + 0x140) = *(void **)((u8 *)ctx + 0x13C);
+
+    *(void **)((u8 *)ctx + 0x1C4) = wlanAllocateBuf(ctx, 2362);
+
+    /* Command-slot pool: 24 eight-byte slots in a circular free list. */
+    slot = wlanAllocateBuf(ctx, 24 * 8 + 8);
+    *(void **)((u8 *)ctx + 0x154) = slot;
+    for (i = 0; i < 24; i++) {
+        *(void **)(slot + 4) = slot + 8;
+        *(u16 *)(slot + 0)   = 0;
+        *(u16 *)(slot + 2)   = 0;
+        slot += 8;
+    }
+    *(u16 *)(slot + 0)   = 0;
+    *(void **)(slot + 4) = *(void **)((u8 *)ctx + 0x154);
+    *(u16 *)(slot + 2)   = 0;
+
+    *(u32 *)((u8 *)ctx + 0x1F0) = 50;
+    *(u32 *)((u8 *)ctx + 0x1E8) = 8;
+    *(u32 *)((u8 *)ctx + 0x1EC) = 15;
+    *(u16 *)*(void **)((u8 *)ctx + 0x154) |= 2;
+    *(void **)((u8 *)ctx + 0x158) = *(void **)((u8 *)ctx + 0x154);
+
+    /*
+     * Region/calibration code from ID Storage leaf 0x45: word 0 (top nibble ->
+     * ctx+0x1D8), region byte at offset 3, and, when that is 1, the sub-region
+     * byte at offset 4. A top nibble of 0x1000 with no stored region defaults to
+     * region 1 / sub-region 2.
+     */
+    if (sceIdStorageLookup(0x45, 0, &idBuf[0], 2) < 0)
+        *(u16 *)((u8 *)ctx + 0x1D8) = 0;
+    else
+        *(u16 *)((u8 *)ctx + 0x1D8) = *(u16 *)&idBuf[0] & 0xF000;
+
+    if (sceIdStorageLookup(0x45, 3, &idBuf[2], 1) >= 0 && (region = idBuf[2]) == 1
+            && sceIdStorageLookup(0x45, 4, &idBuf[2], 1) >= 0) {
+        *((u8 *)ctx + 0x1DA) = region;
+        *((u8 *)ctx + 0x1DB) = idBuf[2];
+    } else {
+        *((u8 *)ctx + 0x1DA) = 0;
+    }
+
+    if (*(u16 *)((u8 *)ctx + 0x1D8) == 0x1000 && *((u8 *)ctx + 0x1DA) != 1) {
+        *((u8 *)ctx + 0x1DA) = 1;
+        *((u8 *)ctx + 0x1DB) = 2;
+    }
+
+    wlanInitDevice(ctx);
+    wlanStartMacThread(ctx);
+    sceKernelRegisterSysEventHandler(&g_wlanSysEvent);
+    g_wlanCtx = ctx;
+
+out:
+    pspSetK1(oldK1);
+    return ret;
 }
 
 /* Network-interface operation handlers installed by sceWlanDevAttach (WIP). */
@@ -4516,6 +4738,13 @@ __attribute__((noipa)) static s32 sub_1625c(void *hwDev, s32 a, s32 b, s32 c, s3
 /* 0x0b08 */ static s32 sub_b08(void *iface)  { (void)iface; return 0; }
 /* 0x3fb4 */ static s32 sub_3fb4(void *iface) { (void)iface; return 0; }
 /* 0x0be4 */ static s32 sub_be4(void *iface)  { (void)iface; return 0; }
+
+/* 0x8bf0: low-level device-object constructor, result stored at ctx->hwDev. */
+__attribute__((noipa)) static void *sub_8bf0(WlanContext *ctx) { (void)ctx; return NULL; }
+/* 0x157c: "SceWlanMac" command/worker thread entry. */
+__attribute__((noipa)) static s32 sub_157c(SceSize args, void *argp) { (void)args; (void)argp; return 0; }
+/* 0x29dc: Wi-Fi hardware-switch syscon callback. */
+__attribute__((noipa)) static void sub_29dc(s32 enable, void *argp) { (void)enable; (void)argp; }
 
 /* ------------------------------------------------------------------------- */
 /* Aliased exports (same code address in retail, exported under a second     */
