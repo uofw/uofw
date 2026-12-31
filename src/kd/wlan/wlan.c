@@ -4999,6 +4999,19 @@ s32 sub_155dc(void *hwDev, s32 mode)
 }
 
 /*
+ * Chip status probe (retail 0xaf00): read the MMIO status byte of the transfer
+ * block (hwDev+0x0C) and report whether it equals 0x88.
+ */
+s32 sub_af00(void *hwDev)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    u8 st = 0;
+
+    wlanMmioReadStatus(x, &st);
+    return st == 0x88;
+}
+
+/*
  * Low-level receive helper (retail 0x136b0), called by wlanChipMethodCC. If the
  * controller is busy (hwDev+8 bit 0x20) it bails. Otherwise it reads the pending
  * frame length from register 64, rounds it up to a multiple of 4 and rejects
