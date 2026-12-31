@@ -3674,6 +3674,7 @@ s32 sceWlanDrv_driver_EDD207B1(s32 index, const u8 *id)
  * pool and the count/base parameters are seeded elsewhere; while count is 0 (not
  * seeded) the generator is inert and always denies.
  */
+static u32 g_wlanChipOpStart;       /* module data +0x144: sceKernelGetSystemTimeLow() captured when the current chip operation began */
 static u32 g_gpChipTimeoutUs;       /* module data +0x148: chip op timeout (us), default 5,000,000 */
 /* module data +0x14C: latched once (under the HAL lock) the first time a scan
  * turns up a beacon whose entry flag word (+8) has bit 0 set, so the worker is
@@ -5892,6 +5893,41 @@ send:
     sub_b398(b, (s32)plen);
     sub_f228(hwDev, b, (s32)plen);
     return ret;
+}
+
+/*
+ * 0x15c14: force the current chip operation to completion and wake its waiter.
+ *
+ * The per-chip state lives at *(hwDev+0xB8). If the "done" latch (+0x74) is
+ * already set this is a no-op. Otherwise it clears the pending bit (0x200) of
+ * the request event flag (+0x38), marks the slot busy (+0x30 = 1) with a
+ * sentinel result (+0x6c = -1), and -- as long as the operation is still
+ * within its timeout window (now - g_wlanChipOpStart is below
+ * *(hwDev+0x564) * 1000 microseconds) -- polls the completion event flag
+ * (+0x34) for bit 0x400. If the chip has not signalled completion yet it
+ * kicks a control command (sub_e510 cmd 2) to prod it. Either way it finally
+ * raises the completion bit 0x400 on the request flag (+0x38) and sets the
+ * done latch (+0x74). Called from the reset/reinit path (0x168ec).
+ */
+void wlanForceOpComplete(void *hwDev)
+{
+    void *dev = *(void **)((u8 *)hwDev + 0xB8);
+
+    if (*(u32 *)((u8 *)dev + 0x74) != 0)
+        return;
+
+    sceKernelClearEventFlag(*(SceUID *)((u8 *)dev + 0x38), ~0x200u);
+    *(u32 *)((u8 *)dev + 0x30) = 1;
+    *(s32 *)((u8 *)dev + 0x6c) = -1;
+
+    if (sceKernelGetSystemTimeLow() - g_wlanChipOpStart
+            < *(u32 *)((u8 *)hwDev + 0x564) * 1000) {
+        if (sceKernelPollEventFlag(*(SceUID *)((u8 *)dev + 0x34), 0x400, 1, NULL) != 0)
+            sub_e510(hwDev, 2, 0);
+    }
+
+    sceKernelSetEventFlag(*(SceUID *)((u8 *)dev + 0x38), 0x400);
+    *(u32 *)((u8 *)dev + 0x74) = 1;
 }
 /*
  * 0x171d0: worker message handler. Dispatched from sub_16df4 for each queued
