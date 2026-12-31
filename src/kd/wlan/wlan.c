@@ -6511,14 +6511,16 @@ s32 sub_11b7c(void *hwDev, const u8 *ev)
     return 0;
 }
 
-/*
- * 0x3db0: maps an 802.11 DS-parameter channel number to its stored value.
- * NOT YET REVERSED - WIP stub.
- */
+/* 0x18cc0: per-channel center-frequency table indexed by DS channel number. */
+static const u32 g_wlanChannelFreq[16] = {
+             0, 2412000, 2417000,  2422000, 24270000, 24320000, 2437000, 2442000,
+       2447000, 2452000, 2457000, 24620000, 24670000,  2472000, 2484000, 2097168,
+};
+
+/* 0x3db0: map an 802.11 DS-parameter channel number to its center frequency. */
 __attribute__((noipa)) static s32 sub_3db0(s32 chan)
 {
-    (void)chan;
-    return 0;
+    return (s32)g_wlanChannelFreq[chan];
 }
 
 /*
