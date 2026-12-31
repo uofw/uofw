@@ -6207,6 +6207,82 @@ s32 sub_1261c(void *hwDev, const u8 *ev)
     return 0;
 }
 
+/* 0x12b54..0x12d94: the cf00 TABLE2 handlers (event codes 0x8079..0x807d), types 1537..1541. */
+s32 sub_12b54(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 1537;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_12be4(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 1538;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_12c74(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 1539;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_12d04(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 1540;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_12d94(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 1541;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
 /*
  * Byte-swap a buffer in place (retail 0xb398). Each full 32-bit word is
  * endian-reversed; a trailing partial word of 1..3 bytes is reversed and then
