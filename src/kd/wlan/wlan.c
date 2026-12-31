@@ -6304,6 +6304,44 @@ __attribute__((noipa)) static s32 sub_160c8(u32 key)
 }
 
 /*
+ * 0xe40c: type-12 power/radio-state handler. When the event is not flagged as
+ * an error it acts on the sub-command in the second field: 48 sets bit 1 of the
+ * device control word, 49 clears it, 52 raises the reset word at dev+0x30. The
+ * acknowledged state (1/2/3) goes into msg+0x10.
+ */
+s32 sub_e40c(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *dev = *(void **)((u8 *)hwDev + 0xB8);
+    void *msg = wlanAllocateBuf(ctx, 188);
+    u32 cmd;
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 12;
+    if (((((u32)ev[7] << 8) | ev[6]) == 0)) {
+        cmd = ((u32)ev[9] << 8) | ev[8];
+        switch (cmd) {
+        case 48:
+            *(u16 *)((u8 *)msg + 16) = 1;
+            *(u32 *)dev |= 2;
+            break;
+        case 49:
+            *(u16 *)((u8 *)msg + 16) = 2;
+            *(u32 *)dev &= ~2u;
+            break;
+        case 52:
+            *(u16 *)((u8 *)msg + 16) = 3;
+            *(u32 *)((u8 *)dev + 48) = 1;
+            break;
+        default:
+            break;
+        }
+    }
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+/*
  * 0x191d4: ascending u16 thresholds searched by sub_d0b4.
  */
 static u16 g_wlanD0b4Table[8] = { 3, 4, 5, 6, 7, 8, 9, 10 };
