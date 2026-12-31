@@ -59,66 +59,68 @@ SCE_SDK_VERSION(SDK_VERSION);
 
 /*
  * sceUmdMan_driver entry points imported by this module but not declared in
- * umdman.h; declared here with their observed ABI. The stub import library
- * exports them under exactly these sceUmdMan_driver_<NID> symbol names.
+ * umdman.h; declared here with their observed ABI. Entry points that umdman
+ * (issue #35) has identified are declared under those names; the few still
+ * unidentified keep their raw sceUmdMan_driver_<NID> symbol names.
  */
-extern s32 sceUmdMan_driver_4FB913A3(void);     /* sceUmdManGetIntrStateFlag */
-extern s32 sceUmdMan_driver_8FF7C13A(void);     /* sceUmdManGetProcessingTaskId */
-extern void *sceUmdMan_driver_B0A43DA7(void);   /* sceUmdManSignalSema (returns the drive context) */
-extern s32 sceUmdMan_driver_0DC8D26D(void);     /* sceUmdManWaitSema */
+extern s32 sceUmdManGetIntrStateFlag(void);
+extern s32 sceUmdManGetProcessingTaskId(void);
+extern void *sceUmdManSignalSema(void);   /* returns the drive context */
+extern s32 sceUmdManWaitSema(void);
 
 /*
- * sceUmdMan_driver read-engine and error-recovery entry points. Raw NIDs match
- * the stub import library symbols; the names given in comments are the ones the
- * umdman module (issue #35) assigns. sceUmdExecRead10Cmd uses the PSP extended
+ * sceUmdMan_driver read-engine and error-recovery entry points, named after the
+ * umdman module (issue #35); entries it has not yet identified keep their raw
+ * sceUmdMan_driver_<NID> symbol names. sceUmdExecRead10Cmd uses the PSP extended
  * register-argument convention (arguments 5..7 passed in t0/t1/t2); declared
  * here with the plain o32 prototype, which is self-consistent across uOFW.
  */
-extern s32 sceUmdMan_driver_E3716915(void *drive, const void *scsiCmd, void *workBuf,
-                                     u32 byteOffset, void *outBuf, void *altBuf, s32 mode); /* sceUmdExecRead10Cmd */
-extern s32 sceUmdMan_driver_2CBE959B(void *drive, void *senseBuf, s32 len); /* sceUmdExecReqSenseCmd */
-extern s32 sceUmdMan_driver_9F106F73(void);                 /* sceUmdManPollSema */
-extern SceUID sceUmdMan_driver_6519F8D1(SceUInt usec);      /* sceUmdManSetAlarm */
-extern s32 sceUmdMan_driver_709E7035(SceUID alarm);         /* sceUmdManCancelAlarm */
-extern s32 sceUmdMan_driver_1F9AFFF4(s32 arg);              /* sceUmdManMediaPresent */
-extern void *sceUmdMan_driver_47E2B6D8(s32 arg);            /* return a drive context to attach to a pool entry */
-extern s32 sceUmdMan_driver_1FE34641(void);                 /* sceUmdManSoftReset */
-extern s32 sceUmdMan_driver_2CE918B1(void);                 /* sceUmdManGetCommandTimerFlag */
+extern s32 sceUmdExecRead10Cmd(void *drive, const void *scsiCmd, void *workBuf,
+                                     u32 byteOffset, void *outBuf, void *altBuf, s32 mode);
+extern s32 sceUmdExecReqSenseCmd(void *drive, void *senseBuf, s32 len);
+extern s32 sceUmdManPollSema(void);
+extern SceUID sceUmdManSetAlarm(SceUInt usec);
+extern s32 sceUmdManCancelAlarm(SceUID alarm);
+extern s32 sceUmdManMediaPresent(s32 arg);
+extern void *sceUmdManGetUmdDrive(s32 arg);            /* return a drive context to attach to a pool entry */
+extern s32 sceUmdManSoftReset(void);
+extern s32 sceUmdManGetCommandTimerFlag(void);
 extern s32 sceUmdMan_driver_17F40D76(void);                 /* raw */
 extern s32 sceUmdMan_driver_C8D137FA(const void *senseBuf); /* map SCSI sense data to an error code */
-extern s32 sceUmdMan_driver_77E81350(void *drive, const void *scsiCmd); /* execute a short SCSI command */
+extern s32 sceUmdExecClearCacheInfoCmd(void *drive, const void *scsiCmd); /* execute a short SCSI command */
 extern u32 sceUmdMan_driver_F31D8208(void);                 /* base LBA offset for the current medium */
-extern void *sceUmdMan_driver_D1478023(void);               /* return the current drive context */
-extern s32 sceUmdMan_driver_3A05AC3C(void);                 /* a cached disc-info snapshot is available */
-extern s32 sceUmdMan_driver_78287331(SceUmdDiscInfo *info); /* fill a UMD disc-info buffer from the drive */
+extern void *sceUmdManGetUmdDiscInfo(void);               /* return the current drive context */
+extern s32 sceUmdManIsUmdDrive(void);                 /* a cached disc-info snapshot is available */
+extern s32 sceUmdManGetDiscInfo(SceUmdDiscInfo *info); /* fill a UMD disc-info buffer from the drive */
 extern s32 sceUmdMan_driver_3A6DE7D6(void *cb, void *ctx);  /* register the DVD-cache mount callback */
 extern s32 sceUmdMan_driver_57FDAC38(void);                 /* unregister the DVD-cache mount callback */
-extern s32 sceUmdMan_driver_B01F65CE(void *drive, u32 lba, s32 flags); /* position + read the medium at an LBA */
+extern s32 sceUmdExecSeekCmd(void *drive, u32 lba, s32 flags); /* position + read the medium at an LBA */
 
 /*
  * sceUmdMan_driver management / drive-control entry points reached by the
- * devctl cluster (df_devctl). Raw NIDs match the stub import library symbols.
+ * devctl cluster (df_devctl), named after umdman (issue #35); entries it has
+ * not yet identified keep their raw sceUmdMan_driver_<NID> symbol names.
  */
-extern s32 sceUmdMan_driver_CB794884(s32 kind);             /* probe medium presence before a mount */
+extern s32 sceUmdManActivate(s32 kind);             /* probe medium presence before a mount */
 extern s32 sceUmdMan_driver_BE985DA1(void *drive, s32 a0, s32 a1, s32 a2,
                                      s32 a3, s32 a4);       /* 5-word drive command */
-extern s32 sceUmdMan_driver_EEBF3121(void *drive, s32 op); /* issue a drive command */
-extern s32 sceUmdMan_driver_C615D6C9(void *drive, const void *cmd); /* issue a 12-byte command block */
-extern s32 sceUmdMan_driver_F62A8245(void *drive, s32 a, s32 b, s32 c); /* 3-word drive command */
-extern s32 sceUmdMan_driver_43894A44(void *drive);         /* drive command */
-extern s32 sceUmdMan_driver_CADCF4E0(void *drive);         /* drive command */
-extern s32 sceUmdMan_driver_88162E10(void *drive);         /* drive command */
-extern s32 sceUmdMan_driver_1EC3FD42(void *drive);         /* drive command */
-extern s32 sceUmdMan_driver_32FB5BB9(void *drive, void *arg); /* drive command with a caller buffer */
+extern s32 sceUmdExecSetLockLengthCmd(void *drive, s32 op); /* issue a drive command */
+extern s32 sceUmdExecPrefetch10Cmd(void *drive, const void *cmd); /* issue a 12-byte command block */
+extern s32 sceUmdManSetReadAheadSize(void *drive, s32 a, s32 b, s32 c); /* 3-word drive command */
+extern s32 sceUmdManSetEnableReadAhead(void *drive);         /* drive command */
+extern s32 sceUmdManSetDisableReadAhead(void *drive);         /* drive command */
+extern s32 sceUmdManSetCachedRead(void *drive);         /* drive command */
+extern s32 sceUmdManSetUnCachedRead(void *drive);         /* drive command */
+extern s32 sceUmdManValidateUMD(void *drive, void *arg); /* drive command with a caller buffer */
 extern s32 sceUmdMan_driver_806CE160(s32 mode);            /* select a drive mode index (0..2) */
 extern s32 sceUmdMan_driver_0F648A61(void);                /* read a drive status word */
-extern s32 sceUmdMan_driver_7BD87F0C(s32 type);            /* drive command keyed on the medium type byte */
-extern s32 sceUmdMan_driver_A684063D(void *drive, s32 arg); /* drive command */
-extern s32 sceUmdMan_driver_E779ECEF(void *drive, SceSize outlen, void *outdata); /* fill an output buffer */
-extern s32 sceUmdMan_driver_B8DC7B48(void *out);           /* copy the cached disc-info snapshot out */
-extern s32 sceUmdMan_driver_D372D6F3(void *drive);         /* kick a status poll */
-extern s32 sceUmdMan_driver_EB0841CE(void *drive, const void *cmd, void *resp); /* read a disc structure */
-extern s32 sceUmdMan_driver_BEEE1B85(void *drive, s32 op, const void *cmd, s32 len,
+extern s32 sceUmdManGetPowerStat(s32 type);            /* drive command keyed on the medium type byte */
+extern s32 sceUmdManChangePowerMode(void *drive, s32 arg); /* drive command */
+extern s32 sceUmdManGetInquiry(void *drive, SceSize outlen, void *outdata); /* fill an output buffer */
+extern s32 sceUmdManGetDiscInfo4VSH(void *out);           /* copy the cached disc-info snapshot out */
+extern s32 sceUmdManCheckDeviceReady(void *drive);         /* kick a status poll */
+extern s32 sceUmdExecModSenseCmd(void *drive, const void *cmd, void *resp); /* read a disc structure */
+extern s32 sceUmdManExecAtaCmd(void *drive, s32 op, const void *cmd, s32 len,
                                      s32 a4, s32 a5);       /* media descriptor command */
 
 /*
@@ -537,9 +539,9 @@ static s32 umd9660CheckOpenFlags(s32 flags)
 /* sub_4a98: whether the UMD cache path is active for the current media. */
 static s32 umd9660IsCacheReady(void)
 {
-    if (sceUmdMan_driver_4FB913A3() & 4)
+    if (sceUmdManGetIntrStateFlag() & 4)
         return 1;
-    return (sceUmdMan_driver_8FF7C13A() == 4) ? 1 : 0;
+    return (sceUmdManGetProcessingTaskId() == 4) ? 1 : 0;
 }
 
 /*
@@ -608,7 +610,7 @@ static s32 umd9660InsertEjectCb(s32 event, Umd9660Pool *pool, s32 arg2)
     if (event != 16)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
 
-    if (sceUmdMan_driver_3A05AC3C() != 0 && arg2 == 0) {
+    if (sceUmdManIsUmdDrive() != 0 && arg2 == 0) {
         if (sceUmd9660_driver_44FD6377("umd") != 0) {
             sceUmdCache_driver_0A9E1368();
             umd9660_sub_4b38(0);
@@ -651,7 +653,7 @@ static s32 umd9660InsertEjectCb(s32 event, Umd9660Pool *pool, s32 arg2)
         return 0;
 
     lba = umd9660_sub_39b8();
-    if (sceUmdMan_driver_65E2B3E0() != 0)
+    if (sceUmdManIsDvdDrive() != 0)
         lba = (s32)umd9660DualLayerRemap((u32)lba);
 
     sceUmdCache_driver_2A200660(lba);
@@ -686,9 +688,9 @@ static s32 umd9660GetUmdInfoCb(SceUmdDiscInfo *info)
 {
     s32 ret;
 
-    sceUmdMan_driver_0DC8D26D();
-    if (sceUmdMan_driver_3A05AC3C() != 0) {
-        ret = sceUmdMan_driver_78287331(info);
+    sceUmdManWaitSema();
+    if (sceUmdManIsUmdDrive() != 0) {
+        ret = sceUmdManGetDiscInfo(info);
     } else {
         /*
          * present is forced to 0/1 so ret = present - 1 yields 0 (DVD media
@@ -696,12 +698,12 @@ static s32 umd9660GetUmdInfoCb(SceUmdDiscInfo *info)
          * two constant stores: at -O1 the compiler otherwise keeps the drive
          * handle in the return register across the present branch.
          */
-        s32 present = (sceUmdMan_driver_65E2B3E0() != 0);
+        s32 present = (sceUmdManIsDvdDrive() != 0);
         if (present != 0)
             info->uiMediaType = (u32)umd9660_sub_61ac();
         ret = present - 1;
     }
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManSignalSema();
     return ret;
 }
 
@@ -1368,7 +1370,7 @@ static int umd9660OpenFile(SceIoIob *iob, char *path, int flags, Umd9660Pool *un
 /* sub_5a74: translate a logical sector for a dual-layer UMD (layer-1 offset). */
 static u32 umd9660DualLayerRemap(u32 lba)
 {
-    if (sceUmdMan_driver_4FB913A3() & 0x40)
+    if (sceUmdManGetIntrStateFlag() & 0x40)
         return lba;
     if ((u32)g_umd9660.unk1424 < lba)
         return (u32)g_umd9660.unk1438 + (lba - (u32)g_umd9660.unk1424 - 1);
@@ -1453,7 +1455,7 @@ static void umd9660InvalidateCache(void *addr, s32 len)
  *
  * The three payload bytes are packed into an 8-byte command block on the
  * stack (two halfwords and the low two bits of the opcode byte), then handed
- * to sceUmdMan_driver_77E81350. On failure the SCSI sense is fetched into the
+ * to sceUmdExecClearCacheInfoCmd. On failure the SCSI sense is fetched into the
  * drive's sense buffer (drive+0x28) and mapped to an error; sense 0x802110b1
  * is terminal, anything else loops until it clears or the timer fires.
  */
@@ -1473,7 +1475,7 @@ static s32 umd9660_sub_3cac(Umd9660Pool *unit, Umd9660RecoverCmd *rc)
 
     if (unit == NULL || rc == NULL)
         return (s32)0x80010016;
-    if (sceUmdMan_driver_65E2B3E0() != 0)   /* medium is not a UMD */
+    if (sceUmdManIsDvdDrive() != 0)   /* medium is not a UMD */
         return (s32)0x80010016;
     if ((u32)rc->op >= 4)
         return 0;
@@ -1483,22 +1485,22 @@ static s32 umd9660_sub_3cac(Umd9660Pool *unit, Umd9660RecoverCmd *rc)
     scsiCmd.b6 = (u8)(rc->op & 3);
 
     sense = (u8 *)unit->drive + 0x28;
-    sceUmdMan_driver_0DC8D26D();                       /* take the drive sema */
-    alarm = sceUmdMan_driver_6519F8D1(10000000);       /* 10 s watchdog */
+    sceUmdManWaitSema();                       /* take the drive sema */
+    alarm = sceUmdManSetAlarm(10000000);       /* 10 s watchdog */
 
     for (;;) {
-        if (sceUmdMan_driver_2CE918B1() == 1) {        /* timer already fired */
+        if (sceUmdManGetCommandTimerFlag() == 1) {        /* timer already fired */
             result = (s32)0x80010074;
             break;
         }
-        result = sceUmdMan_driver_77E81350(unit->drive, &scsiCmd);
+        result = sceUmdExecClearCacheInfoCmd(unit->drive, &scsiCmd);
         if (result == 0)
             break;
         if (result == (s32)0x80211020) {
             result = (s32)0x80210001;
             break;
         }
-        sceUmdMan_driver_2CBE959B(unit->drive, sense, 18);
+        sceUmdExecReqSenseCmd(unit->drive, sense, 18);
         result = sceUmdMan_driver_C8D137FA(sense);
         if (result == (s32)0x802110b1) {               /* terminal sense */
             sceUmdMan_driver_17F40D76();
@@ -1506,8 +1508,8 @@ static s32 umd9660_sub_3cac(Umd9660Pool *unit, Umd9660RecoverCmd *rc)
         }
     }
 
-    sceUmdMan_driver_709E7035(alarm);
-    sceUmdMan_driver_B0A43DA7();                        /* release the sema */
+    sceUmdManCancelAlarm(alarm);
+    sceUmdManSignalSema();                        /* release the sema */
     return result;
 }
 
@@ -2550,7 +2552,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
     sc.lbnHi = 0;
     sc.sectors = (u16)cmd->sectors;
     sc.flags = (u8)((cmd->unk00 & 0xff) << 3);
-    if (sceUmdMan_driver_65E2B3E0() != 0) {
+    if (sceUmdManIsDvdDrive() != 0) {
         /* 0x2270: dual-layer remap for DVD-type media. */
         sc.lbnLo = umd9660DualLayerRemap(cmd->lbn);
         sc.lbnHi = 0;
@@ -2619,8 +2621,8 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
             return 1;
         }
         /* Cache serve failed: spin the drive up and reserve a slot. */
-        if (sceUmdMan_driver_9F106F73() < 0) {
-            s32 w = sceUmdMan_driver_0DC8D26D();
+        if (sceUmdManPollSema() < 0) {
+            s32 w = sceUmdManWaitSema();
             if (w < 0) {
                 g_umd9660.cacheState = 0;
                 return w;
@@ -2630,7 +2632,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
                                                 cmd->unk18, mode);
             if (ioRet >= 0) {
                 g_umd9660.engineState = 32;
-                sceUmdMan_driver_B0A43DA7();
+                sceUmdManSignalSema();
                 g_umd9660.cacheState = 0;
                 return 1;
             }
@@ -2647,7 +2649,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
         }
     } else {
         /* Fresh read: spin up and invalidate the caller's buffer. */
-        s32 w = sceUmdMan_driver_0DC8D26D();
+        s32 w = sceUmdManWaitSema();
         if (w < 0) {
             g_umd9660.cacheState = 0;
             return w;
@@ -2665,7 +2667,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
         /* Tray open: give up. */
         sceKernelDelayThread(1000);
         g_umd9660.engineState = 32;
-        sceUmdMan_driver_B0A43DA7();
+        sceUmdManSignalSema();
         g_umd9660.cacheState = 0;
         return (s32)0xc0210004;
     }
@@ -2685,14 +2687,14 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
                 b = g_umd9660.sectorBuf0;
             if (b != NULL) {
                 memcpy(buf, (mode == 1) ? (void *)((u8 *)b + cmd->unk18) : b, cmd->bytes);
-                sceUmdMan_driver_B0A43DA7();
+                sceUmdManSignalSema();
                 return 0;
             }
             /* else: fall through to a real read */
         } else if (mode == 5 && disp == 3) {
             memcpy(buf, (u8 *)&g_umd9660.cachedEndLba - cmd->unk18, cmd->unk18);
             memcpy((u8 *)buf + cmd->unk18, g_umd9660.sectorBuf0, cmd->unk1c);
-            sceUmdMan_driver_B0A43DA7();
+            sceUmdManSignalSema();
             return 0;
         }
         /* else: fall through to a real read */
@@ -2700,9 +2702,9 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
 
     /* Issue the read. */
     g_umd9660.engineState = 32;
-    if (sceUmdMan_driver_65E2B3E0() != 0 && g_umd9660.unk1398 == 0)
+    if (sceUmdManIsDvdDrive() != 0 && g_umd9660.unk1398 == 0)
         umd9660StampReadTime();
-    alarm = sceUmdMan_driver_6519F8D1(0x3938700);
+    alarm = sceUmdManSetAlarm(0x3938700);
     errCtx = (mode == 3 || mode == 7);
     errFlag = (hit != 0);
     senseBuf = (u8 *)unit->drive + 0x28;
@@ -2715,7 +2717,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
      */
     for (;;) {
         if (g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED && errFlag) {
-            ioRet = sceUmdMan_driver_E3716915(unit->drive, &sc, g_umd9660.sectorBuf1,
+            ioRet = sceUmdExecRead10Cmd(unit->drive, &sc, g_umd9660.sectorBuf1,
                                               (u32)(foundLba << 11), cacheEntry,
                                               g_umd9660.sectorBuf0, modeFlag);
             if (ioRet == 0) {
@@ -2730,7 +2732,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
             }
         } else {
             sceKernelGetSystemTimeLow();
-            ioRet = sceUmdMan_driver_E3716915(unit->drive, &sc, g_umd9660.sectorBuf1,
+            ioRet = sceUmdExecRead10Cmd(unit->drive, &sc, g_umd9660.sectorBuf1,
                                               (u32)cmd->bytesDup, (u8 *)buf + cmd->unk18,
                                               g_umd9660.sectorBuf0, mode);
             if (ioRet == 0)
@@ -2738,7 +2740,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
         }
 
         /* Classify the fault. */
-        if (sceUmdMan_driver_4FB913A3() & 0xf) {
+        if (sceUmdManGetIntrStateFlag() & 0xf) {
             ioRet = (s32)0x80210001;
             break;
         }
@@ -2765,7 +2767,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
                 break;
             }
         }
-        sceUmdMan_driver_2CBE959B(unit->drive, senseBuf, 18);
+        sceUmdExecReqSenseCmd(unit->drive, senseBuf, 18);
         {
             s32 sense = sceUmdMan_driver_C8D137FA(senseBuf);
             if (sense == (s32)0x802110b2) {
@@ -2778,7 +2780,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
             ioRet = sense;
             if (sense == (s32)0x80211006) {
                 sceKernelDelayThread(1000);
-                sceUmdMan_driver_1FE34641();
+                sceUmdManSoftReset();
                 continue;
             }
             if (sense == (s32)0x80210002 || sense == (s32)0xc0210004)
@@ -2800,7 +2802,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
                 ioRet = (s32)0x80210003;
                 break;
             } else if (sense == (s32)0x802110b1) {
-                if (sceUmdMan_driver_1F9AFFF4(0) != 0 && retryCnt >= 6) {
+                if (sceUmdManMediaPresent(0) != 0 && retryCnt >= 6) {
                     rc.op = 2;
                     retryCnt = 0;
                     rc.unk10 = 0;
@@ -2821,17 +2823,17 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
         }
 
         /* Command timer still running: retry; otherwise give up. */
-        if (sceUmdMan_driver_2CE918B1() != 1)
+        if (sceUmdManGetCommandTimerFlag() != 1)
             continue;
-        sceUmdMan_driver_1FE34641();
+        sceUmdManSoftReset();
         ioRet = (s32)0x80010074;
         break;
     }
 
     /* Read epilogue: cancel the timeout alarm and schedule the next read-ahead. */
-    sceUmdMan_driver_709E7035(alarm);
+    sceUmdManCancelAlarm(alarm);
     if (ioRet >= 0) {
-        if (sceUmdMan_driver_65E2B3E0() != 0 && g_umd9660.unk1398 == 0) {
+        if (sceUmdManIsDvdDrive() != 0 && g_umd9660.unk1398 == 0) {
             s32 flB = sc.flags & 8;
             s32 flC = cmd->flags & 3;
             contig0 = 0;
@@ -2856,7 +2858,7 @@ static s32 umd9660_sub_2184(Umd9660Pool *unit, Umd9660ReadCmd *cmd, void *buf, s
         g_umd9660.engineState = 32;
     }
     g_umd9660.cacheState = mode;
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManSignalSema();
     return ioRet;
 }
 
@@ -2983,18 +2985,18 @@ static s32 umd9660_sub_2c4c(void *buf, Umd9660ReadCmd *cmd, s32 result)
  */
 static s32 umd9660_sub_39b8(void)
 {
-    if (sceUmdMan_driver_65E2B3E0() != 0)
+    if (sceUmdManIsDvdDrive() != 0)
         return sceUmd9660_driver_40FF9B68();
 
-    sceUmdMan_driver_0DC8D26D();
-    sceUmdMan_driver_D1478023();
-    return *(s32 *)((u8 *)sceUmdMan_driver_B0A43DA7() + 116);
+    sceUmdManWaitSema();
+    sceUmdManGetUmdDiscInfo();
+    return *(s32 *)((u8 *)sceUmdManSignalSema() + 116);
 }
 
 /* sub_4178: true when any of the low four interrupt-state bits are set. */
 static s32 umd9660_sub_4178(void)
 {
-    return (sceUmdMan_driver_4FB913A3() & 0xf) != 0;
+    return (sceUmdManGetIntrStateFlag() & 0xf) != 0;
 }
 
 /*
@@ -3093,7 +3095,7 @@ static s32 umd9660CacheIoThread(SceSize args, void *argp)
         }
 
         /* Synchronous fallback: the background read could not be queued. */
-        result = sceUmdMan_driver_0DC8D26D();
+        result = sceUmdManWaitSema();
         if (result < 0) {
             sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
             sceUmdCache_driver_CF91F80F();
@@ -3103,7 +3105,7 @@ static s32 umd9660CacheIoThread(SceSize args, void *argp)
             result = (s32)0x80210001;
             sceUmdCache_driver_0EB8FFF4((u32)tgtLba, prefetch, slot);
             sceUmdCache_driver_CF91F80F();
-            sceUmdMan_driver_B0A43DA7();
+            sceUmdManSignalSema();
             continue;
         }
         startTime = sceKernelGetSystemTimeLow();
@@ -3114,7 +3116,7 @@ static s32 umd9660CacheIoThread(SceSize args, void *argp)
          * epilogue below, or re-reads (continue).
          */
         for (;;) {
-            result = sceUmdMan_driver_E3716915(drive, &sc, g_umd9660.sectorBuf1,
+            result = sceUmdExecRead10Cmd(drive, &sc, g_umd9660.sectorBuf1,
                                                (u32)byteSize, slot, g_umd9660.sectorBuf0, 2);
             if (result == 0) {
                 result = sceUmdCache_driver_95E528B6(cacheBase);
@@ -3129,11 +3131,11 @@ static s32 umd9660CacheIoThread(SceSize args, void *argp)
                 /* fall through to the retry-budget check */
             } else if (result == (s32)0x80211020) {
                 sceKernelDelayThread(5000);
-                sceUmdMan_driver_1FE34641();
+                sceUmdManSoftReset();
                 /* fall through to the retry-budget check */
             } else if (result == (s32)0x8021100f) {
                 s32 err;
-                sceUmdMan_driver_2CBE959B(drive, senseBuf, 18);
+                sceUmdExecReqSenseCmd(drive, senseBuf, 18);
                 err = sceUmdMan_driver_C8D137FA(senseBuf);
                 result = err;
                 if (err == (s32)0x80210002 || err == (s32)0xc0210004) {
@@ -3183,7 +3185,7 @@ static s32 umd9660CacheIoThread(SceSize args, void *argp)
         }
 
         /* Disc-change / read-ahead bookkeeping after a synchronous attempt. */
-        if (sceUmdMan_driver_65E2B3E0() != 0 && g_umd9660.unk1398 == 0) {
+        if (sceUmdManIsDvdDrive() != 0 && g_umd9660.unk1398 == 0) {
             probe0 = 0;
             probe1 = 0;
             if (g_umd9660.unk139C == 0) {
@@ -3192,7 +3194,7 @@ static s32 umd9660CacheIoThread(SceSize args, void *argp)
             }
         }
         sceUmdCache_driver_CF91F80F();
-        sceUmdMan_driver_B0A43DA7();
+        sceUmdManSignalSema();
         g_umd9660.cacheEnabled = 0;
     }
 
@@ -3257,18 +3259,18 @@ static s32 umd9660ReadWithCache(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660
     /*
      * Pick the entry path once: with the cache enabled and the medium present
      * the transfer runs straight away; a medium reported not present (or the
-     * cache being disabled) first spins the drive up via sceUmdMan_driver_0DC8D26D.
+     * cache being disabled) first spins the drive up via sceUmdManWaitSema.
      * Each path performs the single read below exactly once.
      */
-    if (g_umd9660.cacheEnabled != 0 && sceUmdMan_driver_65E2B3E0() != 0) {
-        if ((sceUmdMan_driver_4FB913A3() & 0x40) != 0) {
-            ret = sceUmdMan_driver_0DC8D26D();
+    if (g_umd9660.cacheEnabled != 0 && sceUmdManIsDvdDrive() != 0) {
+        if ((sceUmdManGetIntrStateFlag() & 0x40) != 0) {
+            ret = sceUmdManWaitSema();
             if (ret < 0)
                 return ret;
             retried = 1;
         }
     } else if (g_umd9660.cacheEnabled == 0) {
-        ret = sceUmdMan_driver_0DC8D26D();
+        ret = sceUmdManWaitSema();
         if (ret < 0)
             return ret;
         retried = 1;
@@ -3296,7 +3298,7 @@ static s32 umd9660ReadWithCache(Umd9660Pool *unit, void *buf, s32 bytes, Umd9660
     if (g_umd9660.discChangeFlag == UMD9660_DISC_CHANGED)
         sceUmdCache_driver_CF91F80F();
     if (retried)
-        sceUmdMan_driver_B0A43DA7();
+        sceUmdManSignalSema();
     return ret;
 }
 
@@ -3371,7 +3373,7 @@ static SceSSize umd9660ReadFile(SceIoIob *iob, Umd9660File *handle, void *buf, S
 
     ret = sceKernelWaitSema(handle->sema, 1, NULL);
     if (ret < 0) {
-        sceUmdMan_driver_B0A43DA7();
+        sceUmdManSignalSema();
         return ret;
     }
 
@@ -3532,32 +3534,32 @@ static s32 umd9660_sub_3b08(Umd9660Pool *pool, u32 lba)
 
     drive = pool->drive;
 
-    if (sceUmdMan_driver_3A05AC3C() != 0) {
+    if (sceUmdManIsUmdDrive() != 0) {
         target = lba + sceUmdMan_driver_F31D8208();
     } else {
         target = umd9660DualLayerRemap(lba);
-        if (sceUmdMan_driver_65E2B3E0() != 0 &&
+        if (sceUmdManIsDvdDrive() != 0 &&
             g_umd9660.unk1398 == 0 && g_umd9660.unk139C == 0)
             umd9660_sub_5ffc(target);
     }
 
     sense = (u8 *)drive + 0x28;
-    sceUmdMan_driver_0DC8D26D();
-    alarm = sceUmdMan_driver_6519F8D1(10000000);
+    sceUmdManWaitSema();
+    alarm = sceUmdManSetAlarm(10000000);
 
     for (;;) {
-        if (sceUmdMan_driver_2CE918B1() == 1) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
             result = (s32)0x80010074;
             break;
         }
-        result = sceUmdMan_driver_B01F65CE(drive, target, 0);
+        result = sceUmdExecSeekCmd(drive, target, 0);
         if (result == 0)
             break;
         if (result == (s32)0x80211020) {
             result = (s32)0x80210001;
             break;
         }
-        sceUmdMan_driver_2CBE959B(drive, sense, 18);
+        sceUmdExecReqSenseCmd(drive, sense, 18);
         result = sceUmdMan_driver_C8D137FA(sense);
         if (result == (s32)0x80210001 || result == (s32)0x80210002 ||
             result == (s32)0xc0210005)
@@ -3568,8 +3570,8 @@ static s32 umd9660_sub_3b08(Umd9660Pool *pool, u32 lba)
         }
     }
 
-    sceUmdMan_driver_709E7035(alarm);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManCancelAlarm(alarm);
+    sceUmdManSignalSema();
     return result;
 }
 
@@ -3703,7 +3705,7 @@ static s32 umd9660_sub_4360(const s32 *indata, s32 mode, s32 *outbuf)
     if (mode == 2 && outbuf == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
 
-    if (sceUmdMan_driver_65E2B3E0() != 0)
+    if (sceUmdManIsDvdDrive() != 0)
         lba = umd9660DualLayerRemap((u32)indata[1]);
     else
         lba = (u32)indata[1];
@@ -3743,8 +3745,8 @@ static s32 umd9660_sub_4b74(s32 handle)
 
 /*
  * Drive-control wrappers (@0x4808..0x4958). Each takes the manager lock
- * (sceUmdMan_driver_0DC8D26D), forwards to the drive, then releases it
- * (sceUmdMan_driver_B0A43DA7). Pattern A null-checks both the pool and its
+ * (sceUmdManWaitSema), forwards to the drive, then releases it
+ * (sceUmdManSignalSema). Pattern A null-checks both the pool and its
  * drive context before locking.
  */
 static s32 umd9660_sub_4808(Umd9660Pool *pool)
@@ -3756,9 +3758,9 @@ static s32 umd9660_sub_4808(Umd9660Pool *pool)
     drive = pool->drive;
     if (drive == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
-    sceUmdMan_driver_0DC8D26D();
-    ret = sceUmdMan_driver_43894A44(drive);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManWaitSema();
+    ret = sceUmdManSetEnableReadAhead(drive);
+    sceUmdManSignalSema();
     return ret;
 }
 
@@ -3771,9 +3773,9 @@ static s32 umd9660_sub_485c(Umd9660Pool *pool)
     drive = pool->drive;
     if (drive == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
-    sceUmdMan_driver_0DC8D26D();
-    ret = sceUmdMan_driver_CADCF4E0(drive);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManWaitSema();
+    ret = sceUmdManSetDisableReadAhead(drive);
+    sceUmdManSignalSema();
     return ret;
 }
 
@@ -3786,9 +3788,9 @@ static s32 umd9660_sub_48b0(Umd9660Pool *pool)
     drive = pool->drive;
     if (drive == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
-    sceUmdMan_driver_0DC8D26D();
-    ret = sceUmdMan_driver_88162E10(drive);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManWaitSema();
+    ret = sceUmdManSetCachedRead(drive);
+    sceUmdManSignalSema();
     return ret;
 }
 
@@ -3801,9 +3803,9 @@ static s32 umd9660_sub_4904(Umd9660Pool *pool)
     drive = pool->drive;
     if (drive == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
-    sceUmdMan_driver_0DC8D26D();
-    ret = sceUmdMan_driver_1EC3FD42(drive);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManWaitSema();
+    ret = sceUmdManSetUnCachedRead(drive);
+    sceUmdManSignalSema();
     return ret;
 }
 
@@ -3816,9 +3818,9 @@ static s32 umd9660_sub_4958(Umd9660Pool *pool, void *arg)
     drive = pool->drive;
     if (drive == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
-    sceUmdMan_driver_0DC8D26D();
-    ret = sceUmdMan_driver_32FB5BB9(drive, arg);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManWaitSema();
+    ret = sceUmdManValidateUMD(drive, arg);
+    sceUmdManSignalSema();
     return ret;
 }
 
@@ -3835,9 +3837,9 @@ static s32 umd9660_sub_368c(Umd9660Pool *pool, const s32 *indata, SceSize inlen)
     if (inlen < 20)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
     drive = pool->drive;
-    sceUmdMan_driver_0DC8D26D();
+    sceUmdManWaitSema();
     ret = sceUmdMan_driver_BE985DA1(drive, indata[0], indata[1], indata[2], indata[3], indata[4]);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManSignalSema();
     return ret;
 }
 
@@ -3850,9 +3852,9 @@ static s32 umd9660_sub_4608(Umd9660Pool *pool, const s32 *indata, SceSize inlen)
     if (inlen < 4)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
     drive = pool->drive;
-    sceUmdMan_driver_0DC8D26D();
-    ret = sceUmdMan_driver_A684063D(drive, indata[0]);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManWaitSema();
+    ret = sceUmdManChangePowerMode(drive, indata[0]);
+    sceUmdManSignalSema();
     return ret;
 }
 
@@ -3863,9 +3865,9 @@ static s32 umd9660_sub_467c(Umd9660Pool *pool, SceSize outlen, void *outdata)
     if (pool == NULL || outdata == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
     drive = pool->drive;
-    sceUmdMan_driver_0DC8D26D();
-    ret = sceUmdMan_driver_E779ECEF(drive, outlen, outdata);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManWaitSema();
+    ret = sceUmdManGetInquiry(drive, outlen, outdata);
+    sceUmdManSignalSema();
     return ret;
 }
 
@@ -3876,9 +3878,9 @@ static s32 umd9660_sub_4794(Umd9660Pool *pool, s32 a, s32 b, s32 c)
     if (pool == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
     drive = pool->drive;
-    sceUmdMan_driver_0DC8D26D();
-    ret = sceUmdMan_driver_F62A8245(drive, a, b, c);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManWaitSema();
+    ret = sceUmdManSetReadAheadSize(drive, a, b, c);
+    sceUmdManSignalSema();
     return ret;
 }
 
@@ -3891,10 +3893,10 @@ static s32 umd9660_sub_457c(Umd9660Pool *pool, s32 *outdata, SceSize outlen)
     if (outlen < 4)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
     drive = pool->drive;
-    sceUmdMan_driver_0DC8D26D();
-    ret = sceUmdMan_driver_7BD87F0C(*(s8 *)(*(void **)drive));
-    sceUmdMan_driver_B0A43DA7();
-    p = sceUmdMan_driver_47E2B6D8(*(s8 *)(*(void **)drive));
+    sceUmdManWaitSema();
+    ret = sceUmdManGetPowerStat(*(s8 *)(*(void **)drive));
+    sceUmdManSignalSema();
+    p = sceUmdManGetUmdDrive(*(s8 *)(*(void **)drive));
     *outdata = *(s32 *)((u8 *)p + 4);
     return ret;
 }
@@ -3904,7 +3906,7 @@ static s32 umd9660_sub_46ec(Umd9660Pool *pool, s32 *outdata)
 {
     if (pool == NULL || outdata == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
-    if (sceUmdMan_driver_65E2B3E0() != 0)
+    if (sceUmdManIsDvdDrive() != 0)
         return 0;
     outdata[0] = 0;
     outdata[1] = 0;
@@ -3955,27 +3957,27 @@ static s32 umd9660_sub_3a08(Umd9660Pool *pool, s32 op)
     if (pool == NULL || op == 0)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
     drive = pool->drive;
-    if (sceUmdMan_driver_65E2B3E0() != 0)
+    if (sceUmdManIsDvdDrive() != 0)
         return 0;
 
-    sceUmdMan_driver_0DC8D26D();
-    alarm = sceUmdMan_driver_6519F8D1(10000000);
+    sceUmdManWaitSema();
+    alarm = sceUmdManSetAlarm(10000000);
     for (;;) {
-        if (sceUmdMan_driver_2CE918B1() == 1) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
             result = (s32)0x80010074;
             break;
         }
-        result = sceUmdMan_driver_EEBF3121(drive, op);
+        result = sceUmdExecSetLockLengthCmd(drive, op);
         if (result == 0)
             break;
         if (result == (s32)0x80211020) {
             result = (s32)0x80210001;
             break;
         }
-        sceUmdMan_driver_2CBE959B(drive, (u8 *)drive + 40, 18);
+        sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
     }
-    sceUmdMan_driver_709E7035(alarm);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManCancelAlarm(alarm);
+    sceUmdManSignalSema();
     return result;
 }
 
@@ -3992,7 +3994,7 @@ static s32 umd9660_sub_37c4(Umd9660Pool *pool, const s32 *indata)
 
     if (pool == NULL || indata == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
-    if (sceUmdMan_driver_65E2B3E0() != 0)
+    if (sceUmdManIsDvdDrive() != 0)
         return 0;
     drive = pool->drive;
 
@@ -4006,23 +4008,23 @@ static s32 umd9660_sub_37c4(Umd9660Pool *pool, const s32 *indata)
     if (((const u8 *)indata)[1] != 0)
         cmd[10] |= 1;
 
-    sceUmdMan_driver_0DC8D26D();
-    alarm = sceUmdMan_driver_6519F8D1(10000000);
+    sceUmdManWaitSema();
+    alarm = sceUmdManSetAlarm(10000000);
     for (;;) {
-        if (sceUmdMan_driver_1F9AFFF4(0) == 0) {
+        if (sceUmdManMediaPresent(0) == 0) {
             *(s32 *)((u8 *)drive + 16) = 32;
             *(s32 *)((u8 *)drive + 12) = 16;
             result = (s32)0x80210003;
             break;
         }
-        if (sceUmdMan_driver_2CE918B1() == 1) {
+        if (sceUmdManGetCommandTimerFlag() == 1) {
             result = (s32)0x80010074;
             break;
         }
-        result = sceUmdMan_driver_C615D6C9(drive, cmd);
+        result = sceUmdExecPrefetch10Cmd(drive, cmd);
         if (result == 0)
             break;
-        sceUmdMan_driver_2CBE959B(drive, (u8 *)drive + 40, 18);
+        sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
         code = sceUmdMan_driver_C8D137FA((u8 *)drive + 40);
         result = code;
         if (code == (s32)0x80210001 || code == (s32)0xc0210004 || code == (s32)0xc0210005)
@@ -4040,8 +4042,8 @@ static s32 umd9660_sub_37c4(Umd9660Pool *pool, const s32 *indata)
             break;
         }
     }
-    sceUmdMan_driver_709E7035(alarm);
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManCancelAlarm(alarm);
+    sceUmdManSignalSema();
     return result;
 }
 
@@ -4053,20 +4055,20 @@ static s32 umd9660_sub_3e78(s32 *out)
 {
     s32 r;
 
-    sceUmdMan_driver_0DC8D26D();
-    if (sceUmdMan_driver_3A05AC3C() != 0) {
-        r = sceUmdMan_driver_B8DC7B48(out);
-        sceUmdMan_driver_B0A43DA7();
+    sceUmdManWaitSema();
+    if (sceUmdManIsUmdDrive() != 0) {
+        r = sceUmdManGetDiscInfo4VSH(out);
+        sceUmdManSignalSema();
         return r;
     }
-    if (sceUmdMan_driver_65E2B3E0() == 0) {
-        sceUmdMan_driver_B0A43DA7();
+    if (sceUmdManIsDvdDrive() == 0) {
+        sceUmdManSignalSema();
         return -1;
     }
     r = umd9660_sub_61ac();
     out[1] = r;
     out[2] = (r != 0) ? 15 : -1;
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManSignalSema();
     return 0;
 }
 
@@ -4123,14 +4125,14 @@ static s32 umd9660_sub_58f0(void *drive, u8 *respBuf, u8 *cmdBuf)
     cmdBuf[0] = 8;
     cmdBuf[1] = 26;
     *(u16 *)(cmdBuf + 4) = 8;
-    while (sceUmdMan_driver_EB0841CE(drive, cmdBuf, respBuf) != 0)
-        sceUmdMan_driver_2CBE959B(drive, (u8 *)drive + 40, 18);
+    while (sceUmdExecModSenseCmd(drive, cmdBuf, respBuf) != 0)
+        sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
 
     cmdBuf[0] = 8;
     cmdBuf[1] = 90;
     *(u16 *)(cmdBuf + 4) = (u16)(((respBuf[0] << 8) | respBuf[1]) + 4);
-    while (sceUmdMan_driver_EB0841CE(drive, cmdBuf, respBuf) != 0)
-        sceUmdMan_driver_2CBE959B(drive, (u8 *)drive + 40, 18);
+    while (sceUmdExecModSenseCmd(drive, cmdBuf, respBuf) != 0)
+        sceUmdExecReqSenseCmd(drive, (u8 *)drive + 40, 18);
 
     return 0;
 }
@@ -4161,18 +4163,18 @@ static s32 umd9660_sub_3f88(Umd9660Pool *pool, s32 *out)
     if (pool == NULL || out == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
 
-    sceUmdMan_driver_0DC8D26D();
+    sceUmdManWaitSema();
     drive = pool->drive;
-    alarm = sceUmdMan_driver_6519F8D1(10000000);
+    alarm = sceUmdManSetAlarm(10000000);
     for (;;) {
         u8 sense[20];
-        if (sceUmdMan_driver_2CE918B1() == 1)
+        if (sceUmdManGetCommandTimerFlag() == 1)
             break;
-        sceUmdMan_driver_D372D6F3(drive);
-        if (sceUmdMan_driver_2CBE959B(drive, sense, 18) == 0)
+        sceUmdManCheckDeviceReady(drive);
+        if (sceUmdExecReqSenseCmd(drive, sense, 18) == 0)
             break;
     }
-    sceUmdMan_driver_709E7035(alarm);
+    sceUmdManCancelAlarm(alarm);
 
     code = sceUmdMan_driver_C8D137FA((u8 *)drive + 40);
     cls = (code == (s32)0x80210001) ? 1
@@ -4195,7 +4197,7 @@ static s32 umd9660_sub_3f88(Umd9660Pool *pool, s32 *out)
     case 4:
         out[0] = (cls == 1) ? 1 : 128;
         out[1] = 1;
-        if (sceUmdMan_driver_65E2B3E0() != 0) {
+        if (sceUmdManIsDvdDrive() != 0) {
             out[2] = 0;
             out[3] = 0;
         } else {
@@ -4206,7 +4208,7 @@ static s32 umd9660_sub_3f88(Umd9660Pool *pool, s32 *out)
     default:
         out[0] = 0;
         out[1] = 0;
-        if (sceUmdMan_driver_65E2B3E0() != 0) {
+        if (sceUmdManIsDvdDrive() != 0) {
             out[2] = 0;
             out[3] = 0;
         } else {
@@ -4216,7 +4218,7 @@ static s32 umd9660_sub_3f88(Umd9660Pool *pool, s32 *out)
         break;
     }
 
-    sceUmdMan_driver_B0A43DA7();
+    sceUmdManSignalSema();
     return 0;
 }
 
@@ -4226,12 +4228,12 @@ static s32 umd9660_sub_3f04(Umd9660Pool *pool)
     void *drive = pool->drive;
     s32 kind;
 
-    if (sceUmdMan_driver_65E2B3E0() != 0) {
+    if (sceUmdManIsDvdDrive() != 0) {
         s32 buf[4];
         umd9660_sub_3f88(pool, buf);
         kind = (buf[2] != 0) ? 32 : 16;
     } else {
-        kind = (sceUmdMan_driver_1F9AFFF4(0) != 0) ? 16 : 32;
+        kind = (sceUmdManMediaPresent(0) != 0) ? 16 : 32;
     }
     *(s32 *)((u8 *)drive + 16) = kind;
     return kind;
@@ -4256,7 +4258,7 @@ static s32 umd9660_sub_1a94(void *indata, SceSize inlen, int *unitPtr, s32 mode)
     if ((u32)*unitPtr >= 2)
         return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
 
-    r = sceUmdMan_driver_CB794884(indata ? *(s32 *)indata : 2);
+    r = sceUmdManActivate(indata ? *(s32 *)indata : 2);
     if (r != 0) {
         if (r == (s32)0x802110a0 || r == (s32)0x802110a1)
             return (s32)0x80210003;
@@ -4264,12 +4266,12 @@ static s32 umd9660_sub_1a94(void *indata, SceSize inlen, int *unitPtr, s32 mode)
     }
 
     pool = umd9660GetPool(*unitPtr);
-    drive = sceUmdMan_driver_47E2B6D8(0);
+    drive = sceUmdManGetUmdDrive(0);
     if (drive == NULL)
         return SCE_ERROR_ERRNO_DEVICE_NOT_FOUND;
     pool->drive = drive;
 
-    if (sceUmdMan_driver_65E2B3E0() != 0) {
+    if (sceUmdManIsDvdDrive() != 0) {
         s32 cmd[4];
         r = umd9660_sub_3f04(pool);
         mgr->discType = (r == 16) ? 0 : 1;
@@ -4277,9 +4279,9 @@ static s32 umd9660_sub_1a94(void *indata, SceSize inlen, int *unitPtr, s32 mode)
         cmd[1] = 1;
         cmd[2] = 3;
         cmd[3] = 0;
-        sceUmdMan_driver_BEEE1B85(drive, 239, cmd, 16, 0, 0);
+        sceUmdManExecAtaCmd(drive, 239, cmd, 16, 0, 0);
         cmd[1] = 8;
-        sceUmdMan_driver_BEEE1B85(drive, 239, cmd, 16, 0, 0);
+        sceUmdManExecAtaCmd(drive, 239, cmd, 16, 0, 0);
     } else {
         r = umd9660_sub_3f04(pool);
         mgr->discType = (r == 16) ? 0 : 1;
@@ -4551,7 +4553,7 @@ static int umd9660DrvExit(SceIoDeviceEntry *entry)
     if (entry == NULL)
         return SCE_ERROR_ERRNO_INVALID_ARGUMENT;
 
-    if (sceUmdMan_driver_65E2B3E0() != 0) {
+    if (sceUmdManIsDvdDrive() != 0) {
         umd9660_sub_4778();
         ret = umd9660_sub_59ec();
         if (ret != 0)
@@ -4703,9 +4705,9 @@ static u8  umd9660_sub_61e8(void) { return g_umd9660.unk141B; }
 
 /*
  * Export 7C89B826 (@0x19a0): copy the current disc-layout fields into both
- * secondary pool entries. When a disc is present (sceUmdMan 65E2B3E0 != 0) the
+ * secondary pool entries. When a disc is present (sceUmdManIsDvdDrive() != 0) the
  * values come from the manager's own disc-layout globals; otherwise they are
- * read straight out of the live drive context returned by sceUmdMan D1478023.
+ * read straight out of the live drive context returned by sceUmdManGetUmdDiscInfo.
  */
 s32 sceUmd9660SetPFI(void)
 {
@@ -4714,7 +4716,7 @@ s32 sceUmd9660SetPFI(void)
     s32 i;
     Umd9660Pool *pool;
 
-    if (sceUmdMan_driver_65E2B3E0() != 0) {
+    if (sceUmdManIsDvdDrive() != 0) {
         f3c = umd9660_sub_61c4();
         f3e = umd9660_sub_61d0();
         f3d = umd9660_sub_61dc();
@@ -4723,7 +4725,7 @@ s32 sceUmd9660SetPFI(void)
         f58 = sceUmd9660_driver_7EB57F56();
         f3f = umd9660_sub_61e8();
     } else {
-        u8 *ctx = (u8 *)sceUmdMan_driver_D1478023();
+        u8 *ctx = (u8 *)sceUmdManGetUmdDiscInfo();
         f3c = ctx[100];
         f3e = ctx[102];
         f3d = ctx[101];
@@ -4825,7 +4827,7 @@ s32 sceUmd9660Init(SceIoDeviceEntry *entry)
 
     for (i = 0; i < 2; i++) {
         Umd9660Pool *pool = &g_umd9660.pool[i];
-        pool->drive = sceUmdMan_driver_47E2B6D8(0);
+        pool->drive = sceUmdManGetUmdDrive(0);
         pool->unk34 = 0;
         pool->unk38 = 0;
         pool->unk28 = 1;
@@ -4986,7 +4988,7 @@ s32 umd9660Init(SceSize argSize, const void *argBlock)
 
     umd9660_sub_4204();
 
-    if (sceUmdMan_driver_65E2B3E0() != 0) {
+    if (sceUmdManIsDvdDrive() != 0) {
         umd9660_sub_4d98();
         umd9660_sub_4750();
         umd9660_sub_6c2c();
