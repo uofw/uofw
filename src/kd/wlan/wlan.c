@@ -5677,11 +5677,133 @@ static s32 sub_16df4(void *hwDev, s32 cmd, void *arg)
             return result;
     }
 }
-/* 0x171d0: worker message handler, dispatched from sub_16df4. */
-__attribute__((noipa)) static s32 sub_171d0(void *hwDev, void *msg, void *arg)
+/* 0xe510: chip reset/recovery helper, called from sub_171d0 case 769. */
+__attribute__((noipa)) static s32 sub_e510(void *hwDev, s32 a1, s32 a2)
 {
-    (void)hwDev; (void)msg; (void)arg;
+    (void)hwDev; (void)a1; (void)a2;
     return 0;
+}
+/*
+ * 0x171d0: worker message handler. Dispatched from sub_16df4 for each queued
+ * command message; formats the per-command reply into the caller's output
+ * record (arg) by message type (*(msg+8)) and returns a status word.
+ */
+__attribute__((noipa)) static s32 sub_171d0(void *hwDevp, void *msgp, void *argp)
+{
+    u8 *hwDev = (u8 *)hwDevp;
+    u8 *msg = (u8 *)msgp;
+    u8 *arg = (u8 *)argp;
+    s32 f = *(s32 *)(msg + 0xC);
+
+    switch (*(s32 *)(msg + 8)) {
+    case 2:
+        *(s32 *)(arg + 0x3C) = *(s32 *)(msg + 0x10);
+        *(s32 *)(arg + 0x40) = *(s32 *)(msg + 0x14);
+        return 0;
+    case 3:
+        switch (f) {
+        case 1: return -1;
+        case 2: return -2;
+        case 3: return -1;
+        default: return 0;
+        }
+    case 6:
+        if (f != 0) {
+            sceKernelDelayThread(500000);
+            return -1;
+        }
+        return 0;
+    case 7:
+        if (f == 0) {
+            *(s32 *)(arg + 0) = *(s32 *)(msg + 0x10);
+            *(u16 *)(arg + 4) = *(u16 *)(msg + 0x14);
+            return 0;
+        }
+        sceKernelDelayThread(1000000);
+        return -1;
+    case 8:
+        sceKernelDelayThread(100000);
+        return (f != 0) ? -1 : 0;
+    case 4: case 9: case 11: case 12: case 14:
+    case 263: case 770:
+    case 1036: case 1037: case 1038: case 1039:
+    case 1537: case 1538: case 1539: case 1540: case 1541:
+        return (f != 0) ? -1 : 0;
+    case 257: {
+        WlanContext *ctx = *(WlanContext **)(hwDev + 0xFC);
+        wlanFreeBuffer(ctx, *(void **)(msg + 0x18));
+        return (f != 0) ? -1 : 0;
+    }
+    case 258: {
+        WlanContext *ctx = *(WlanContext **)(hwDev + 0xFC);
+        s32 r = 0;
+        if (f == 0) {
+            *(s32 *)(arg + 4) = *(s32 *)(msg + 0x14);
+            *(s32 *)(arg + 0) = *(s32 *)(msg + 0x10);
+            memcpy(*(void **)(arg + 8), *(void **)(msg + 0x18), *(u32 *)(msg + 0x14));
+        } else {
+            r = -1;
+        }
+        wlanFreeBuffer(ctx, *(void **)(msg + 0x18));
+        return r;
+    }
+    case 260: case 266:
+        if (f != 0)
+            return -1;
+        *(s32 *)(arg + 0) = *(s32 *)(msg + 0x10);
+        return 0;
+    case 261: case 262:
+        *(u16 *)(arg + 2) = *(u16 *)(msg + 0x12);
+        arg[0] = 8;
+        arg[1] = msg[0x11];
+        return 0;
+    case 264:
+        if (f != 0)
+            return -1;
+        *(s32 *)(arg + 4) = *(s32 *)(msg + 0x14);
+        return 0;
+    case 267: case 268:
+        *(s32 *)(arg + 0) = *(s32 *)(msg + 0x10);
+        return 0;
+    case 518: case 519: case 520: case 521:
+        *(s32 *)(arg + 0) = *(s32 *)(msg + 0x10);
+        *(s32 *)(arg + 4) = *(s32 *)(msg + 0x14);
+        return (f != 0) ? -1 : 0;
+    case 522: case 524: case 526:
+        if (f != 0)
+            return -1;
+        *(s32 *)(arg + 4) = *(s32 *)(msg + 0x14);
+        *(u16 *)(arg + 0) = *(u16 *)(msg + 0x10);
+        return 0;
+    case 769: {
+        s32 r1, r2;
+        u8 cmdbuf[8];
+        if (f != 0)
+            return -1;
+        if (*(u16 *)(hwDev + 0x7C) != 1)
+            return 0;
+        *(u16 *)cmdbuf = 44;
+        *(s32 *)(cmdbuf + 4) = 56;
+        r1 = wlanChipMethodD0(hwDev, 525, cmdbuf);
+        if (r1 >= 0) {
+            *(u16 *)cmdbuf = 45;
+            *(s32 *)(cmdbuf + 4) = 4;
+            r2 = wlanChipMethodD0(hwDev, 525, cmdbuf);
+            if (r2 >= 0)
+                return 0;
+        }
+        sub_e510(hwDev, 1, 0);
+        return -1;
+    }
+    case 1283:
+        if (f != 0)
+            return -1;
+        *(s32 *)(arg + 4) = *(s32 *)(msg + 0x14);
+        *(s32 *)(arg + 0) = *(s32 *)(msg + 0x10);
+        return 0;
+    default:
+        return 0;
+    }
 }
 /*
  * Submit a queued transmit frame to the chip (retail 0x13770), called from the
