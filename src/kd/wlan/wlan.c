@@ -5012,6 +5012,60 @@ s32 sub_af00(void *hwDev)
 }
 
 /*
+ * Chip interrupt wait/dispatch (retail 0x138c0), called from sub_f228 and the
+ * worker. Waits up to `ms` milliseconds for the chip event flag (chip+0x34) bit
+ * 2. If the event fired, clears it and returns 0. Otherwise it polls status
+ * register 84, acknowledging pending bits 1/2 by re-posting them to the event
+ * flag, and either returns 0 (bit 4 already pending) or enters the completion
+ * loop: write 4 to register 86, run sub_b06c, abort with -1 if that fails, and
+ * when sub_af00 reports status 0x88 re-read and acknowledge the status bits.
+ * The loop ends (returning 0, having cleared the event flag) once status bit 4
+ * is set.
+ */
+s32 sub_138c0(void *hwDev, u32 ms)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    SceUID ev = *(SceUID *)(chip + 0x34);
+    u32 outbits;
+    SceUInt timeout = ms * 1000;
+    SceUInt *toPtr = (timeout != 0) ? &timeout : NULL;
+    u8 buf = 0;
+
+    if (sceKernelWaitEventFlag(ev, 4, SCE_KERNEL_EW_OR, &outbits, toPtr) == 0) {
+        sceKernelClearEventFlag(ev, ~4u);
+        return 0;
+    }
+
+    wlanHwRegRead(hwDev, 84, &buf);
+    if (buf & 2)
+        sceKernelSetEventFlag(ev, 2);
+    if (buf & 1)
+        sceKernelSetEventFlag(ev, 1);
+    if (buf & 4) {
+        sceKernelClearEventFlag(ev, ~4u);
+        return 0;
+    }
+
+    for (;;) {
+        buf = 4;
+        wlanHwRegWrite(hwDev, 86, &buf);
+        if (sub_b06c(hwDev, ms) == -1)
+            return -1;
+        if (sub_af00(hwDev)) {
+            wlanHwRegRead(hwDev, 84, &buf);
+            if (buf & 2)
+                sceKernelSetEventFlag(ev, 2);
+            if (buf & 1)
+                sceKernelSetEventFlag(ev, 1);
+        }
+        if (buf & 4) {
+            sceKernelClearEventFlag(ev, ~4u);
+            return 0;
+        }
+    }
+}
+
+/*
  * Low-level receive helper (retail 0x136b0), called by wlanChipMethodCC. If the
  * controller is busy (hwDev+8 bit 0x20) it bails. Otherwise it reads the pending
  * frame length from register 64, rounds it up to a multiple of 4 and rejects
