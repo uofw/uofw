@@ -940,6 +940,40 @@ int sub_be6c(int arg0, int arg1)
 }
 
 /*
+ * Set up a normal DMA transfer on the device channel (retail 0xbb94). Assigns
+ * the channel (retrying across a quit/dequeue if the DMA operation is busy and
+ * the quit succeeds), registers the no-op completion callback, then programs a
+ * normal transfer: `len` rounded up to whole words is OR'd into the control
+ * word together with the terminate bit 0x80000000, and the two addresses are
+ * masked to their physical 0x1FFFFFFF range. Returns 0 on success, -1 on any
+ * failure. Takes its 5th and 6th arguments in t0/t1 per the kernel ABI.
+ */
+s32 sub_bb94(void *hwDev, u32 addrA, u32 addrB, u32 ctrl, s32 chCfg, s32 len)
+{
+    sceKernelDmaOperation *op = *(sceKernelDmaOperation **)((u8 *)hwDev + 0xE8);
+    u32 words = (u32)((s32)len >> 2) + (((u32)len & 3) != 0);
+    u32 control = ctrl | words;
+    s32 r;
+
+    for (;;) {
+        r = sceKernelDmaOpAssign(op, 0xFF, 0xFF, chCfg, 0);
+        if (r >= 0)
+            break;
+        r = sceKernelDmaOpQuit(op);
+        sceKernelDmaOpDeQueue(op);
+        if (r != 0)
+            return -1;
+    }
+
+    if (sceKernelDmaOpSetCallback(op, sub_be6c, (int)hwDev) < 0)
+        return -1;
+
+    r = sceKernelDmaOpSetupNormal(op, (u32)chCfg, addrB & 0x1FFFFFFF,
+                                  addrA & 0x1FFFFFFF, control | 0x80000000);
+    return (r < 0) ? -1 : 0;
+}
+
+/*
  * Synchronise the device DMA operation (retail 0xaf30). When `poll` is set it
  * first issues a non-blocking sync (sceKernelDmaOpSync(op, 0, 0)); a result of
  * 0 or more, or any error other than -1, is returned directly, and only the
