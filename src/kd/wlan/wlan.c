@@ -4959,6 +4959,46 @@ s32 sub_170ec(void *ctx, s32 cmd, void *arg2)
 }
 
 /*
+ * Chip pending-state bit manager (retail 0x155dc), called from sub_138c0.
+ * Updates bits 0/1 of the chip word at chip+0x78 according to `mode`: mode 1
+ * sets bit 0 and mode 2 sets bit 1 (and, when the bit was previously clear,
+ * pulses the transfer event flag hwDev+0x10 with mask 8); mode -2 clears bit 0
+ * and mode -3 clears bit 1. Any other mode is a no-op. Always returns 0.
+ */
+s32 sub_155dc(void *hwDev, s32 mode)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    u32 *pflags = (u32 *)(chip + 0x78);
+    u32 f = *pflags;
+
+    switch (mode) {
+    case 1:
+        if ((f & 1) == 0) {
+            *pflags = f | 1;
+            sceKernelSetEventFlag(*(SceUID *)((u8 *)hwDev + 0x10), 8);
+        }
+        break;
+    case 2:
+        if ((f & 2) == 0) {
+            *pflags = f | 2;
+            sceKernelSetEventFlag(*(SceUID *)((u8 *)hwDev + 0x10), 8);
+        }
+        break;
+    case -2:
+        if ((f & 1) != 0)
+            *pflags = f & ~1u;
+        break;
+    case -3:
+        if ((f & 2) != 0)
+            *pflags = f & ~2u;
+        break;
+    default:
+        break;
+    }
+    return 0;
+}
+
+/*
  * Low-level receive helper (retail 0x136b0), called by wlanChipMethodCC. If the
  * controller is busy (hwDev+8 bit 0x20) it bails. Otherwise it reads the pending
  * frame length from register 64, rounds it up to a multiple of 4 and rejects
