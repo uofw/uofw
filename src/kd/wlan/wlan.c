@@ -4898,6 +4898,30 @@ s32 sub_8f80(void *hwDev, s32 mode)
 }
 
 /*
+ * Locked bulk-receive loop (retail 0xf33c): take the chip's receive semaphore
+ * (chip+0x3C), and for a short transfer (count < 64) arm the engine with
+ * sub_8f80 mode 2 beforehand and mode 3 afterwards. Repeatedly issues the bulk
+ * read command (wlanHwCmdReadBulk, cmd 256, length = count truncated to 16 bits)
+ * until at least `count` bytes have been transferred, then releases the
+ * semaphore. Always returns 0.
+ */
+s32 sub_f33c(void *hwDev, void *buf, s32 count)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    SceUID sema = *(SceUID *)(chip + 0x3C);
+
+    sceKernelWaitSema(sema, 1, NULL);
+    if (count < 64)
+        sub_8f80(hwDev, 2);
+    while (wlanHwCmdReadBulk(hwDev, 256, (u16)count, buf) < count)
+        ;
+    if (count < 64)
+        sub_8f80(hwDev, 3);
+    sceKernelSignalSema(sema, 1);
+    return 0;
+}
+
+/*
  * Low-level receive helper (retail 0x136b0), called by wlanChipMethodCC. If the
  * controller is busy (hwDev+8 bit 0x20) it bails. Otherwise it reads the pending
  * frame length from register 64, rounds it up to a multiple of 4 and rejects
