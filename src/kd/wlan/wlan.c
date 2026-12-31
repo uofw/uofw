@@ -5066,6 +5066,43 @@ s32 sub_138c0(void *hwDev, u32 ms)
 }
 
 /*
+ * Frame transmit helper (retail 0xf228). Under the chip send semaphore
+ * (chip+0x3C): bail with -1 if the controller is busy (hwDev+8 bit 0x20);
+ * otherwise program the transmit length register 68 with `len` (16 bits,
+ * -1 on write error), arm the engine (sub_8f80 mode 1) and wait for it
+ * (sub_138c0, 200 ms) re-arming the length register if that wait did not
+ * complete cleanly. Then issue the bulk write command (wlanHwCmdWrite, cmd
+ * 256) for `buf`, acknowledge status register 84 with 0xFB, disarm the engine
+ * (sub_8f80 mode 3) and release the semaphore. Returns 0 on success.
+ */
+s32 sub_f228(void *hwDev, void *buf, s32 len)
+{
+    u8 *chip = *(u8 **)((u8 *)hwDev + 0xB8);
+    SceUID sema = *(SceUID *)(chip + 0x3C);
+    u16 len16 = (u16)len;
+    u8 ack;
+
+    sceKernelWaitSema(sema, 1, NULL);
+    if ((*(u32 *)((u8 *)hwDev + 8) & 0x20) != 0) {
+        sceKernelSignalSema(sema, 1);
+        return -1;
+    }
+    if (wlanHwReg16Write(hwDev, 68, &len16) < 0) {
+        sceKernelSignalSema(sema, 1);
+        return -1;
+    }
+    sub_8f80(hwDev, 1);
+    if (sub_138c0(hwDev, 200) != 0)
+        wlanHwReg16Write(hwDev, 68, &len16);
+    wlanHwCmdWrite(hwDev, 256, len16, buf);
+    ack = (u8)-5;
+    wlanHwRegWrite(hwDev, 84, &ack);
+    sub_8f80(hwDev, 3);
+    sceKernelSignalSema(sema, 1);
+    return 0;
+}
+
+/*
  * Low-level receive helper (retail 0x136b0), called by wlanChipMethodCC. If the
  * controller is busy (hwDev+8 bit 0x20) it bails. Otherwise it reads the pending
  * frame length from register 64, rounds it up to a multiple of 4 and rejects
