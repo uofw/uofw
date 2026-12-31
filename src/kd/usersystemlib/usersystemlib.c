@@ -33,14 +33,14 @@ static s32 g_cmdList[CMD_LIST_SIZE]; // 2c00
 // module_start
 s32 _UsersystemLibInit(SceSize argSize __attribute__((unused)), const void *argBlock __attribute__((unused)))
 {
-    // InterruptManager_EEE43F47
+    // sceKernelRegisterUserSpaceIntrStack
     sceKernelRegisterUserSpaceIntrStack(
         (s32)g_stack, // 0xBC0
         STACK_SIZE, // 0x2000
         (s32)&g_thread // 0x2BC0
     );
 
-    // SysMemUserForUser_A6848DF8
+    // sceKernelSetUsersystemLibWork
     sceKernelSetUsersystemLibWork(
         g_cmdList, // 0x2C00
         sceGe_lazy_31129B95, // 0x140

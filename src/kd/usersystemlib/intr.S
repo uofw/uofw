@@ -14,7 +14,7 @@
     .global sceKernelIsCpuIntrEnable
 
 ##
-# Kernel_Library_092968F4
+# sceKernelCpuSuspendIntr
 ##
 
     .ent sceKernelCpuSuspendIntr
@@ -33,7 +33,7 @@ sceKernelCpuSuspendIntr:
     .end sceKernelCpuSuspendIntr
 
 ##
-# Kernel_Library_5F10D406
+# sceKernelCpuResumeIntr
 ##
 
     .ent sceKernelCpuResumeIntr
@@ -51,7 +51,7 @@ sceKernelCpuResumeIntr:
     .end sceKernelCpuResumeIntr
 
 ##
-# Kernel_Library_3B84732D
+# sceKernelCpuResumeIntrWithSync
 ##
 
     .ent sceKernelCpuResumeIntrWithSync
@@ -73,7 +73,7 @@ sceKernelCpuResumeIntrWithSync:
     .end sceKernelCpuResumeIntrWithSync
 
 ##
-# Kernel_Library_47A0B729
+# sceKernelIsCpuIntrSuspended
 ##
 
     .ent sceKernelIsCpuIntrSuspended
@@ -83,7 +83,7 @@ sceKernelIsCpuIntrSuspended:
     .end sceKernelIsCpuIntrSuspended
 
 ##
-# Kernel_Library_B55249D2
+# sceKernelIsCpuIntrEnable
 ##
 
     .ent sceKernelIsCpuIntrEnable
