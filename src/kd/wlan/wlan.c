@@ -5657,6 +5657,79 @@ static void sub_1582c(void *hwDevp)
 __attribute__((noipa)) static void sub_cf00(void *hwDev) { (void)hwDev; }
 
 /*
+ * Chip-event notification handlers (retail 0xd000-0xe000 and 0x11000-0x13000).
+ *
+ * These are the targets of the fault-dispatcher sub_cf00's two function-pointer
+ * tables (module data 0x19080 and 0x19140). Each decodes one chip event from the
+ * raw event packet `ev` (the body that follows the 4-byte header of the chip
+ * receive buffer) and builds a 188-byte host notification message, which it posts
+ * to the control mailbox at hwDev+0xF8. The 16-bit event fields are stored
+ * big-endian in the packet, so each is read as (ev[hi] << 8) | ev[lo].
+ *
+ * WIP: external linkage until sub_cf00 and its dispatch tables are reversed; the
+ * final module makes them static (they are address-taken by the tables).
+ */
+s32 sub_119e0(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8)  = 514;
+    *(u32 *)((u8 *)msg + 12) = ((u32)ev[7] << 8) | ev[6];
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_11c48(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8)  = 3;
+    *(u32 *)((u8 *)msg + 12) = ((u32)ev[11] << 8) | ev[10];
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_11cc8(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8)  = 4;
+    *(u32 *)((u8 *)msg + 12) = ((u32)ev[7] << 8) | ev[6];
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_11e90(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8)  = 10;
+    *(u32 *)((u8 *)msg + 12) = ((u32)ev[7] << 8) | ev[6];
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_11f10(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8)  = 11;
+    *(u32 *)((u8 *)msg + 12) = ((u32)ev[7] << 8) | ev[6];
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+/*
  * Byte-swap a buffer in place (retail 0xb398). Each full 32-bit word is
  * endian-reversed; a trailing partial word of 1..3 bytes is reversed and then
  * left-shifted so its meaningful bytes keep the high end of the word. Used by
