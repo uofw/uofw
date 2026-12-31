@@ -6480,6 +6480,7 @@ s32 sub_de20(void *hwDev, const u8 *ev)
  * fifth (kernel-ABI) argument register. NOT YET REVERSED - WIP stub.
  */
 static s32 sub_12e24(const u8 *src, u32 field, u32 count, const u8 *p14, void *buf);
+static s32 sub_3db0(s32 chan);
 
 /*
  * 0x11b7c: posts a scan-result list (type 2). When the event reports a non-zero
@@ -6510,15 +6511,249 @@ s32 sub_11b7c(void *hwDev, const u8 *ev)
     return 0;
 }
 
+/*
+ * 0x3db0: maps an 802.11 DS-parameter channel number to its stored value.
+ * NOT YET REVERSED - WIP stub.
+ */
+__attribute__((noipa)) static s32 sub_3db0(s32 chan)
+{
+    (void)chan;
+    return 0;
+}
+
+/*
+ * 0x12e24: parse a scan-result event payload into fixed 152-byte descriptors.
+ *
+ * "src" points at the first packed record, "field" bounds the total payload,
+ * "count" (low byte) is the number of records, "p14" is a per-record type
+ * array and "buf" the output array (fifth kernel-ABI argument). Each record is
+ * [len:2][BSSID:6][timestamp:8][interval:2][capability:2][IEs...]; the parser
+ * copies the fixed fields, reshuffles the capability bits, then walks the
+ * information elements (SSID, rates, DS, RSN and WPA/vendor cipher lists),
+ * writing flags and values into the descriptor. Returns the records written.
+ */
 __attribute__((noipa)) static s32 sub_12e24(const u8 *src, u32 field, u32 count,
                                             const u8 *p14, void *buf)
 {
-    (void)src;
-    (void)field;
-    (void)count;
-    (void)p14;
-    (void)buf;
-    return 0;
+    static const u8 ouiWpa[4] = { 0x00, 0x50, 0xF2, 0x01 };
+    static const u8 ouiAlt[4] = { 0x00, 0x04, 0x1F, 0x00 };
+    static const u8 ouiRsn[3] = { 0x00, 0x0F, 0xAC };
+    u8 wpaBuf[4], altBuf[4], rsnBuf[3];
+    u32 n = count & 0xFF;
+    s32 remaining;
+    u32 recIdx;
+    u8 *rec;
+
+    if (n >= 17)
+        return 0;
+    memset(buf, 0, n * 152);
+    remaining = (s32)field;
+    if (remaining <= 0 || n == 0)
+        return 0;
+
+    rec = (u8 *)buf;
+    recIdx = 0;
+    while (1) {
+        u16 reclen = (u16)(src[0] | (src[1] << 8));
+        const u8 *ie;
+        u32 rem;
+        u16 cap;
+        u32 capStatus;
+
+        if (remaining < (s32)reclen)
+            break;
+
+        *(u32 *)(rec + 0) = 152;
+        *(u32 *)(rec + 56) = 36;
+        __builtin_memcpy(rec + 4, src + 2, 6);                  /* BSSID */
+        if ((u16)((reclen - 6) & 0xFFFF) < 12)
+            break;
+
+        *(u32 *)(rec + 44) = p14[recIdx];
+        __builtin_memcpy(rec + 112, src + 8, 8);                /* timestamp */
+        *(u32 *)(rec + 60) = (u32)(src[16] | (src[17] << 8));   /* interval */
+
+        cap = (u16)(src[18] | (src[19] << 8));
+        capStatus = (cap & 0xFF)
+                  | (((cap >> 10) & 1) << 8)
+                  | (((cap >> 11) & 1) << 9)
+                  | (((cap >> 13) & 1) << 10);
+        *(u32 *)(rec + 92) = (capStatus & 2) ? 0 : 1;
+        *(u32 *)(rec + 48) = capStatus;
+
+        ie = src + 20;
+        rem = (u16)((reclen - 18) & 0xFFFF);
+
+        if (rem < 385) {
+            while (rem >= 3) {
+                u8 ieId = ie[0];
+                u8 ieLen = ie[1];
+                const u8 *d = ie + 2;
+
+                if (rem < ieLen || ieLen == 0) {
+                    ie += rem;
+                    rem = 0;
+                    break;
+                }
+
+                switch (ieId) {
+                case 0: {                               /* SSID */
+                    u16 slen = (ieLen >= 33) ? 32 : ieLen;
+                    *(u16 *)(rec + 10) = slen;
+                    memcpy(rec + 12, d, slen & 0xFFFF);
+                    break;
+                }
+                case 1: {                               /* supported rates */
+                    u32 nr = (ieLen < 9) ? ieLen : 8;
+                    u8 *o = rec + 96;
+                    u32 k;
+                    for (k = 0; k < nr; k++) {
+                        o[0] = (d[k] & 0x80) ? 0 : 1;
+                        o[1] = d[k] & 0x7F;
+                        o += 2;
+                    }
+                    break;
+                }
+                case 2:
+                    *(u32 *)(rec + 76) = 16;
+                    *(u32 *)(rec + 52) = 0;
+                    *(u32 *)(rec + 80) = d[3];
+                    *(u32 *)(rec + 84) = d[2];
+                    *(u32 *)(rec + 88) = (u32)(d[0] | (d[1] << 8));
+                    break;
+                case 3:                                 /* DS parameter set */
+                    *(u32 *)(rec + 52) = 1;
+                    *(u32 *)(rec + 76) = sub_3db0(d[0]);
+                    break;
+                case 4:
+                    rec[68] = d[0];
+                    rec[69] = d[1];
+                    *(u16 *)(rec + 70) = (u16)(d[2] | (d[3] << 8));
+                    *(u16 *)(rec + 72) = (u16)(d[4] | (d[5] << 8));
+                    break;
+                case 6:
+                    *(u32 *)(rec + 64) = (u32)(d[0] | (d[1] << 8));
+                    break;
+                case 48: {                              /* RSN */
+                    const u8 *q = ie + 4;
+                    u16 pc, ac, i;
+                    rec[142] = 1;
+                    __builtin_memcpy(rsnBuf, ouiRsn, 3);
+                    if (memcmp(q, rsnBuf, 3) == 0) {
+                        switch (q[3]) {
+                        case 1:  rec[143] |= 0x1; break;
+                        case 2:  rec[143] |= 0x4; break;
+                        case 4:  rec[143] |= 0x8; break;
+                        default: rec[143] |= 0x80; break;
+                        }
+                    } else {
+                        rec[143] |= 0x80;
+                    }
+                    q += 4;
+                    pc = (u16)(q[0] | (q[1] << 8));
+                    q += 2;
+                    for (i = 0; i < pc; i++) {
+                        if (memcmp(q, rsnBuf, 3) != 0) {
+                            rec[144] |= 0x80;
+                        } else {
+                            switch (q[3]) {
+                            case 2:  rec[144] |= 0x4; break;
+                            case 4:  rec[144] |= 0x8; break;
+                            default: rec[144] |= 0x80; break;
+                            }
+                        }
+                        q += 4;
+                    }
+                    ac = (u16)(q[0] | (q[1] << 8));
+                    q += 2;
+                    for (i = 0; i < ac; i++) {
+                        if (memcmp(q, rsnBuf, 3) != 0) {
+                            rec[145] |= 0x80;
+                        } else {
+                            switch (q[3]) {
+                            case 1:  rec[145] |= 0x1; break;
+                            case 2:  rec[145] |= 0x2; break;
+                            default: rec[145] |= 0x80; break;
+                            }
+                        }
+                        q += 4;
+                    }
+                    break;
+                }
+                case 221: {                             /* vendor-specific */
+                    __builtin_memcpy(wpaBuf, ouiWpa, 4);
+                    __builtin_memcpy(altBuf, ouiAlt, 4);
+                    if (memcmp(d, wpaBuf, 4) == 0) {    /* WPA */
+                        const u8 *q = ie + 8;
+                        u16 pc, ac, i;
+                        rec[136] = 1;
+                        if (memcmp(q, wpaBuf, 3) == 0) {
+                            switch (q[3]) {
+                            case 1:  rec[137] |= 0x1; break;
+                            case 2:  rec[137] |= 0x4; break;
+                            case 4:  rec[137] |= 0x8; break;
+                            default: rec[137] |= 0x80; break;
+                            }
+                        } else {
+                            rec[137] |= 0x80;
+                        }
+                        q += 4;
+                        pc = (u16)(q[0] | (q[1] << 8));
+                        q += 2;
+                        for (i = 0; i < pc; i++) {
+                            if (memcmp(q, wpaBuf, 3) != 0) {
+                                rec[138] |= 0x80;
+                            } else {
+                                switch (q[3]) {
+                                case 2:  rec[138] |= 0x4; break;
+                                case 4:  rec[138] |= 0x8; break;
+                                default: rec[138] |= 0x80; break;
+                                }
+                            }
+                            q += 4;
+                        }
+                        ac = (u16)(q[0] | (q[1] << 8));
+                        q += 2;
+                        for (i = 0; i < ac; i++) {
+                            if (memcmp(q, wpaBuf, 3) != 0) {
+                                rec[139] |= 0x80;
+                            } else {
+                                switch (q[3]) {
+                                case 1:  rec[139] |= 0x1; break;
+                                case 2:  rec[139] |= 0x2; break;
+                                default: rec[139] |= 0x80; break;
+                                }
+                            }
+                            q += 4;
+                        }
+                    } else if (memcmp(d, altBuf, 4) == 0) {
+                        if (ie[5] == 0) {
+                            rec[128] = ie[7];
+                            rec[129] = ie[8];
+                            rec[130] = ie[9];
+                            rec[131] = ie[10];
+                            rec[132] = ie[11];
+                        }
+                    }
+                    break;
+                }
+                default:
+                    break;
+                }
+
+                rem = (u16)((rem - ieLen - 2) & 0xFFFF);
+                ie += ieLen + 2;
+            }
+        }
+
+        src += reclen + 2;
+        remaining -= reclen;
+        recIdx++;
+        if (remaining <= 0 || recIdx >= n)
+            break;
+        rec += 152;
+    }
+    return (s32)recIdx;
 }
 
 s32 sub_11f90(void *hwDev, const u8 *ev)
