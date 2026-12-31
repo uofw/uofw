@@ -1420,6 +1420,44 @@ s32 wlanHwRegWrite(void *hwDev, u32 reg, const u8 *pVal)
     return r;
 }
 
+/*
+ * Locked 16-bit register read (inferred name): take the controller semaphore,
+ * read two bytes of register `reg`, byte-swap them in place into *out, release.
+ * Unlike the 8-bit read the result is returned raw (no clamp to -1).
+ * WIP: external linkage until the command tree that calls it is reversed.
+ */
+s32 wlanHwReg16Read(void *hwDev, u32 reg, u16 *out)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    s32 r;
+
+    *out = 0;
+    sceKernelWaitSema(x->sema, 1, NULL);
+    r = wlanMmioRead(x, reg, 2, (u8 *)out);
+    *out = __builtin_bswap16(*out);
+    sceKernelSignalSema(x->sema, 1);
+    return r;
+}
+
+/*
+ * Locked 16-bit register write (inferred name): take the controller semaphore,
+ * byte-swap the halfword *pVal and write it to register `reg`, release. Error
+ * codes clamp to -1.
+ * WIP: external linkage until the command tree that calls it is reversed.
+ */
+s32 wlanHwReg16Write(void *hwDev, u32 reg, const u16 *pVal)
+{
+    WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
+    s32 r;
+
+    sceKernelWaitSema(x->sema, 1, NULL);
+    r = wlanMmioWrite(x, reg, (s16)__builtin_bswap16(*pVal), 2);
+    if (r < -1)
+        r = -1;
+    sceKernelSignalSema(x->sema, 1);
+    return r;
+}
+
 /* ------------------------------------------------------------------------- */
 /* Controller bring-up helpers (command/protocol layer; names inferred).     */
 /* ------------------------------------------------------------------------- */
