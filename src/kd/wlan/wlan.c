@@ -6174,6 +6174,39 @@ s32 sub_ebf4(void *hwDev, const u8 *ev)
     return 0;
 }
 
+s32 sub_12584(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *dev = *(void **)((u8 *)hwDev + 0xB8);
+    const u8 *pkt = *(u8 **)((u8 *)dev + 0x40) + 4;
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    (void)ev;
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 16;
+    if ((((u32)pkt[7] << 8) | pkt[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
+s32 sub_1261c(void *hwDev, const u8 *ev)
+{
+    WlanContext *ctx = *(WlanContext **)((u8 *)hwDev + 0xFC);
+    void *msg = wlanAllocateBuf(ctx, 188);
+
+    memset(msg, 0, 188);
+    *(u32 *)((u8 *)msg + 8) = 772;
+    if ((((u32)ev[7] << 8) | ev[6]) != 0)
+        *(s32 *)((u8 *)msg + 12) = -1;
+    else
+        *(s32 *)((u8 *)msg + 12) = 0;
+    sceKernelSendMbx(*(SceUID *)((u8 *)hwDev + 0xF8), msg);
+    return 0;
+}
+
 /*
  * Byte-swap a buffer in place (retail 0xb398). Each full 32-bit word is
  * endian-reversed; a trailing partial word of 1..3 bytes is reversed and then
