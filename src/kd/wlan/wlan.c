@@ -46,6 +46,8 @@ extern int sceKernelTerminateThread(SceUID thid);
 extern int sceKernelWakeupThread(SceUID thid);
 extern int sceKernelDeleteMbx(SceUID mbxid);
 extern int sceKernelCancelSema(SceUID semaId, int newCount, int *numWaitThreads);
+extern int sceKernelNotifyCallback(SceUID cb, int arg2);
+extern s64 sceKernelGetSystemTimeWide(void);
 
 /*
  * sceNetIfhandle_driver imports (external library, no uOFW module yet; linked
@@ -3572,6 +3574,10 @@ s32 sceWlanDrv_driver_EDD207B1(s32 index, const u8 *id)
  * seeded) the generator is inert and always denies.
  */
 static u32 g_gpChipTimeoutUs;       /* module data +0x148: chip op timeout (us), default 5,000,000 */
+/* module data +0x14C: latched once (under the HAL lock) the first time a scan
+ * turns up a beacon whose entry flag word (+8) has bit 0 set, so the worker is
+ * told "scan has results" (message 0x80000010) exactly one time. */
+static u32 g_wlanScanResultPosted;
 static u32 g_gpThrottleCount;       /* module data +0x150: GFSR range / modulus  */
 static u32 g_gpThrottleBase;        /* module data +0x154: window length (seconds) */
 static u32 g_gpThrottleUntilA;      /* module data +0x15C: open-token deadline    */
@@ -5412,8 +5418,139 @@ static void sub_15cd8(void *hwDev)
     t = __builtin_bswap32(t);
     __builtin_memcpy(entry + 0x24, &t, 4);
 }
-/* 0x1582c: command-complete follow-up. */
-__attribute__((noipa)) static void sub_1582c(void *hwDev) { (void)hwDev; }
+/*
+ * 0x1582c: scan-result ingest. Latches the chip's receive buffer (sub_136b0),
+ * clears HostEvent bit 1, and - if a scan descriptor is active (+0x548) and the
+ * buffer's two u16 header fields (at +16 and +18) multiply out to the payload
+ * length - folds each of the hdrB fixed-size (hdrA-byte) beacon records into the
+ * live scan table: a record whose 6-byte BSSID already appears is refreshed in
+ * place (flags, wide timestamp, fixed fields, variable tail) and its per-slot
+ * bookkeeping updated (the hit counters at +0x588, the channel/rate bitmaps at
+ * +0x5CA with the shift at +0x54E, and the +0x5CC / +0x5DC state words). The
+ * first flagged beacon of a scan posts a one-time "results" message
+ * (0x80000010) to the worker. Finally notifies the scan callback and marks the
+ * chip method done (+0x70).
+ */
+static void sub_1582c(void *hwDevp)
+{
+    u8 *hwDev = (u8 *)hwDevp;
+    u8 *chip = *(u8 **)(hwDev + 0xB8);
+    WlanContext *ctx;
+    s32 buflen;
+    s32 idx = 0;
+
+    if (*(s32 *)(chip + 0x74) == 1)
+        return;
+    ctx = *(WlanContext **)(hwDev + 0xFC);
+
+    *(s32 *)(chip + 0x48) = sub_136b0(hwDev, *(void **)(chip + 0x50), (void *)4564);
+    sceKernelClearEventFlag(*(SceUID *)(chip + 0x34), ~2u);
+    buflen = *(s32 *)(chip + 0x48);
+    if (buflen == 0)
+        return;
+
+    if (*(s16 *)(hwDev + 0x548) != 0) {
+        u8 *buf = *(u8 **)(chip + 0x50);
+        u8 *ent = buf + 20;
+        u32 hdrA = buf[16] | (buf[17] << 8);
+        u32 hdrB = buf[18] | (buf[19] << 8);
+
+        if ((u32)(buflen - 20) == hdrA * hdrB
+            && hdrA >= 25 && (u32)*(s16 *)(hwDev + 0x54C) >= hdrA) {
+            s64 ts = sceKernelGetSystemTimeWide();
+            s32 flags = sceKernelCpuSuspendIntr();
+            s32 doBcast;
+
+            if (hdrB != 0) {
+                u32 counter = 0;
+
+                do {
+                    s32 count = *(s16 *)(hwDev + 0x54A);
+                    u8 *match = NULL;
+                    s32 mi = 0;
+                    s32 i;
+
+                    for (i = 0; i < count; i++) {
+                        u8 *e = ((u8 **)*(u8 **)(hwDev + 0x55C))[i];
+                        if (memcmp(ent + 6, e, 6) == 0) {
+                            match = e;
+                            mi = i;
+                            break;
+                        }
+                    }
+                    if (match != NULL) {
+                        u8 *sub = *(u8 **)(match + 0x18);
+
+                        *(u32 *)(match + 8) |= 1;
+                        *(u32 *)(match + 0x10) = (u32)ts;
+                        *(u32 *)(match + 0x14) = (u32)((u64)ts >> 32);
+                        __builtin_memcpy(sub, ent, 6);
+                        __builtin_memcpy(sub + 6, ent + 6, 6);
+                        sub[12] = ent[20];
+                        sub[13] = ent[21];
+                        sub[14] = ent[22];
+                        sub[15] = ent[23];
+                        memcpy(sub + 16, ent + 24, hdrA - 24);
+
+                        if (*(s32 *)(hwDev + 0x570) != 0) {
+                            s32 shift = *(s16 *)(hwDev + 0x54E);
+                            s32 entBits = (ent[23] << 8) | ent[22];
+                            u16 chmask;
+
+                            ((s32 *)(hwDev + 0x588))[mi] += 1;
+                            if (((entBits >> shift) & 1) != 0) {
+                                if (*(s32 *)(hwDev + 0x5DC) == 0) {
+                                    *(s32 *)(hwDev + 0x5DC) = 1;
+                                    *(s32 *)(hwDev + 0x5CC) =
+                                        *(s32 *)(hwDev + 0x5D4) - 1;
+                                }
+                                *(u32 *)(match + 8) |= 0x10000;
+                            } else {
+                                *(u32 *)(match + 8) &= ~0x10000u;
+                                idx++;
+                            }
+                            chmask = *(u16 *)(hwDev + 0x5CA);
+                            if (((chmask >> mi) & 1) != 0
+                                && ((entBits >> mi) & 1) != 0)
+                                *(u16 *)(hwDev + 0x5CA) = chmask & ~(1u << mi);
+                        }
+                    }
+                    ent += hdrA;
+                    counter = (counter + 1) & 0xFFFF;
+                } while (counter < hdrB);
+            }
+
+            doBcast = 0;
+            if (g_wlanScanResultPosted == 0) {
+                u8 *first = ((u8 **)*(u8 **)(hwDev + 0x55C))[0];
+                if ((*(u32 *)(first + 8) & 1) != 0) {
+                    g_wlanScanResultPosted = 1;
+                    doBcast = 1;
+                }
+            }
+            sceKernelCpuResumeIntr(flags);
+
+            if (doBcast != 0) {
+                void *m = wlanAllocateBuf(ctx, 36);
+
+                if (m != NULL) {
+                    *(u32 *)((u8 *)m + 8) = 0x80000010;
+                    *(void **)((u8 *)m + 0x18) = NULL;
+                    if (sceKernelSendMbx(*(SceUID *)((u8 *)ctx + 0x174), m) != 0)
+                        wlanFreeBuffer(ctx, m);
+                }
+            }
+        }
+    }
+
+    if (*(s32 *)(hwDev + 0x570) != 0) {
+        if (idx == (s32)*(s16 *)(hwDev + 0x54A) - 1)
+            *(s32 *)(hwDev + 0x5DC) = 0;
+    }
+    if (*(s32 *)((u8 *)ctx + 0x1CC) > 0)
+        sceKernelNotifyCallback(*(s32 *)((u8 *)ctx + 0x1CC), 2);
+    *(s32 *)(chip + 0x70) = 1;
+}
 /* 0x168ec: reset-request handler. */
 __attribute__((noipa)) static void sub_168ec(void *hwDev) { (void)hwDev; }
 /* 0xcf00: chip-fault handler (event bit 0x10). */
