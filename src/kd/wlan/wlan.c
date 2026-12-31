@@ -5589,8 +5589,60 @@ static s32 sub_1625c(void *hwDev, s32 a, s32 b, s32 c, s32 d)
 }
 /* 0x0be4 */ static s32 sub_be4(void *iface)  { (void)iface; return 0; }
 
-/* 0x8bf0: low-level device-object constructor, result stored at ctx->hwDev. */
-__attribute__((noipa)) static void *sub_8bf0(WlanContext *ctx) { (void)ctx; return NULL; }
+/*
+ * Low-level WLAN HAL device-object constructor (retail 0x8bf0). Allocates and
+ * zeroes a 1520-byte device object, fills in its table of hardware MMIO
+ * register addresses (0xBD3000xx), creates the HAL event flag, the MS host
+ * lock semaphore and event flag, the command mailbox and a DMA operation, and
+ * records the owning context plus the 512-byte aligned scratch region. Returns
+ * the object, or NULL when the allocation fails. Result is stored at ctx->hwDev.
+ */
+static void *sub_8bf0(WlanContext *ctx)
+{
+    u8 *dev = (u8 *)wlanAllocateBuf(ctx, 1520);
+
+    if (dev != NULL) {
+        u8 *aligned;
+
+        memset(dev, 0, 1520);
+
+        /* Hardware register-address map (WLAN HAL MMIO at 0xBD300000). */
+        *(u32 *)(dev + 0x14) = 0xBD300000;
+        *(u32 *)(dev + 0x18) = 0xBD300030;
+        *(u32 *)(dev + 0x1C) = 0xBD300034;
+        *(u32 *)(dev + 0x20) = 0xBD300038;
+        *(u32 *)(dev + 0x24) = 0xBD30003C;
+        *(u32 *)(dev + 0x28) = 0xBD300040;
+        *(u32 *)(dev + 0x2C) = 0xBD300002;
+        *(u32 *)(dev + 0x30) = 0xBD300000;
+        *(u32 *)(dev + 0x34) = 0xBD300004;
+        *(u32 *)(dev + 0x38) = 0xBD300008;
+        *(u32 *)(dev + 0x3C) = 0xBD30000C;
+        *(u32 *)(dev + 0x40) = 0xBD300010;
+        *(u32 *)(dev + 0x44) = 0xBD300012;
+        *(u32 *)(dev + 0x48) = 0xBD300014;
+        *(u32 *)(dev + 0x4C) = 0xBD300016;
+        *(u32 *)(dev + 0x50) = 0xBD300018;
+        *(u32 *)(dev + 0x54) = 0xBD30001A;
+        *(u32 *)(dev + 0x58) = 0xBD30001C;
+        *(u32 *)(dev + 0x5C) = 0xBD300020;
+        *(u32 *)(dev + 0x60) = 0xBD300024;
+        *(u32 *)(dev + 0x64) = 0xBD300028;
+
+        *(SceUID *)(dev + 0x10)  = sceKernelCreateEventFlag("SceWlanHal", 0x201, 0, NULL);
+        *(SceUID *)(dev + 0x0C)  = sceKernelCreateSema("SceWlanHalMsHostLock", 1, 1, 1, NULL);
+        *(void **)(dev + 0xE8)   = sceKernelDmaOpAlloc();
+        *(SceUID *)(dev + 0xF4)  = sceKernelCreateEventFlag("SceWlanHalMsHostLock", 1, 0, NULL);
+        *(SceUID *)(dev + 0xF8)  = sceKernelCreateMbx("SceWlanHal", 1, NULL);
+        *(WlanContext **)(dev + 0xFC) = ctx;
+
+        aligned = (u8 *)(((uintptr_t)(dev + 0x13F)) & ~0x3Fu);
+        *(void **)(dev + 0x540) = aligned;
+        *(void **)(dev + 0x544) = aligned + 0x200;
+        *(s32 *)(dev + 0x5E8)   = 0;
+    }
+    return dev;
+}
 /* 0x157c: "SceWlanMac" command/worker thread entry. */
 __attribute__((noipa)) static s32 sub_157c(SceSize args, void *argp) { (void)args; (void)argp; return 0; }
 /*
