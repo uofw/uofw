@@ -526,6 +526,9 @@ s32 sub_111f4(void *hwDev, s32 p1, const u8 *src);
 s32 sub_11064(void *hwDev, s32 p1, const u8 *src);
 s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3);
 s32 sub_e298(void *hwDev, s32 p1, s32 p2);
+s32 sub_f640(void *hwDev, const u8 *p1);
+s32 sub_f760(void *hwDev, s32 mode, s32 p2);
+s32 sub_10648(void *hwDev, s32 p1);
 
 /*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
@@ -8068,6 +8071,51 @@ void sub_b398(void *buf, s32 len)
     sub_b398(b, 12);
     r = sub_f228(hwDev, b, 12);
     return (r < 0) ? r : seed;
+}
+
+/*
+ * 0xf640: 12-byte command (opcode 30). When the request word p1[0] is set, the
+ * command is enabled (byte 8 = 1) and p1[4] indexes a small code table whose
+ * 16-bit entry is stored little-endian into bytes 10..11; otherwise the command
+ * is issued disabled with those bytes clear.
+ */
+/* 0xf640 */ __attribute__((noipa)) s32 sub_f640(void *hwDev, const u8 *p1)
+{
+    static const u16 codeTbl[8] = { 3, 4, 5, 6, 7, 8, 9, 10 };
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+    u8 on;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 12);
+    b[0] = 30;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[9] = 0;
+    on = (*(const u16 *)(p1 + 0) != 0) ? 1 : 0;
+    b[8] = on;
+    if (on) {
+        u16 e = codeTbl[*(const u16 *)(p1 + 4)];
+        b[10] = (u8)e;
+        b[11] = (u8)(e >> 8);
+    } else {
+        b[10] = 0;
+        b[11] = 0;
+    }
+    sub_b398(b, 12);
+    return sub_f228(hwDev, b, 12);
 }
 
 /* 0x13c1c: issue a command synchronously / build command buffer. */
