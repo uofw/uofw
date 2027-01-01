@@ -262,6 +262,7 @@ s32  sub_2b9c(void *ctx, u32 cmd);
 s32  sub_73a0(void *dst, const void *src, u32 size);
 void sub_77b8(void *dst, const void *src, u32 size);
 s32  sub_87e8(void *ctx, void *out, const void *src);
+s32  sub_7c14(void *ctx, void *hdr, const void *req, void *outBase);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10866,6 +10867,182 @@ __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
     ctx->flags &= ~0x4u;
     sub_8bd4(ctx);
     return rv;
+}
+
+/*
+ * 0x7c14: run a WLAN scan and copy the results into the caller's buffer.
+ *
+ * Builds a 68-byte scan command: maps the request mode (1->1, 2->0, else 2),
+ * sets a broadcast BSSID, copies the SSID (length clamped to 32) and, when
+ * scanning with a stored "PSP" wildcard SSID, substitutes the cached two-byte
+ * group id (ctx+0x178/0x17A). Folds the channel list (req+10..23) into a
+ * bitmask at +48, copies the dwell/limits (req+64/+68/+72, the latter two
+ * clamped to >= 0) and a band flag at +42, then issues hardware command 2 with
+ * the busy flag (ctx flags bit 0x2) raised.
+ *
+ * On success the chip fills the command's entry count (+60) and entry array
+ * pointer (+64); each 152-byte entry whose +52 word equals 1 is a match. The
+ * matches are expanded through sub_73a0 into a singly-linked list of output
+ * records in the caller's buffer: 96-byte records on the large-descriptor path
+ * (ctx+0x1D4 > 0x1FFFF, 92-byte payload) and 84-byte records otherwise
+ * (80-byte payload), matching sub_73a0's own size split. The large path is
+ * bounded by hdr[20]/96; the small path caps at min(hdr[20]/84, 14) records and
+ * may additionally filter entries by the ctx+0x178 group id. hdr[20] is
+ * overwritten with the total bytes written and the final record's link is
+ * zeroed. Drops the busy flag, wakes the pool waiter (sub_8bd4) and returns the
+ * hardware dispatch result.
+ */
+/* 0x7c14 */ __attribute__((noipa)) s32 sub_7c14(void *ctxp, void *hdrp,
+                                                 const void *reqp, void *outbasep)
+{
+    WlanContext *ctx = (WlanContext *)ctxp;
+    u8 *hdr = (u8 *)hdrp;
+    const u8 *req = (const u8 *)reqp;
+    u8 *outBase = (u8 *)outbasep;
+    u8 *buf;
+    u8 *outp;
+    u8 *entries;
+    const u8 *entry;
+    s32 ret;
+    s32 count = 0;
+    s32 i;
+    s32 eoff;
+    s32 clen;
+    s32 sp8 = 0;
+    s32 mode;
+    s32 band;
+    s32 numEntries;
+
+    buf = (u8 *)sub_8b70(ctx, 68);
+    memset(buf, 0, 68);
+
+    mode = *(const s32 *)(req + 0);
+    if (mode == 1)
+        *(u32 *)(buf + 0) = 1;
+    else if (mode == 2)
+        *(u32 *)(buf + 0) = 0;
+    else
+        *(u32 *)(buf + 0) = 2;
+
+    memset(buf + 4, 0xFF, 6);                    /* broadcast BSSID */
+
+    clen = req[24];
+    if (clen >= 33)
+        clen = 32;
+    memcpy(buf + 10, req + 28, clen);            /* SSID */
+
+    if (*(u32 *)(buf + 0) == 0 && *(const s8 *)((const u8 *)ctx + 0x178) != 0) {
+        if (clen >= 4 && strncmp((char *)(buf + 10), "PSP", 3) == 0) {
+            *(u16 *)(buf + 10) = *(u16 *)((u8 *)ctx + 0x178);
+            buf[12] = *(s8 *)((u8 *)ctx + 0x17A);
+        }
+        sp8 = (clen == 0) ? 1 : sp8;
+    }
+
+    band = *(const s32 *)(req + 60);
+    buf[42] = (band != 1);
+    *(u32 *)(buf + 44) = *(const u32 *)(req + 64);
+
+    *(u32 *)(buf + 48) = 0;
+    for (i = 0; i < 14; i++) {
+        u32 ch = req[10 + i];
+        if (ch == 0)
+            break;
+        *(u32 *)(buf + 48) |= 1u << (ch - 1);
+    }
+
+    {
+        s32 r68 = *(const s32 *)(req + 68);
+        *(u32 *)(buf + 52) = (r68 > 0) ? r68 : 0;
+    }
+    {
+        s32 r72 = *(const s32 *)(req + 72);
+        *(u32 *)(buf + 56) = (r72 > 0) ? r72 : 0;
+    }
+
+    ctx->flags |= 2;
+    ret = wlanHwDispatch(ctx->hwDev, 2, buf);
+    ctx->flags &= ~2u;
+
+    if (ret == 0) {
+        if (*(u32 *)((u8 *)ctx + 0x1D4) > 0x1FFFF) {
+            /* large-descriptor path: 96-byte output records */
+            numEntries = *(s32 *)(buf + 60);
+            if (ret < numEntries
+                && ret < (s32)(*(u32 *)(hdr + 20)) / 96) {
+                entries = *(u8 **)(buf + 64);
+                outp = outBase;
+                i = 0;
+                eoff = 0;
+                do {
+                    entry = entries + eoff;
+                    i++;
+                    eoff += 152;
+                    if (*(const s32 *)(entry + 52) == 1) {
+                        sub_73a0(outp + 4, entry,
+                                 *(u32 *)((u8 *)ctx + 0x1D4));
+                        count++;
+                        *(u32 *)outp = (u32)(outp + 96);
+                        outp += 96;
+                        numEntries = *(s32 *)(buf + 60);
+                        entries = *(u8 **)(buf + 64);
+                    }
+                } while (i < numEntries
+                         && count < (s32)(*(u32 *)(hdr + 20)) / 96);
+            }
+        } else {
+            /* small-descriptor path: 84-byte output records, max 14 */
+            u32 d = *(u32 *)(hdr + 20) / 84;
+            s32 cap = ((s32)d < 14) ? (s32)d : 14;
+
+            numEntries = *(s32 *)(buf + 60);
+            if (numEntries > 0 && cap > 0) {
+                entries = *(u8 **)(buf + 64);
+                outp = outBase + 84 * count;
+                i = 0;
+                eoff = 0;
+                for (;;) {
+                    entry = entries + eoff;
+                    if (*(const s32 *)(entry + 52) == 1) {
+                        if (sp8 == 0
+                            || strncmp((char *)(entry + 12),
+                                       (char *)((u8 *)ctx + 0x178), 3) == 0) {
+                            sub_73a0(outp + 4, entry,
+                                     *(u32 *)((u8 *)ctx + 0x1D4));
+                            count++;
+                            *(u32 *)outp = (u32)(outp + 84);
+                            if (count >= 15)
+                                break;
+                            outp += 84;
+                        }
+                        numEntries = *(s32 *)(buf + 60);
+                        entries = *(u8 **)(buf + 64);
+                    }
+                    i++;
+                    eoff += 152;
+                    if (!(i < numEntries && count < cap))
+                        break;
+                }
+            }
+        }
+    }
+
+    if (count != 0) {
+        if (*(u32 *)((u8 *)ctx + 0x1D4) > 0x1FFFF) {
+            *(u32 *)(hdr + 20) = 96 * count;
+            *(u32 *)(outBase + 96 * count - 96) = 0;
+        } else {
+            *(u32 *)(hdr + 20) = 84 * count;
+            *(u32 *)(outBase + 84 * count - 84) = 0;
+        }
+    } else {
+        *(u32 *)(hdr + 20) = 0;
+    }
+
+    if (*(u32 *)(buf + 64) != 0)
+        sub_8bd4(ctx);
+    sub_8bd4(ctx);
+    return ret;
 }
 
 /* 0x1284: chip power-up/init sequence (GIANT, ~1494 insns). Reversed last;
