@@ -10615,6 +10615,28 @@ __attribute__((noipa)) void sub_36a8(void *obj)
     *(u16 *)(sentinel + 0) = (u16)(*(u16 *)(sentinel + 0) | 2);
 }
 
+/* 0x3560: locate the 20-byte array slot that the buffer pointer arg belongs to
+ * and, if that slot's owner field (slot+16) matches arg, record the slot at
+ * obj+320 and clear its first word. The array base is at obj+316, the count of
+ * leading reserved slots at obj+312, and the element stride (divisor) at
+ * obj+308. Runs under a CPU interrupt lock. */
+__attribute__((noipa)) void sub_3560(void *obj, void *arg)
+{
+    u8 *o = (u8 *)obj;
+    s32 intr = sceKernelCpuSuspendIntr();
+    u32 first = *(u32 *)(o + 312);
+    u8 *base = *(u8 **)(o + 316);
+    s32 stride = *(s32 *)(o + 308);
+    s32 idx = (s32)((u8 *)arg - (base + first * 20)) / stride;
+    u8 *slot = base + idx * 20;
+
+    if (*(void **)(slot + 16) == arg) {
+        *(u8 **)(o + 320) = slot;
+        *(u32 *)slot = 0;
+    }
+    sceKernelCpuResumeIntr(intr);
+}
+
 /* 0x2afc: drain both of the context's buffer lists (ctx+436 and ctx+444). Each
  * node is popped (sub_8ac0, itself interrupt-locked), then under a second
  * interrupt lock recorded at ctx+320 and its first word cleared. */
