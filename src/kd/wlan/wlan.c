@@ -503,6 +503,9 @@ s32 sub_109ec(void *hwDev);
 s32 sub_10810(void *hwDev);
 s32 sub_10ba0(void *hwDev);
 s32 sub_10ab8(void *hwDev, s32 chan);
+s32 sub_f550(void *hwDev, s32 mode);
+s32 sub_fa1c(void *hwDev, const u8 *src, s32 val);
+s32 sub_fc5c(void *hwDev, const u8 *src, s32 val);
 
 /*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
@@ -7140,6 +7143,105 @@ void sub_b398(void *buf, s32 len)
     b[8] = (u8)c;
     sub_b398(b, 12);
     return sub_f228(hwDev, b, 12);
+}
+
+/* 0xf550: control command (opcode 5, 12-byte body); byte 8 is 1 when mode==0,
+ * otherwise 2. */
+/* 0xf550 */ __attribute__((noipa)) s32 sub_f550(void *hwDev, s32 mode)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    b[0] = 5;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[8] = (mode == 0) ? 1 : 2;
+    b[9] = 0;
+    sub_b398(b, 12);
+    return sub_f228(hwDev, b, 12);
+}
+
+/*
+ * 0xfa1c / 0xfc5c: control commands (16-byte body) carrying a 6-byte address
+ * from *src and a 16-bit value. 0xfa1c uses opcode 38 and returns the transmit
+ * status; 0xfc5c uses opcode 36 and returns 0.
+ */
+/* 0xfa1c */ __attribute__((noipa)) s32 sub_fa1c(void *hwDev, const u8 *src, s32 val)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 v = (u32)val & 0xffff;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 16);
+    b[0] = 38;
+    b[2] = 16;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    __builtin_memcpy(b + 8, src, 4);
+    b[12] = src[4];
+    b[13] = src[5];
+    b[15] = (u8)(v >> 8);
+    b[14] = (u8)v;
+    sub_b398(b, 16);
+    return sub_f228(hwDev, b, 16);
+}
+
+/* 0xfc5c */ __attribute__((noipa)) s32 sub_fc5c(void *hwDev, const u8 *src, s32 val)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 v = (u32)val & 0xffff;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 16);
+    b[0] = 36;
+    b[2] = 16;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    __builtin_memcpy(b + 8, src, 4);
+    b[12] = src[4];
+    b[13] = src[5];
+    b[15] = (u8)(v >> 8);
+    b[14] = (u8)v;
+    sub_b398(b, 16);
+    sub_f228(hwDev, b, 16);
+    return 0;
 }
 
 /* 0x13c1c: issue a command synchronously / build command buffer. */
