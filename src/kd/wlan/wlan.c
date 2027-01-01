@@ -210,6 +210,10 @@ void sub_33dc(WlanContext *ctx, s32 arg);
 s32  sub_3514(s16 x);
 s32  sub_8b18(void *p);
 s32  sub_8a18(void *list, void *node);
+s32  sub_8a6c(void *list, void *node);
+void *sub_8ac0(void *list);
+void sub_ae0c(void *dev);
+void sub_adb8(void);
 s32  sub_aec8(void);
 
 /* ------------------------------------------------------------------------- */
@@ -10601,6 +10605,43 @@ __attribute__((noipa)) s32 sub_8a18(void *list, void *node)
     *(void **)(l + 4) = node;
     sceKernelCpuResumeIntr(intr);
     return 0;
+}
+
+/* 0x8a6c: push a node to the front of the singly-linked list under an interrupt
+ * lock. node->link (node+8) takes the old head; if the list was empty (tail
+ * at list+4 is NULL) the tail is set too; the head (list+0) becomes node. */
+__attribute__((noipa)) s32 sub_8a6c(void *list, void *node)
+{
+    u8 *l = (u8 *)list;
+    s32 intr = sceKernelCpuSuspendIntr();
+
+    *(void **)((u8 *)node + 8) = *(void **)(l + 0);
+    if (*(void **)(l + 4) == NULL)
+        *(void **)(l + 4) = node;
+    *(void **)(l + 0) = node;
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/* 0x8ac0: pop the head node off the singly-linked list under an interrupt lock.
+ * Advances the head to head->link (head+8); if that empties the list, clears the
+ * tail; the popped node's link is cleared. Returns the popped node or NULL. */
+__attribute__((noipa)) void *sub_8ac0(void *list)
+{
+    u8 *l = (u8 *)list;
+    s32 intr = sceKernelCpuSuspendIntr();
+    void *head = *(void **)(l + 0);
+
+    if (head != NULL) {
+        void *next = *(void **)((u8 *)head + 8);
+
+        *(void **)(l + 0) = next;
+        if (next == NULL)
+            *(void **)(l + 4) = NULL;
+        *(void **)((u8 *)head + 8) = NULL;
+    }
+    sceKernelCpuResumeIntr(intr);
+    return head;
 }
 
 /* 0xaec8: pulse the WLAN controller reset line (syscon device 4): assert reset,
