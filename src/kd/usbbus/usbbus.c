@@ -1262,6 +1262,9 @@ int sceUsbbdReqCancel(struct UsbdDeviceReq *req)
         }
         sub_27f4(q, -1);
     } else {
+        /* Sony bug: retail 0x2634 unlinks req via prev->unk1c = req->unk1c but
+         * never updates q->tail, so cancelling the tail request leaves q->tail
+         * pointing at the unlinked node. Reproduced faithfully, not fixed. */
         endp = req->endp;
         req->retcode = -1;
         prev->unk1c = req->unk1c;
@@ -5777,6 +5780,8 @@ s32 sceUsb_driver_1582F0A2(void)
         sub_35c4();
         g_ctrl.unkF0 = 1;
         sub_79c();
+        /* Sony bug: retail 0x2b84/0x2b8c writes unkE8 = 512 then immediately
+         * unkE8 = 256 (the 512 store is dead). Reproduced faithfully, not fixed. */
         g_ctrl.unkE8 = 512;
         g_ctrl.unkE8 = 256;
         sceKernelCpuResumeIntr(intr);
