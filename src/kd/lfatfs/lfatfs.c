@@ -23,12 +23,16 @@
 #include <common_imp.h>
 #include <interruptman.h>
 #include <iofilemgr_kernel.h>
+#include <loadexec_kernel.h>
 #include <lowio_nand.h>
 #include <lowio_sysreg.h>
 #include <modulemgr_init.h>
 #include <rtc.h>
 #include <sysmem_kdebug.h>
+#include <sysmem_suspend_kernel.h>
 #include <sysmem_sysclib.h>
+#include <sysmem_sysevent.h>
+#include <sysmem_utils_kernel.h>
 #include <threadman_kernel.h>
 
 SCE_MODULE_INFO("sceLFatFs_Driver", SCE_MODULE_KERNEL | SCE_MODULE_ATTR_CANT_STOP
@@ -51,9 +55,6 @@ extern int sceIoAddDrv(SceIoDeviceTable *drv);
 extern int sceIoDelDrv(const char *drvName);
 /* KDebugForKernel */
 extern int sceKernelIsToolMode(void);
-/* sceSuspendForKernel */
-extern int sceKernelPowerLockForUser(int lockType);
-extern int sceKernelPowerUnlockForUser(int lockType);
 /* ThreadManForKernel (not declared by a uofw header yet) */
 extern int sceKernelCheckThreadKernelStack(void);
 /* sceKernelCancelMutex is declared by threadman_kernel.h; CancelSema is not. */
@@ -377,6 +378,13 @@ static int   lflashBindHandles(LflashDev *dev, u8 *buf, int flag);  /* 0xa758 */
 static int   lflashParsePath(const char *path, int *partNum, int *partIdx, int *single); /* 0xaa9c */
 static const char *lflashStrtol(const char *str, int *out);         /* 0xabc8 */
 int          lfatfsAuthorize(void);                       /* 0xacec / export BED8D616 */
+static int   lfatfsDrvPermCheck(void);                    /* 0x2a24 */
+static s32   lfatfsSysEventHandler(s32 eventId, char *eventName, void *param, s32 *result); /* 0x0c90 */
+static int   lflashResumeRescan(const u8 *hdr);           /* 0x8288 */
+static int   lflashRebootTeardown(void);                  /* 0x839c */
+static int   lflashSaveZoneLpts(LflashDev *dev, u32 magic, u16 *dst);               /* 0x9e34 */
+static u32   lflashBuildRebootImage(LflashDev *dev, LflashZone *zones,
+                                    void *imgBase, void *end);                      /* 0x9f08 */
 
 /*
  * ---------------------------------------------------------------------------
@@ -496,6 +504,22 @@ static LflashDev g_lflashDev;
 /* flashfat filesystem manager (retail .data+0x310). */
 static LfatfsFs g_lfatfsFs;
 
+/* Reboot hand-off pointer (retail .data+0x43c). lflashRebootTeardown sets this to
+   the lflash data buffer holding the saved-state image; lfatfsGetUnk returns it so
+   lfatfsRebootBefore can thread it into the reboot argument block. */
+static void *g_lfatfsRebootArg;
+
+/* System-event handler registered by the flashfat driver (retail .data+0x10): on
+   suspend (event 0x200) it flushes and closes every mounted unit, on resume
+   (0x10002) it re-scans the flash from the saved LPT summary. */
+static SceSysEventHandler g_sysEvt = {
+    sizeof(SceSysEventHandler),  /* +0x00 size (0x40) */
+    "SceLfatfs",                 /* +0x04 name */
+    0x00110202,                  /* +0x08 typeMask */
+    lfatfsSysEventHandler,       /* +0x0c handler */
+    0, 0, NULL, { 0, 0, 0, 0, 0, 0, 0, 0, 0 }
+};
+
 /*
  * ---------------------------------------------------------------------------
  * Module lifecycle
@@ -566,8 +590,7 @@ int lfatfsRebootBefore(void *arg, s32 arg1, s32 arg2, s32 arg3)
     sceIoUnassign("flash2:");
     sceIoUnassign("flash3:");
     lfatfsFlush();
-    /* 0x839c: tear down lflash layer. */
-    lflashDrvExit(NULL);
+    lflashRebootTeardown();      /* 0x839c: flush lflash state into the reboot image */
     unk = lfatfsGetUnk();
 
     /* Preserve state across the reboot into the reboot argument block, when the
@@ -576,7 +599,7 @@ int lfatfsRebootBefore(void *arg, s32 arg1, s32 arg2, s32 arg3)
         int *a = (int *)arg;
         int *slot = (int *)a[11]; /* arg+0x2c */
         int *src = (int *)unk;
-        if (slot != NULL && src != NULL) {
+        if (slot != NULL) {
             slot[63] = (int)src;        /* +0xfc */
             slot[62] = src[4];          /* +0xf8 <- src+0x10 */
             slot[64] = src[2];          /* +0x100 <- src+0x08 */
@@ -594,13 +617,208 @@ int lfatfsRebootPhase(int phase, void *arg2, int arg3, int arg4)
     (void)arg4;
     if (phase == 1) {
         sceKernelUnlockMutex(g_mutex, 1);
-        sceKernelPowerUnlockForUser(0);
+        sceKernelPowerUnlock(0);
     } else if (phase == 2) {
-        sceKernelPowerLockForUser(0);
+        sceKernelPowerLock(0);
         if (sceKernelLockMutex(g_mutex, 1, 0) == 0)
             lfatfsCloseAll();
         else
-            sceKernelPowerUnlockForUser(0);
+            sceKernelPowerUnlock(0);
+    }
+    return 0;
+}
+
+/*
+ * ---------------------------------------------------------------------------
+ * System-event (suspend/resume) handling and the reboot state hand-off.
+ * ---------------------------------------------------------------------------
+ */
+
+/* Fixed address of the saved LPT blob in the reboot image (retail constants). */
+#define LFLASH_REBOOT_STAGE_ADDR 0x80010000
+#define LFLASH_REBOOT_LPT_MAGIC  0x885f0000
+
+/* On-media / reboot LPT summary image built by lflashBuildRebootImage and parsed
+   by lflashParseSummary. The free-list payload follows the header at +0x40. */
+typedef struct {
+    u32 magic1;             /* +0x00 : 0x5c2f430b */
+    u32 geomIndex;          /* +0x04 : selected geometry row */
+    u32 lptWords;           /* +0x08 : geomRow[4] * geomRow[2] * 2 */
+    u32 payloadLen;         /* +0x0c : bytes of free-list payload */
+    u32 totalSize;          /* +0x10 : payloadLen + 0x40 */
+    u32 zoneFreeCount[8];   /* +0x14 : per-zone free-block count */
+    u32 magic2;             /* +0x34 : 0x78a4db53 */
+    u32 lptStage;           /* +0x38 : address the LPT blob was staged at */
+    u32 checksum;           /* +0x3c : additive summary checksum */
+} LflashRebootSummary;
+
+/*
+ * 0x0c90 : flashfat system-event handler. On suspend (event 0x200) it flushes and
+ * closes every mounted unit under the driver mutex; on resume (0x10002), when the
+ * power resume info carries a valid saved image, it patches the staged LPT address
+ * into the summary and re-scans the flash from it.
+ */
+static s32 lfatfsSysEventHandler(s32 eventId, char *eventName, void *param, s32 *result)
+{
+    (void)eventName;
+    (void)result;
+
+    if (eventId == 0x10002) {
+        u32 *resumeInfo = ((u32 **)param)[1];   /* ((SceSysEventResumePayload*)param)->pResumeInfo */
+        if (resumeInfo != NULL && resumeInfo[1] == 0x80000000) {
+            u8 *summary = (u8 *)resumeInfo[0x5c / 4];
+            *(u32 *)(summary + 0x38) = resumeInfo[0x64 / 4];
+            lflashResumeRescan(summary);
+        }
+        return 0;
+    }
+    if (eventId == 0x200) {
+        if (sceKernelLockMutex(g_mutex, 1, 0) == 0) {
+            lfatfsCloseAll();
+            sceKernelUnlockMutex(g_mutex, 1);
+        }
+    }
+    return 0;
+}
+
+/*
+ * 0x8288 : resume-time fast re-scan. Tries the saved LPT summary first; if it is
+ * absent or corrupt, rebuilds each zone's LPT by scanning the NAND. A failed scan
+ * tears the partial zone state back down and reports 0x80270001.
+ */
+static int lflashResumeRescan(const u8 *hdr)
+{
+    LflashDev *dev = &g_lflashDev;
+    LflashZone *zone;
+    u32 i;
+
+    if (lflashParseSummary(dev, hdr) == 0)
+        return 0;
+
+    zone = dev->zones;
+    for (i = 0; i < dev->geomRow[2]; i++) {
+        if (lflashZoneScan(dev, i, zone) != 0) {
+            /* drop the partially-built zone state */
+            LflashZone *z = dev->zones;
+            u32 j;
+            for (j = 0; j < dev->geomRow[2]; j++, z++) {
+                if (z->lpt != NULL) {
+                    sceKernelFreeFpl(dev->lptPool, z->lpt);
+                    z->lpt = NULL;
+                }
+            }
+            if (dev->zones != NULL) {
+                lflashFreeZonePool(dev);
+                dev->zones = NULL;
+            }
+            return (int)0x80270001;
+        }
+        zone++;
+    }
+    return 0;
+}
+
+/*
+ * 0x9e34 : copy every zone's LPT, zone by zone, into a flat buffer. The first
+ * argument (a reboot marker) is accepted to match the caller but is unused.
+ */
+static int lflashSaveZoneLpts(LflashDev *dev, u32 magic, u16 *dst)
+{
+    const u32 *geomRow = dev->geomRow;
+    LflashZone *zone = dev->zones;
+    u32 zi, i;
+
+    (void)magic;
+    for (zi = 0; zi < geomRow[2]; zi++) {
+        const u16 *lpt = zone->lpt;
+        for (i = 0; i < geomRow[4]; i++)
+            *dst++ = lpt[i];
+        zone++;
+    }
+    return 0;
+}
+
+/*
+ * 0x9f08 : serialise the zone free lists into the reboot summary image at imgBase,
+ * without writing past end. Returns the total image size, or 0x80270112 if the
+ * buffer is too small.
+ */
+static u32 lflashBuildRebootImage(LflashDev *dev, LflashZone *zones,
+                                  void *imgBase, void *end)
+{
+    LflashRebootSummary *img = (LflashRebootSummary *)imgBase;
+    const u32 *geomRow;
+    u16 *cur = (u16 *)((u8 *)imgBase + 0x40);
+    u32 zi;
+
+    if ((u8 *)end < (u8 *)imgBase + 0x40)
+        return 0x80270112;
+
+    img->magic1   = 0x5c2f430b;
+    geomRow       = dev->geomRow;
+    img->lptStage = LFLASH_REBOOT_STAGE_ADDR;
+    img->geomIndex = dev->geomIndex;
+    img->magic2   = 0x78a4db53;
+    img->lptWords = geomRow[4] * geomRow[2] * 2;
+
+    for (zi = 0; zi < geomRow[2]; zi++) {
+        LflashFreeNode *node;
+        img->zoneFreeCount[zi] = zones->freeCount;
+        if ((u8 *)end < (u8 *)cur + 8)
+            return 0x80270112;
+        *cur++ = (u16)zi;
+        *cur++ = (u16)zones->freeCount;
+        if ((u8 *)end < (u8 *)cur + zones->freeCount * 4)
+            return 0x80270112;
+        for (node = zones->freeHead; node != NULL; node = node->prev)
+            *cur++ = node->block;
+        zones++;
+    }
+
+    img->payloadLen = (u32)((u8 *)cur - ((u8 *)imgBase + 0x40));
+    img->totalSize  = img->payloadLen + 0x40;
+    img->checksum   = (u32)lflashSummaryChecksum((const u8 *)img);
+    return img->totalSize;
+}
+
+/*
+ * 0x839c : tear down the lflash layer for a reboot. Saves the zone LPTs, builds the
+ * reboot summary image, hands it to LoadExecForKernel, then frees the per-zone LPT
+ * pools, the scratch buffers and the zone-descriptor pool.
+ */
+static int lflashRebootTeardown(void)
+{
+    LflashDev *dev = &g_lflashDev;
+    u32 total;
+
+    lflashSaveZoneLpts(dev, LFLASH_REBOOT_LPT_MAGIC, (u16 *)LFLASH_REBOOT_STAGE_ADDR);
+    total = lflashBuildRebootImage(dev, dev->zones, dev->dataBuf,
+                                   (u8 *)dev->dataBuf + dev->unk08);
+    LoadExecForKernel_DBD0CF1B(dev->dataBuf, (s32)total, (SceKernelRebootArgType)8);
+    g_lfatfsRebootArg = dev->dataBuf;
+
+    if (dev->geomRow[2] != 0) {
+        LflashZone *zone = dev->zones;
+        u32 i = 0;
+        do {
+            i++;
+            if (zone->lpt != NULL) {
+                sceKernelFreeFpl(dev->lptPool, zone->lpt);
+                zone->lpt = NULL;
+            }
+            zone++;
+        } while (i < dev->geomRow[2]);
+    }
+    sceKernelDeleteFpl(dev->lptPool);
+    if (dev->unk18 != 0) {
+        dev->unk18 = 0;
+        dev->unk14 = 0;
+        dev->spareBuf = NULL;
+        dev->dataBuf = NULL;
+    }
+    if (dev->zones != NULL) {
+        lflashFreeZonePool(dev);
+        dev->zones = NULL;
     }
     return 0;
 }
@@ -731,7 +949,75 @@ static s32 lfatfsAssignThread(SceSize args, void *argp)
  * Stubs to be reversed (see NOTES-lfatfs.md cluster plan).
  * ---------------------------------------------------------------------------
  */
-int lfatfsAuthorize(void) { return 0; }                                /* 0xacec */
+/*
+ * 0xacec : verify that the internal NAND carries a genuine lflash image. Scans
+ * the first page of blocks 4..11 for the marker 0x6dc64a38 in the spare bytes
+ * [8..11] (little-endian); from the matching page it reads a one-page pointer,
+ * follows it to an 8-page region, MD5s the first 128 bytes and rejects the medium
+ * when bytes [4..15] of the digest match the known blacklist value. Returns 0 when
+ * the check passes (or when the pointer page is 0), -1 when it fails, or the
+ * negative sceNand error when the lock could not be taken.
+ */
+/* Blacklisted genuineness digest, bytes [4..15] (retail .data+0x2f8). */
+static const u8 g_lflashBlacklistMd5[12] = {
+    0xfe, 0x8a, 0x69, 0x22, 0x1c, 0xd9, 0x56, 0x47, 0x7a, 0xeb, 0x7c, 0xca
+};
+/* Scratch buffers for the genuineness check (retail .data+0x6c0 / +0x8c0);
+   declared word-aligned so the NAND page word can be read directly. */
+static u32 g_lflashAuthPage[128];   /* one 512-byte page */
+static u32 g_lflashAuthData[1024];  /* eight 512-byte pages */
+
+int lfatfsAuthorize(void)
+{
+    u8 spare[512];
+    u8 md5[16];
+    int ppb;
+    int ret;
+    u32 page;
+    int i;
+    int found;
+
+    ppb = sceNandGetPagesPerBlock();
+    ret = sceNandLock(0);
+    if (ret < 0)
+        return ret;
+
+    page = (u32)ppb * 4;                /* first page of block 4 */
+    found = 0;
+    for (i = 0; i < 8; i++) {
+        ret = sceNandReadExtraOnly(page, spare, (u32)ppb);
+        if (ret >= 0) {
+            u32 tag = ((u32)spare[11] << 24) | ((u32)spare[10] << 16) |
+                      ((u32)spare[9] << 8) | (u32)spare[8];
+            if (tag == 0x6dc64a38) {
+                found = 1;
+                break;
+            }
+        }
+        page += (u32)ppb;
+    }
+    if (!found)
+        goto fail;
+
+    if (sceNandReadPages(page, g_lflashAuthPage, NULL, 1) < 0)
+        goto fail;
+
+    page = (u32)(u16)g_lflashAuthPage[0] * (u32)ppb;
+    if (page != 0) {
+        if (sceNandReadPages(page, g_lflashAuthData, NULL, 8) < 0)
+            goto fail;
+        sceKernelUtilsMd5Digest((u8 *)g_lflashAuthData, 128, md5);
+        if (memcmp(g_lflashBlacklistMd5, md5 + 4, 12) == 0)
+            goto fail;
+    }
+
+    sceNandUnlock();
+    return 0;
+
+fail:
+    sceNandUnlock();
+    return -1;
+}
 
 /* sceLFatFs_driver_BED8D616 (NID 0xBED8D616) is the entry @0xacec. */
 int sceLFatFs_driver_BED8D616(void) __attribute__((alias("lfatfsAuthorize")));
@@ -845,8 +1131,20 @@ static int lfatfsInitFs(int argc, char **argv)
 
     return 0;
 }
-static int lfatfsFlush(void) { return 0; }                             /* 0x8f48 */
-static int lfatfsGetUnk(void) { return 0; }                            /* 0x8f8c */
+/* 0x8f48 : flush the lflash write-back cache, but only while a unit is mounted. */
+static int lfatfsFlush(void)
+{
+    LflashDev *dev = &g_lflashDev;
+    if (dev->mountCount != 0)
+        return lflashFlush(dev);
+    return 0;
+}
+
+/* 0x8f8c : return the reboot hand-off pointer set by lflashRebootTeardown. */
+static int lfatfsGetUnk(void)
+{
+    return (int)g_lfatfsRebootArg;
+}
 /*
  * 0x0558 : flush every in-use unit's dirty FAT cache, then flush the shared
  * buffer pool. Used by the module teardown and by umount.
@@ -1645,10 +1943,10 @@ static int lfatfsLockPower(void)
 {
     int ret;
 
-    sceKernelPowerLockForUser(0);
+    sceKernelPowerLock(0);
     ret = sceKernelLockMutex(g_mutex, 1, 0);
     if (ret != 0)
-        sceKernelPowerUnlockForUser(0);
+        sceKernelPowerUnlock(0);
     return ret;
 }
 
@@ -2381,8 +2679,39 @@ static s32 lfatfsCloseWorker(void *argp)
 }
 
 /* --- flashfat ops (0x1a60..0x293c) --- */
-static int lfatfsDrvInit(SceIoDeviceEntry *dev) { (void)dev; return 0; }
-static int lfatfsDrvExit(SceIoDeviceEntry *dev) { (void)dev; return 0; }
+/*
+ * 0x2a24 : VSH-level permission gate for the flashfat driver register/unregister.
+ * A second, identical copy of lfatfsPermCheck (0x8f08): retail emits the check at
+ * two addresses, so it is reproduced as its own function here.
+ */
+static int lfatfsDrvPermCheck(void)
+{
+    if (pspK1IsUserMode()) {
+        if (sceKernelGetUserLevel() < SCE_USER_LEVEL_VSH)
+            return SCE_ERROR_ERRNO_NO_PERM;
+    }
+    return 0;
+}
+
+/* 0x1a60 : register the suspend/resume system-event handler at driver init. */
+static int lfatfsDrvInit(SceIoDeviceEntry *dev)
+{
+    (void)dev;
+    if (lfatfsDrvPermCheck() != 0)
+        return SCE_ERROR_ERRNO_NO_PERM;
+    sceKernelRegisterSysEventHandler(&g_sysEvt);
+    return 0;
+}
+
+/* 0x1aa0 : unregister the system-event handler at driver exit. */
+static int lfatfsDrvExit(SceIoDeviceEntry *dev)
+{
+    (void)dev;
+    if (lfatfsDrvPermCheck() != 0)
+        return SCE_ERROR_ERRNO_NO_PERM;
+    sceKernelUnregisterSysEventHandler(&g_sysEvt);
+    return 0;
+}
 /*
  * 0x1ae0 : open a flashfat file. Takes the power lock and driver mutex,
  * flushes, then resolves and attaches the node on an extended kernel stack.
@@ -2402,7 +2731,7 @@ static int lfatfsDrvOpen(SceIoIob *iob, char *path, int flags, SceMode mode)
     lfatfsFlush();
     ret = sceKernelExtendKernelStack(0x1000, lfatfsOpenWorker, &arg);
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /*
@@ -2420,7 +2749,7 @@ static int lfatfsDrvClose(SceIoIob *iob)
     ret = sceKernelExtendKernelStack(0x1000, lfatfsCloseWorker, iob);
     lfatfsFlush();
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /*
@@ -2441,7 +2770,7 @@ static SceSSize lfatfsDrvRead(SceIoIob *iob, void *data, SceSize size)
     lfatfsFlush();
     ret = sceKernelExtendKernelStack(0x1000, lfatfsReadWorker, &arg);
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /*
@@ -2950,7 +3279,7 @@ static SceSSize lfatfsDrvWrite(SceIoIob *iob, const void *data, SceSize size)
     ret = sceKernelExtendKernelStack(0x1000, lfatfsWriteWorker, &arg);
     lfatfsFlush();
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 
@@ -3261,7 +3590,7 @@ static SceOff lfatfsDrvLseek(SceIoIob *iob, SceOff offset, int whence)
 
     ret = lfatfsRealLseek(iob, (int)lo, whence);
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return (SceOff)ret;
 }/*
  * 0x6bd0 : mark a file's directory entry (and the long-name entries that
@@ -3407,7 +3736,7 @@ static int lfatfsDrvRemove(SceIoIob *iob, char *path)
     ret = sceKernelExtendKernelStack(0x1000, lfatfsRemoveWorker, &arg);
     lfatfsFlush();
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /* argument block for the Mkdir request run on the extended kernel stack */
@@ -3546,7 +3875,7 @@ static int lfatfsDrvMkdir(SceIoIob *iob, char *path, SceMode mode)
     ret = sceKernelExtendKernelStack(0x1000, lfatfsMkdirWorker, &arg);
     lfatfsFlush();
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /* argument block for the Rmdir request run on the extended kernel stack */
@@ -3678,7 +4007,7 @@ static int lfatfsDrvRmdir(SceIoIob *iob, char *path)
     ret = sceKernelExtendKernelStack(0x1000, lfatfsRmdirWorker, &arg);
     lfatfsFlush();
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /* argument block for the Dopen request run on the extended kernel stack */
@@ -3743,7 +4072,7 @@ static int lfatfsDrvDopen(SceIoIob *iob, char *path)
     lfatfsFlush();
     ret = sceKernelExtendKernelStack(0x1000, lfatfsDopenWorker, &arg);
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 
@@ -3760,7 +4089,7 @@ static int lfatfsDrvDclose(SceIoIob *iob)
     lfatfsFreeNode((LfatfsNode *)iob->i_private);
     lfatfsFlush();
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return 0;
 }
 /*
@@ -3951,7 +4280,7 @@ static int lfatfsDrvDread(SceIoIob *iob, SceIoDirent *dir)
     lfatfsFlush();
     ret = sceKernelExtendKernelStack(0x1000, lfatfsDreadWorker, &arg);
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /* argument block for the Getstat request run on the extended kernel stack */
@@ -4015,7 +4344,7 @@ static int lfatfsDrvGetstat(SceIoIob *iob, char *path, SceIoStat *stat)
     lfatfsFlush();
     ret = sceKernelExtendKernelStack(0x1000, lfatfsGetstatWorker, &arg);
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /*
@@ -4155,7 +4484,7 @@ static int lfatfsDrvChstat(SceIoIob *iob, char *path, SceIoStat *stat, u32 bits)
     ret = sceKernelExtendKernelStack(0x1000, lfatfsChstatWorker, &arg);
     lfatfsFlush();
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /* 0x2518 : rename is not supported by the flashfat filesystem. */
@@ -4193,10 +4522,10 @@ static int lfatfsDrvMount(SceIoIob *iob, const char *blockDev, const char *fs, i
     if (level != SCE_USER_LEVEL_VSH && level != 8 /* kernel */)
         return SCE_ERROR_ERRNO_NO_PERM;
 
-    sceKernelPowerLockForUser(0);
+    sceKernelPowerLock(0);
     ret = sceKernelLockMutex(g_mutex, 1, 0);
     if (ret != 0) {
-        sceKernelPowerUnlockForUser(0);
+        sceKernelPowerUnlock(0);
         return ret;
     }
 
@@ -4210,7 +4539,7 @@ static int lfatfsDrvMount(SceIoIob *iob, const char *blockDev, const char *fs, i
 
     lfatfsFlush();
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /* arguments handed to the umount worker through sceKernelExtendKernelStack */
@@ -4270,9 +4599,9 @@ static int lfatfsDrvUmount(SceIoIob *iob, char *blockDev)
     if (level != SCE_USER_LEVEL_VSH && level != 8)
         return SCE_ERROR_ERRNO_NO_PERM;
 
-    sceKernelPowerLockForUser(0);
+    sceKernelPowerLock(0);
     if (sceKernelLockMutex(g_mutex, 1, 0) != 0) {
-        sceKernelPowerUnlockForUser(0);
+        sceKernelPowerUnlock(0);
         return SCE_ERROR_ERRNO_IO_ERROR;
     }
 
@@ -4282,7 +4611,7 @@ static int lfatfsDrvUmount(SceIoIob *iob, char *blockDev)
 
     lfatfsFlush();
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /*
@@ -4409,7 +4738,7 @@ static int lfatfsRealDevctl(SceIoIob *iob, const char *devname, int cmd,
         lfatfsWakeNand();
         sceKernelCancelMutex(g_mutex, 1, &waiters);
         if (waiters > 0)
-            sceKernelPowerUnlockForUser(0);
+            sceKernelPowerUnlock(0);
         return 0;
     }
 
@@ -4457,7 +4786,7 @@ static int lfatfsDrvDevctl(SceIoIob *iob, char *dev, int cmd, void *indata, SceS
     lfatfsFlush();
 
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 /*
@@ -4600,19 +4929,19 @@ static int lfatfsRealIoctl(SceIoIob *iob, int cmd, void *argp, int arglen,
         lfatfsWakeNand();
         sceKernelCancelMutex(g_mutex, 1, &waiters);
         if (waiters > 0)
-            sceKernelPowerUnlockForUser(0);
+            sceKernelPowerUnlock(0);
         return 0;
     }
 
     case 0xb804:                /* take the driver lock */
-        sceKernelPowerLockForUser(0);
+        sceKernelPowerLock(0);
         if (sceKernelLockMutex(g_mutex, 1, NULL) != 0)
-            sceKernelPowerUnlockForUser(0);
+            sceKernelPowerUnlock(0);
         return 0;
 
     case 0xb805:                /* drop the driver lock */
         sceKernelUnlockMutex(g_mutex, 1);
-        sceKernelPowerUnlockForUser(0);
+        sceKernelPowerUnlock(0);
         return 0;
 
     default:
@@ -4662,7 +4991,7 @@ static int lfatfsDrvIoctl(SceIoIob *iob, int cmd, void *indata, SceSize inlen, v
     lfatfsFlush();
 
     sceKernelUnlockMutex(g_mutex, 1);
-    sceKernelPowerUnlockForUser(0);
+    sceKernelPowerUnlock(0);
     return ret;
 }
 
