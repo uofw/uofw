@@ -524,6 +524,7 @@ s32 sub_103a8(void *hwDev, s32 p1, s32 p2, u32 p3);
 s32 sub_104fc(void *hwDev, s32 p1, s32 p2, s32 len, const u8 *src);
 s32 sub_111f4(void *hwDev, s32 p1, const u8 *src);
 s32 sub_11064(void *hwDev, s32 p1, const u8 *src);
+s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3);
 
 /*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
@@ -7968,6 +7969,51 @@ void sub_b398(void *buf, s32 len)
     sub_b398(b, 44);
     sub_f228(hwDev, b, 44);
     return 0;
+}
+
+/*
+ * 0xe0a0: 12-byte command (opcode 28). When p1 != 0 the command carries a
+ * cleared selector; otherwise byte 8 is set and byte 10 encodes p2 (0->4,
+ * 1->2) with bit 0 reflecting p3 == 1.
+ */
+/* 0xe0a0 */ __attribute__((noipa)) s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    memset(b, 0, 12);
+    b[0] = 28;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    if (p1 != 0) {
+        b[8] = 0;
+        b[9] = 0;
+    } else {
+        u8 f = 0;
+        b[8] = 1;
+        b[9] = 0;
+        if (p2 == 1)
+            f = 2;
+        else if (p2 == 0)
+            f = 4;
+        if (p3 == 1)
+            f |= 1;
+        b[10] = f;
+    }
+    sub_b398(b, 12);
+    return sub_f228(hwDev, b, 12);
 }
 
 /* 0x13c1c: issue a command synchronously / build command buffer. */
