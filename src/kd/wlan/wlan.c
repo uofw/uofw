@@ -528,7 +528,7 @@ s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3);
 s32 sub_e298(void *hwDev, s32 p1, s32 p2);
 s32 sub_d578(void *hwDev, const u8 *arg);
 s32 sub_d844(void *hwDev, const u8 *arg);
-s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2);
+s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2, u32 p3, const u8 *p4);
 s32 sub_ecec(void *hwDev, u32 p1, const u8 *arg);
 s32 sub_f0a0(void *hwDev, u32 p1, s32 p2, s32 p3);
 s32 sub_e9f8(void *hwDev, s32 p1, const u8 *arg);
@@ -537,6 +537,7 @@ s32 sub_dac4(void *hwDev, s32 p1, const u8 *arg);
 s32 sub_f640(void *hwDev, const u8 *p1);
 s32 sub_f760(void *hwDev, s32 mode, s32 p2);
 s32 sub_10648(void *hwDev, s32 p1);
+static s32 sub_e510(void *hwDev, s32 cmd, const u8 *payload);
 
 /*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
@@ -8640,13 +8641,16 @@ void sub_b398(void *buf, s32 len)
  * resolved from the frequency at arg+76, a 6-bit flags byte from arg+48 and a
  * variable-length list of up to eight rate/flag pairs starting at arg+96.
  */
-/* 0xfd74 */ __attribute__((noipa)) s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2)
+/* 0xfd74 */ __attribute__((noipa)) s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2, u32 p3, const u8 *p4)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
     u8 *b = buf + 4;
     u32 seq;
     s32 i;
+
+    (void)p3;
+    (void)p4;
 
     sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
     memset(b, 0, 103);
@@ -8855,11 +8859,427 @@ void sub_b398(void *buf, s32 len)
     return sub_f228(hwDev, b, 20);
 }
 
+/*
+ * retail .data +0x14C (vaddr 0x193AC): GameMode engine state word. Cleared
+ * when GameMode starts (command 769) and stops (command 770); the value is
+ * consumed by the GameMode TX path (not yet reversed).
+ */
+static u32 g_wlanGmState14C;
+
+/*
+ * retail rodata table used by commands 257/258 to translate the 32-bit
+ * selector at arg[0] into a 16-bit channel/rate code (0xFFFF when unknown).
+ */
+static const struct { u32 key; u16 val; u16 pad; } g_wlanJoinChanMap[5] = {
+    { 0x0101010A, 0, 0 },
+    { 0x0101010B, 1, 0 },
+    { 0x02010101, 5, 0 },
+    { 0x02010104, 8, 0 },
+    { 0x02010102, 6, 0 },
+};
+
+/* retail rodata: command 267 channel-index lookup (identity over 0..2). */
+static const u32 g_wlanGmChanTab[3] = { 0, 1, 2 };
+
 /* 0x13c1c: issue a command synchronously / build command buffer. */
 __attribute__((noipa)) static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg)
 {
-    (void)hwDev; (void)cmd; (void)arg;
-    return 0;
+    u8 *cfg = *(u8 **)((u8 *)hwDev + 0xB8);
+    s32 r;
+
+    switch (cmd) {
+    case 2:
+        r = sub_d214(hwDev, 0, arg);
+        return (r >= 0) ? 0 : -2000;
+    case 3: {
+        u32 w = *(u32 *)((u8 *)arg + 4);
+        u32 flags = ((w >> 16) & 0xFF)
+                  | (((w >> 24) & 1) << 10)
+                  | (((w >> 25) & 1) << 11);
+        flags = (w & 0x04000000) ? (flags | 0x2000) : (flags & 0xFFFF);
+        r = sub_f8b4(hwDev, 0, arg, *(u16 *)((u8 *)arg + 8),
+                     *(u16 *)((u8 *)arg + 12), flags);
+        goto errmap;
+    }
+    case 4:
+        r = sub_fa1c(hwDev, arg, *(u16 *)((u8 *)arg + 6));
+        goto errmap;
+    case 6:
+        r = sub_fd74(hwDev, arg, *(u32 *)((u8 *)arg + 152),
+                     *(u32 *)((u8 *)arg + 156), (u8 *)arg + 164);
+        goto errmap;
+    case 7:
+        r = sub_d578(hwDev, arg);
+        goto errmap;
+    case 8:
+        r = sub_10034(hwDev);
+        goto errmap;
+    case 9:
+        r = sub_10ab8(hwDev, *(u32 *)arg);
+        goto errmap;
+    case 10:
+        r = sub_fb30(hwDev, (u8 *)arg + 4, *(u32 *)arg, 0);
+        goto errmap;
+    case 11:
+        r = sub_fc5c(hwDev, arg, *(u16 *)((u8 *)arg + 6));
+        goto errmap;
+    case 12: {
+        u16 v1 = *(u16 *)arg;
+        s32 mode = (v1 == 1) ? 1 : (v1 == 2) ? 2 : (v1 == 3) ? 3 : 0;
+        if (mode == 3 && *(u32 *)(cfg + 48) != 3) {
+            sceKernelClearEventFlag(*(SceUID *)(cfg + 56), ~0x400u);
+            return 1;
+        }
+        r = sub_e298(hwDev, mode, 0);
+        if (r >= 0)
+            return r;
+        return (mode == 3) ? 1 : -2000;
+    }
+    case 14:
+        r = sub_d844(hwDev, arg);
+        goto errmap;
+    case 16:
+        return sub_10ba0(hwDev);
+    case 17:
+        r = sub_dac4(hwDev, 0, arg);
+        if (r == -1)
+            return -2000;
+        if (r == -2)
+            return 2;
+        return 0;
+    case 18:
+        r = sub_dac4(hwDev, 1, arg);
+        if (r == -1)
+            return -2000;
+        if (r == 1)
+            return 1;
+        if (r == -3)
+            return -3;
+        return 0;
+    case 257:
+    case 258: {
+        u32 key = *(u32 *)arg;
+        u16 val = 0xFFFF;
+        s32 i;
+        for (i = 0; i < 5; i++) {
+            if (g_wlanJoinChanMap[i].key == key) {
+                val = g_wlanJoinChanMap[i].val;
+                break;
+            }
+        }
+        r = sub_104fc(hwDev, (cmd == 257), val & 0xFFFF,
+                      *(s32 *)((u8 *)arg + 4), *(const u8 **)((u8 *)arg + 8));
+        goto errmap;
+    }
+    case 259:
+        r = sub_10648(hwDev, *(u32 *)arg);
+        goto errmap;
+    case 260:
+        r = sub_10810(hwDev);
+        goto errmap;
+    case 261: {
+        u16 w[3];
+        w[0] = 1;
+        w[2] = *(u8 *)((u8 *)arg + 1);
+        r = sub_f640(hwDev, (const u8 *)w);
+        goto errmap;
+    }
+    case 262: {
+        u16 w[3];
+        w[0] = 0;
+        r = sub_f640(hwDev, (const u8 *)w);
+        goto errmap;
+    }
+    case 263: {
+        u32 v1 = *(u32 *)((u8 *)arg + 4);
+        r = sub_f760(hwDev, (*(u32 *)arg != 0),
+                     (v1 == 0) ? 1 : (v1 == 1) ? 2 : 0xFFFF);
+        goto errmap;
+    }
+    case 264:
+        r = sub_f760(hwDev, (*(u32 *)arg != 0) ? 3 : 2, 0);
+        goto errmap;
+    case 265:
+    case 266:
+        r = sub_108e8(hwDev, (cmd != 265), *(u32 *)arg);
+        goto errmap;
+    case 267:
+        r = sub_e0a0(hwDev, 0, (s32)g_wlanGmChanTab[*(u32 *)arg], 1);
+        goto errmap;
+    case 268:
+        r = sub_e0a0(hwDev, 1, 0, 0);
+        goto errmap;
+    case 513:
+        memcpy((u8 *)arg + 6, cfg + 12, 4);
+        *(u16 *)((u8 *)arg + 10) = (u16)*(s16 *)(cfg + 16);
+        *(u16 *)((u8 *)arg + 12) = *(u16 *)(cfg + 20);
+        *(u32 *)((u8 *)arg + 16) = *(u32 *)(cfg + 24);
+        return 1;
+    case 514: {
+        u32 v1 = *(u32 *)arg;
+        s32 p;
+        if (v1 == 1)
+            return -1;
+        p = (v1 == 4) ? 2 : (v1 == 3) ? 0 : 1;
+        sub_f550(hwDev, p);
+        return 0;
+    }
+    case 516: {
+        void *ctx = *(void **)((u8 *)hwDev + 252);
+        u8 *buf = sub_8b70(ctx, 44);
+        memset(buf, 0, 44);
+        buf[0] = (*(u32 *)((u8 *)arg + 4) != 0);
+        buf[1] = *(u8 *)((u8 *)arg + 8);
+        buf[2] = *(u8 *)((u8 *)arg + 12);
+        buf[3] = *(u8 *)((u8 *)arg + 64);
+        memcpy(buf + 4, (u8 *)arg + 16, 32);
+        *(u16 *)(buf + 36) = *(u16 *)((u8 *)arg + 48);
+        *(u16 *)(buf + 38) = *(u16 *)((u8 *)arg + 52);
+        *(u16 *)(buf + 40) = *(u16 *)((u8 *)arg + 56);
+        *(u16 *)(buf + 42) = *(u16 *)((u8 *)arg + 60);
+        r = sub_e9f8(hwDev, *(u32 *)arg, buf);
+        sub_8bd4(ctx);
+        return r;
+    }
+    case 518:
+    case 519:
+        return sub_10c5c(hwDev, (cmd != 518), *(u32 *)arg,
+                         (*(u32 *)((u8 *)arg + 4) != 0));
+    case 520:
+    case 521:
+        return sub_10d68(hwDev, (cmd != 520), *(u32 *)arg,
+                         (*(u32 *)((u8 *)arg + 4) == 1));
+    case 522:
+    case 523:
+        r = sub_10100(hwDev, (cmd != 522), *(u16 *)arg,
+                      *(u32 *)((u8 *)arg + 4));
+        goto errmap;
+    case 524:
+    case 525:
+        r = sub_10254(hwDev, (cmd != 524), *(u16 *)arg,
+                      *(u32 *)((u8 *)arg + 4));
+        goto errmap;
+    case 526:
+    case 527:
+        r = sub_103a8(hwDev, (cmd != 526), *(u16 *)arg,
+                      *(u32 *)((u8 *)arg + 4));
+        goto errmap;
+    case 769: {
+        void *ctx = *(void **)((u8 *)hwDev + 252);
+        u8 *buf = sub_8b70(ctx, 76);
+        s32 i, n, cnt;
+        u8 **array;
+
+        memset(buf, 0, 76);
+        buf[0] = (*(u8 *)arg != 0);
+        buf[1] = *(u8 *)((u8 *)arg + 1);
+        buf[2] = *(u8 *)((u8 *)arg + 2);
+        buf[3] = *(u8 *)((u8 *)arg + 3);
+        buf[4] = (*(u8 *)((u8 *)arg + 4) == 0);
+        buf[5] = *(u8 *)((u8 *)arg + 5);
+        buf[6] = *(u8 *)((u8 *)arg + 6);
+        buf[7] = *(u8 *)((u8 *)arg + 7);
+        *(u32 *)(buf + 8) = *(u32 *)((u8 *)arg + 8);
+        *(u32 *)(buf + 12) = *(u32 *)((u8 *)arg + 12);
+        *(u16 *)(buf + 16) = *(u16 *)((u8 *)arg + 16);
+        memcpy(buf + 18, (u8 *)arg + 18, 32);
+        memcpy(buf + 50, (u8 *)arg + 50, 4);
+        *(u16 *)(buf + 54) = (u16)*(s16 *)((u8 *)arg + 54);
+        *(u16 *)(buf + 56) = *(u16 *)((u8 *)arg + 56);
+        *(u32 *)(buf + 60) = *(u32 *)((u8 *)arg + 60);
+        *(u16 *)(buf + 64) = *(u16 *)((u8 *)arg + 64);
+        *(u16 *)(buf + 66) = *(u16 *)((u8 *)arg + 66);
+        *(u32 *)(buf + 68) = *(u32 *)((u8 *)arg + 68);
+        *(u16 *)(buf + 72) = *(u16 *)((u8 *)arg + 72);
+
+        *(u32 *)((u8 *)hwDev + 1412) = 0;
+        memset((u8 *)hwDev + 1416, 0, 64);
+        *(u32 *)((u8 *)hwDev + 1484) = 0;
+        *(u16 *)((u8 *)hwDev + 1480) = 0;
+        *(u16 *)((u8 *)hwDev + 1482) = 0;
+        *(u32 *)((u8 *)hwDev + 1496) = 0;
+        *(u32 *)((u8 *)hwDev + 1488) = *(u8 *)((u8 *)ctx + 178);
+        *(u32 *)((u8 *)hwDev + 1500) = 0;
+        r = sub_e510(hwDev, 0, buf);
+        g_wlanGmState14C = 0;
+        if (r != 0) {
+            sub_8bd4(ctx);
+            return r;
+        }
+
+        n = *(u8 *)((u8 *)arg + 2);
+        cnt = sub_35e8(ctx);
+        if (cnt < n + 1)
+            sub_3644(ctx);
+        *(u32 *)((u8 *)hwDev + 1368) = 0;
+
+        n = *(u8 *)((u8 *)arg + 2);
+        *(u16 *)((u8 *)hwDev + 1354) = (u16)n;
+        *(u16 *)((u8 *)hwDev + 1356) = *(u16 *)((u8 *)arg + 66);
+        *(u16 *)((u8 *)hwDev + 1352) = *(u16 *)((u8 *)arg + 64);
+        *(u16 *)((u8 *)hwDev + 1358) = *(u8 *)((u8 *)arg + 1);
+        *(u32 *)((u8 *)hwDev + 1360) = *(u32 *)((u8 *)arg + 68);
+        *(u16 *)((u8 *)hwDev + 1364) = *(u16 *)((u8 *)arg + 72);
+        array = sub_8b70(ctx, (SceSize)((s16)n * 4));
+
+        if ((s16)*(s16 *)((u8 *)hwDev + 1354) > 0) {
+            *(u32 *)((u8 *)hwDev + 1372) = (u32)array;
+            for (i = 0; i < (s16)*(s16 *)((u8 *)hwDev + 1354); i++) {
+                u8 *node = sub_0(ctx, 3);
+                u8 *nodeBuf = *(u8 **)((u8 *)node + 16);
+                const u8 *src = (const u8 *)arg + 74 + i * 6;
+                s16 bodyLen = (s16)(*(u16 *)((u8 *)arg + 66) - 24);
+
+                array[i] = nodeBuf;
+                memcpy(nodeBuf, src, 6);
+                *(u8 **)(nodeBuf + 24) = nodeBuf + 32;
+                *(u32 *)(nodeBuf + 16) = 0;
+                *(u32 *)(nodeBuf + 20) = 0;
+                *(u16 *)(nodeBuf + 6) = (u16)bodyLen;
+                *(u32 *)(nodeBuf + 8) = 0;
+                memset(nodeBuf + 32, 0, ((u32)(u16)bodyLen) + 24);
+
+                if (i == *(s16 *)((u8 *)hwDev + 1358)) {
+                    u8 *ext = *(u8 **)(nodeBuf + 24);
+                    memcpy(ext, (u8 *)hwDev + 1360, 4);
+                    ext[4] = *(u8 *)((u8 *)hwDev + 1364);
+                    ext[5] = *(u8 *)((u8 *)hwDev + 1365);
+                }
+            }
+        }
+        {
+            u8 *node2 = sub_0(ctx, 3);
+            *(u32 *)((u8 *)hwDev + 1376) = *(u32 *)((u8 *)node2 + 16);
+        }
+        sub_8bd4(ctx);
+        return 0;
+    }
+    case 770:
+        r = sub_e510(hwDev, 1, 0);
+        *(u32 *)((u8 *)hwDev + 1412) = 0;
+        memset((u8 *)hwDev + 1416, 0, 64);
+        *(u32 *)((u8 *)hwDev + 1484) = 0;
+        *(u16 *)((u8 *)hwDev + 1480) = 0;
+        *(u16 *)((u8 *)hwDev + 1482) = 0;
+        *(u32 *)((u8 *)hwDev + 1500) = 0;
+        *(u32 *)((u8 *)hwDev + 1488) =
+            *(u8 *)((u8 *)(*(void **)((u8 *)hwDev + 252)) + 178);
+        *(u32 *)((u8 *)hwDev + 1496) = 0;
+        g_wlanGmState14C = 0;
+        return r;
+    case 771:
+        if (sceKernelPollEventFlag(*(SceUID *)(cfg + 56), 1024, 1, NULL) != 0)
+            return -1;
+        return sub_e510(hwDev, 2, 0);
+    case 772:
+        return sub_10e64(hwDev, 1, *(u32 *)arg);
+    case 773:
+        return sub_e510(hwDev, 3, arg);
+    case 774:
+        return sub_e510(hwDev, 4, arg);
+    case 775:
+        return sub_e510(hwDev, 5, arg);
+    case 776:
+        return sub_e510(hwDev, 6, arg);
+    case 1027:
+    case 1028:
+        sub_10f54(hwDev, (cmd == 1027), (*(u32 *)arg == 1));
+        return 0;
+    case 1029:
+    case 1030:
+        sub_ecec(hwDev, (cmd == 1029), arg);
+        return 0;
+    case 1033:
+    case 1034: {
+        u32 w0 = *(u32 *)arg;
+        u32 w4 = *(u32 *)((u8 *)arg + 4);
+        s32 p2 = (w0 == 1) ? 1 : (w0 == 2) ? 2 : 0;
+        sub_f0a0(hwDev, (cmd == 1033), p2, (w4 == 1));
+        return 0;
+    }
+    case 1035:
+        return 0;
+    case 1036: {
+        u8 m[32];
+        s32 p = (*(u8 *)arg != 1) ? 3 : 1;
+        memcpy(m, (u8 *)arg + 1, 16);
+        memcpy(m + 16, (u8 *)arg + 25, 8);
+        memcpy(m + 24, (u8 *)arg + 17, 8);
+        sub_11064(hwDev, p, m);
+        return 0;
+    }
+    /*
+     * Command 1037 reuses the command-1036 staging buffer on the stack
+     * without refilling it (the firmware clear-key variant ignores the key
+     * payload), so the buffer is passed deliberately uninitialized, as in
+     * the retail module.
+     */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+    case 1037: {
+        u8 m[32];
+        u8 v = *(u8 *)arg;
+        s32 p = (v == 1) ? 0 : (v == 2) ? 2 : 1;
+        sub_11064(hwDev, p, m);
+        return 0;
+    }
+#pragma GCC diagnostic pop
+    case 1038: {
+        u8 m[32];
+        u8 v = *(u8 *)arg;
+        s32 p = (v == 2) ? 3 : (v == 1) ? 1 : (v == 0) ? 5 : (v == 3) ? 7 : 5;
+        memcpy(m, (u8 *)arg + 1, 16);
+        memcpy(m + 16, (u8 *)arg + 25, 8);
+        memcpy(m + 24, (u8 *)arg + 17, 8);
+        sub_111f4(hwDev, p, m);
+        return 0;
+    }
+    /* Command 1039 reuses the command-1038 staging buffer uninitialized, as
+     * in the retail module (see command 1037). */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wmaybe-uninitialized"
+    case 1039: {
+        u8 m[32];
+        u8 v = *(u8 *)arg;
+        s32 p = (v == 2) ? 2 : (v == 1) ? 0 : (v == 0) ? 4 : (v == 3) ? 6 : 4;
+        sub_111f4(hwDev, p, m);
+        return 0;
+    }
+#pragma GCC diagnostic pop
+    case 1281:
+        return 1;
+    case 1283:
+        sub_109ec(hwDev);
+        return 0;
+    case 1537: {
+        u8 m[29];
+        memcpy(m, arg, 29);
+        sub_1139c(hwDev, 1, m);
+        return 0;
+    }
+    case 1538: {
+        u16 m[3];
+        m[0] = *(u16 *)arg;
+        m[1] = *(u16 *)((u8 *)arg + 2);
+        m[2] = *(u16 *)((u8 *)arg + 4);
+        sub_114d8(hwDev, 1, (const u8 *)m);
+        return 0;
+    }
+    case 1539:
+        sub_1160c(hwDev, 1, *(u32 *)arg);
+        return 0;
+    case 1540:
+        sub_11720(hwDev, 1, *(u32 *)arg);
+        return 0;
+    case 1541:
+        sub_11830(hwDev, 1, *(u32 *)arg);
+        return 0;
+    default:
+        return 0;
+    }
+
+errmap:
+    return (r >= 0) ? r : -2000;
 }
 /*
  * Worker command dispatch / mailbox-pump (retail 0x16df4). Pumps the device
