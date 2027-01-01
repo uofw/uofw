@@ -305,16 +305,8 @@ s32  sub_7c14(void *ctx, void *hdr, const void *req, void *outBase);
 s32  sub_8058(void *ctx, void *out, const void *src);
 s32  sub_8484(void *ctx, void *out, void *src);
 s32  sub_45c0(void *ctx, s32 arg);
-/*
- * Low-level device helpers reached only by the worker thread (sub_157c), not yet
- * reversed. WIP noipa stubs stand in just before sub_157c.
- */
+/* Forward declaration for the worker thread's interface receive-queue drain. */
 void  sub_41c8(void *ctx);
-s32  sub_b290(void *hwDev, s32 arg);
-s32  sub_b324(void *hwDev, s32 arg);
-s32  sub_ae68(void *hwDev);
-s32  sub_ad1c(void *hwDev);
-s32  sub_8dfc(void *hwDev);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -13341,17 +13333,6 @@ done:
     *(u32 *)ctx &= ~0x100u;                              /* 0x4360: clear draining flag */
 }
 
-/* ------------------------------------------------------------------------- *
- * WIP placeholders for the low-level device helpers the worker thread calls.
- * Not yet reversed. noipa keeps the worker's call sites from being optimised
- * away.                                                                        *
- * ------------------------------------------------------------------------- */
-__attribute__((noipa)) s32  sub_b290(void *hwDev, s32 arg) { (void)hwDev; (void)arg; return 0; }
-__attribute__((noipa)) s32  sub_b324(void *hwDev, s32 arg) { (void)hwDev; (void)arg; return 0; }
-__attribute__((noipa)) s32  sub_ae68(void *hwDev) { (void)hwDev; return 0; }
-__attribute__((noipa)) s32  sub_ad1c(void *hwDev) { (void)hwDev; return 0; }
-__attribute__((noipa)) s32  sub_8dfc(void *hwDev) { (void)hwDev; return 0; }
-
 /* 0x157c: "SceWlanMac" command/worker thread entry. Drains the command mailbox
  * and drives the low-level device through the flag state machine. */
 __attribute__((noipa)) static s32 sub_157c(SceSize args, void *argp)
@@ -13453,7 +13434,7 @@ L1758:
 L1778:
     ctx->flags &= ~0x200u;                          /* 0x1778 */
     sceLed_driver_EA24BE03(1, 0, 0);
-    sub_ae68(hwDev);
+    wlanHwMsifPowerOff(hwDev);
     if (ctx->flags & 9)                             /* 0x17a0 */
         goto drain_teardown;
 L17ac:
@@ -13554,13 +13535,13 @@ alt_dispatch:
             if (ctx->flags & 0x80) {
                 powered = 0;
             } else {
-                sub_b324(hwDev, 1);                 /* 0x1ac0 */
+                wlanGpioPowerUp(hwDev);             /* 0x1ac0 */
                 powered = 1;
             }
             sub_50f0(ctx, *(s32 *)(msg + 8),        /* 0x1a8c */
                      *(void **)(msg + 0x10), msg + 0x1C);
             if (powered) {
-                sub_b290(hwDev, 1);
+                wlanGpioPowerDown(hwDev, 1);
                 sceLed_driver_EA24BE03(1, 0, 0);
             }
         }
@@ -13666,7 +13647,7 @@ alt_dispatch:
     ha05_flush:                                 /* L223c */
         ctx->flags &= ~0x200u;
         sceLed_driver_EA24BE03(1, 0, 0);
-        sub_ae68(hwDev);
+        wlanHwMsifPowerOff(hwDev);
         if (ctx->flags & 9)                     /* 0x2264 */
             goto ha05_reset;                    /* L23a0 */
     ha05_rings:                                 /* 0x226c */
@@ -13796,7 +13777,7 @@ alt_dispatch:
     L26b8:
         if (scePower_driver_2638EF48() < 0)
             goto L26f4;
-        sub_b324(hwDev, 1);
+        wlanGpioPowerUp(hwDev);
         ctx->flags |= 0x80;
         sceLed_driver_EA24BE03(1, 1, 0);
         goto L2664;
@@ -13824,7 +13805,7 @@ alt_dispatch:
         if ((ctx->flags & 0x280) == 0x280) {    /* L25b0 */
             scePower_driver_8C6BEFD9();
             ctx->flags &= ~0x80u;
-            sub_b290(hwDev, 1);
+            wlanGpioPowerDown(hwDev, 1);
         }
         /* L2580 */
         sceLed_driver_EA24BE03(1, 0, 0);
@@ -13905,7 +13886,7 @@ alt_dispatch:
         *(u32 *)(msg + 0x18) &= ~1u;
         if (*(u32 *)(cb + 0x1D0) == 0)          /* switchState */
             goto join2;
-        if (sub_ad1c(hwDev) != 0)
+        if (wlanHwReg16Reset(hwDev) != 0)
             goto L281c;
         if (*(void **)(cb + 0x188))             /* L2808 */
             sceNetIfhandle_driver_263767F6(cb + 0x188, 4, 0);
@@ -13914,11 +13895,11 @@ alt_dispatch:
         ctx->flags &= 0x6000u;
         if (sub_40b0(ctx) < 0)
             goto join2;
-        sub_b290(hwDev, 0);
+        wlanGpioPowerDown(hwDev, 0);
         ctx->flags |= 0x200;                    /* 0x1e20 tail */
         goto join2;
     L281c:
-        sub_8dfc(hwDev);
+        wlanHwStopRxThread(hwDev);
         if (*(void **)(cb + 0x188) == NULL)
             goto join2;
         sceNetIfhandle_driver_263767F6(cb + 0x188, 4, 0);
@@ -13996,7 +13977,7 @@ alt_dispatch:
         ctx->flags &= ~0x80u;
         goto L1c98;
     L1fcc:
-        sub_b324(hwDev, 0);
+        wlanGpioPowerUp(hwDev);
         goto L1c7c;
     L1fdc:
         if (!(ctx->flags & 0x20000)) goto join2;
@@ -14005,7 +13986,7 @@ alt_dispatch:
         sceLed_driver_EA24BE03(1, 0, 0);
         ctx->flags &= 0x16000u;
         if ((s32)sub_40b0(ctx) < 0)  goto join2;
-        sub_b290(hwDev, 0);
+        wlanGpioPowerDown(hwDev, 0);
         ctx->flags = (ctx->flags | 0x200) & ~0x20000u;
         goto join2;
     L2048:
@@ -14029,7 +14010,7 @@ alt_dispatch:
         if (f & 0x10000) goto L1ba8;
     L1b88:
         if (ctx->flags & 0x80) goto join2;
-        sub_b290(hwDev, 0);
+        wlanGpioPowerDown(hwDev, 0);
         goto join2;
     L1ba8:
         *(u32 *)(g_wlanActiveHostEntry + 0)  = 0;
