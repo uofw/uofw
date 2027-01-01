@@ -68,6 +68,9 @@ extern void *sceNetIfhandle_driver_D5AD6DEA(void *iface);
 extern s32 sceNetIfhandle_driver_F94BAF52(void *arg, s32 a, u32 b);
 extern s32 sceNetIfhandle_driver_FD8585E1(s32 a, s32 b);
 extern s32 sceNetIfhandle_driver_263767F6(void *iface, s32 cmd, s32 arg);
+extern void *sceNetIfhandle_driver_15CFE3C0(u32 size);
+extern s32 sceNetIfhandle_driver_C28F6FF2(void *iface, void *pkt);
+extern s32 sceNetIfhandle_driver_F8825DC4(void *pkt);
 
 /*
  * uOFW note: value taken from the 6.60 disassembly; no published SCE name.
@@ -223,6 +226,7 @@ void sub_3560(void *obj, void *arg);
 s32  sub_4f50(void *ctx, u32 arg);
 s32  sub_7164(void *ctx, s32 mode);
 s32  sub_3c70(void *ctx);
+void sub_4398(void *iface, void *src, u32 len, s16 v32, s16 v34);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10586,6 +10590,78 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/* 0x4398: wrap a raw frame (src/len) into a sceNetIfhandle packet and hand it to
+ * the interface. Skips when the context is torn down (*iface==0) or the handle
+ * lacks the up+ready flags (0x200 and 0x9). Allocates a 256-byte packet header,
+ * reserves a 2-byte link-layer header (0 for 802.1X frames, EtherType 0x88/0xc8),
+ * and copies the payload into the packet's inline 208-byte buffer when it fits or
+ * into a freshly allocated 2048-byte external buffer otherwise (the packet is
+ * freed if that buffer cannot be obtained). v32/v34 tag the packet at +32/+34. */
+__attribute__((noipa)) void sub_4398(void *iface, void *src, u32 len, s16 v32, s16 v34)
+{
+    u8 *sb = (u8 *)src;
+    u8 *ifc;
+    u32 fl;
+    u8 *pkt;
+    u8 *dp;
+    s32 hdr;
+
+    if (*(u32 *)iface == 0)
+        return;
+    ifc = (u8 *)sceNetIfhandle_driver_D5AD6DEA(iface);
+    fl = *(u32 *)ifc;
+    if ((fl & 0x200) == 0)
+        return;
+    if ((fl & 0x9) == 0)
+        return;
+    pkt = (u8 *)sceNetIfhandle_driver_15CFE3C0(256);
+    if (pkt == (u8 *)0)
+        return;
+    hdr = 2;
+    *(void **)(pkt + 8) = pkt + 48;
+    *(u16 *)(pkt + 16) = 1;
+    *(u32 *)(pkt + 0) = 0;
+    *(u32 *)(pkt + 4) = 0;
+    *(u16 *)(pkt + 18) = 2;
+    if ((s32)pkt < 0)
+        return;
+    *(u32 *)(pkt + 28) = 0;
+    *(u32 *)(pkt + 24) = len;
+    if (len >= 14 && sb[12] == 0x88 && sb[13] == 0xc8)
+        hdr = 0;
+
+    if ((u32)(208 - hdr) < len) {
+        u8 *ext = (u8 *)sceNetIfhandle_driver_15CFE3C0(2048);
+        if (ext == (u8 *)0)
+            ext = (u8 *)sceNetIfhandle_driver_15CFE3C0(2048);
+        *(void **)(pkt + 48) = ext;
+        if (ext != (u8 *)0) {
+            *(void **)(pkt + 8) = ext;
+            *(u16 *)(pkt + 18) |= 9;
+            *(u32 *)(pkt + 60) = 2048;
+            *(u32 *)(pkt + 52) = 0;
+            *(u32 *)(pkt + 56) = 0;
+            *(void **)(pkt + 72) = pkt;
+            *(void **)(pkt + 68) = pkt;
+        }
+        if ((*(u16 *)(pkt + 18) & 1) == 0) {
+            sceNetIfhandle_driver_F8825DC4(pkt);
+            return;
+        }
+    }
+
+    dp = *(u8 **)(pkt + 8);
+    *(u32 *)(pkt + 12) = len;
+    dp += hdr;
+    if ((s32)dp < 0)
+        return;
+    *(u8 **)(pkt + 8) = dp;
+    __builtin_memcpy(dp, sb, len);
+    *(u16 *)(pkt + 32) = v32;
+    sceNetIfhandle_driver_C28F6FF2(iface, pkt);
+    *(u16 *)(pkt + 34) = v34;
 }
 
 /* 0x3c70: read the chip's capability/MAC block via hardware-dispatch command
