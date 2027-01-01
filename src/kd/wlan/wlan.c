@@ -259,6 +259,7 @@ s32  sub_4f7c(void *ctx, void *req);
 s32  sub_9430(void *hwDev);
 s32  sub_49d8(void *ctx, s32 mode);
 s32  sub_2b9c(void *ctx, u32 cmd);
+s32  sub_73a0(void *dst, const void *src, u32 size);
 void sub_77b8(void *dst, const void *src, u32 size);
 s32  sub_87e8(void *ctx, void *out, const void *src);
 
@@ -10624,6 +10625,98 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/*
+ * 0x73a0: convert the driver's internal 152-byte connection record ("src")
+ * into a compact scan-result entry ("dst"). Zeroes the entry (92 bytes when
+ * "size" exceeds 0x1FFFF, otherwise 80), copies the fixed fields (BSSID word,
+ * beacon interval, SSID with its length clamped to 32), maps the BSS type
+ * (dst+40 = src+92 ? 1 : 2), re-packs the eight supported-rate pairs back into
+ * single bytes (bit7 = rate-not-basic), copies the capability/ERP bytes, and
+ * converts the raw RSSI (src+44) to a signal level via sub_3514. When "size"
+ * exceeds 0x1FFFF the WPA (src+136) and RSN (src+142) cipher/AKM flag bytes are
+ * expanded bit by bit into dst+80.. and dst+86... Inverse of the builder
+ * sub_77b8; returns the signal level. */
+/* 0x73a0 */ __attribute__((noipa)) s32 sub_73a0(void *dstp, const void *srcp,
+                                                 u32 size)
+{
+    u8 *dst = (u8 *)dstp;
+    const u8 *src = (const u8 *)srcp;
+    u32 len;
+    s32 sig;
+    s32 k;
+
+    memset(dst, 0, (size > 0x1FFFF) ? 92 : 80);
+
+    *(u32 *)(dst + 0) = *(const u32 *)(src + 4);
+    *(u16 *)(dst + 4) = *(const u16 *)(src + 8);
+
+    len = src[10];
+    dst[7] = (u8)len;
+    if (len != 0) {
+        if (len >= 33)
+            len = 32;
+        dst[7] = (u8)len;
+        memcpy(dst + 8, src + 12, len & 0xFF);
+    }
+
+    *(u32 *)(dst + 40) = (*(const u32 *)(src + 92) == 0) ? 2 : 1;
+    *(u16 *)(dst + 62) = src[48];
+    *(u32 *)(dst + 44) = *(const u32 *)(src + 60);
+    *(u32 *)(dst + 48) = src[50];
+
+    dst[6] = (u8)sub_3dc8(*(const u32 *)(src + 76));
+    *(u16 *)(dst + 60) = *(const u16 *)(src + 64);
+
+    for (k = 0; k < 8; k++) {
+        u8 v = src[97 + 2 * k];
+        dst[64 + k] = v;
+        dst[64 + k] = (u8)(v | ((src[96 + 2 * k] == 0) ? 0x80 : 0));
+    }
+
+    dst[74] = src[128] & 0x7;
+    dst[75] = src[129];
+    dst[76] = src[130];
+    dst[77] = src[131];
+    dst[78] = src[132];
+
+    *(s16 *)(dst + 72) = (s16)(s8)src[44];
+    sig = sub_3514(*(s16 *)(dst + 72));
+    *(s16 *)(dst + 72) = (s16)sig;
+
+    if (size > 0x1FFFF) {
+        if (src[136] != 0) {
+            dst[80] = 1;
+            if (src[137] & 0x1)   dst[81] |= 0x1;
+            if (src[137] & 0x2)   dst[81] |= 0x2;
+            if (src[137] & 0x4)   dst[81] |= 0x4;
+            if (src[137] & 0x8)   dst[81] |= 0x8;
+            if ((s8)src[137] < 0) dst[81] |= 0x80;
+            if (src[138] & 0x4)   dst[82] |= 0x4;
+            if (src[138] & 0x8)   dst[82] |= 0x8;
+            if ((s8)src[138] < 0) dst[82] |= 0x80;
+            if (src[139] & 0x1)   dst[83] |= 0x1;
+            if (src[139] & 0x2)   dst[83] |= 0x2;
+            if ((s8)src[139] < 0) dst[83] |= 0x80;
+        }
+        if (src[142] != 0) {
+            dst[86] = 1;
+            if (src[143] & 0x1)   dst[87] |= 0x1;
+            if (src[143] & 0x2)   dst[87] |= 0x2;
+            if (src[143] & 0x4)   dst[87] |= 0x4;
+            if (src[143] & 0x8)   dst[87] |= 0x8;
+            if ((s8)src[143] < 0) dst[87] |= 0x80;
+            if (src[144] & 0x4)   dst[88] |= 0x4;
+            if (src[144] & 0x8)   dst[88] |= 0x8;
+            if ((s8)src[144] < 0) dst[88] |= 0x80;
+            if (src[145] & 0x1)   dst[89] |= 0x1;
+            if (src[145] & 0x2)   dst[89] |= 0x2;
+            if ((s8)src[145] < 0) dst[89] |= 0x80;
+        }
+    }
+
+    return sig;
 }
 
 /*
