@@ -221,6 +221,7 @@ void sub_34d4(void *obj);
 void sub_36a8(void *obj);
 void sub_3560(void *obj, void *arg);
 s32  sub_4f50(void *ctx, u32 arg);
+s32  sub_7164(void *ctx, s32 mode);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10584,6 +10585,48 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/* 0x7164: build and queue a two-part command descriptor for hardware-dispatch
+ * command 257. A 12-byte header (magic 0x0101010a at +0, 1 at +4, linked body
+ * at +8) carries a 1-byte body whose value encodes the mode: 1->1, 0->2, 2->3,
+ * anything else->2 (and the mode is forced to 0). On a successful dispatch the
+ * (possibly normalized) mode is stored at ctx+196; otherwise -1 is returned.
+ * Afterwards the packet-pool worker is poked twice. The buffer arguments set
+ * before each sub_8bd4 call are dead (sub_8bd4 reads only the context). */
+__attribute__((noipa)) s32 sub_7164(void *ctx, s32 mode)
+{
+    WlanContext *c = (WlanContext *)ctx;
+    u8 *cb = (u8 *)ctx;
+    s32 ret = 0;
+    u8 *hdr = wlanAllocateBuf(c, 12);
+    u8 *body = wlanAllocateBuf(c, 1);
+    u8 type;
+
+    *(u32 *)(hdr + 0) = 0x0101010a;
+    *(u32 *)(hdr + 4) = 1;
+    *(void **)(hdr + 8) = body;
+
+    if (mode == 1)
+        type = 1;
+    else if (mode == 0)
+        type = 2;
+    else if (mode == 2)
+        type = 3;
+    else {
+        type = 2;
+        mode = 0;
+    }
+    body[0] = type;
+
+    if (wlanHwDispatch(c->hwDev, 257, hdr) == 0)
+        *(s32 *)(cb + 196) = mode;
+    else
+        ret = -1;
+
+    sub_8bd4(c);
+    sub_8bd4(c);
+    return ret;
 }
 
 /* 0x4f50: dispatch hardware command 9 with a single 9-bit argument (arg & 0x1ff
