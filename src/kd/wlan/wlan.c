@@ -6570,6 +6570,22 @@ __attribute__((noipa)) static s32 sub_3db0(s32 chan)
 }
 
 /*
+ * 0x3dc8: map a center frequency back to its DS channel number by scanning the
+ * frequency table. Returns the 1-based index of the match, or 15 when none of
+ * channels 1..14 matches.
+ */
+/* 0x3dc8 */ __attribute__((noipa)) s32 sub_3dc8(u32 freq)
+{
+    s32 i;
+
+    for (i = 1; i < 15; i++) {
+        if (g_wlanChannelFreq[i] == freq)
+            break;
+    }
+    return i;
+}
+
+/*
  * 0x12e24: parse a scan-result event payload into fixed 152-byte descriptors.
  *
  * "src" points at the first packed record, "field" bounds the total payload,
