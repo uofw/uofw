@@ -258,6 +258,7 @@ s32  sub_4e9c(void **pp);
 s32  sub_4f7c(void *ctx, void *req);
 s32  sub_9430(void *hwDev);
 s32  sub_49d8(void *ctx, s32 mode);
+s32  sub_2b9c(void *ctx, u32 cmd);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -11319,6 +11320,90 @@ __attribute__((noipa)) s32 sub_4e9c(void **pp)
  * at req+156 is 4 or 8, else error 0x8041D05. Any other selector is error
  * 0x8041D04. Always finishes with sub_8bd4 and returns the dispatch/error code.
  */
+/*
+ * 0x2b9c: worker-thread command dispatcher. cmd selects an action; most pass a
+ * sub-command on to the bound net-ifhandle interface (ctx+0x188) when it is
+ * present, a few allocate a 36-byte notification message and post it to the
+ * command mailbox, and 0x80000001 posts the shared fault message. Unknown
+ * commands are ignored. Always returns 0.
+ *
+ *   1            -> ifhandle sub-command 5
+ *   2, 3         -> ifhandle sub-command 6 when the 0x1D4 counter is above
+ *                   0x1FFFF, otherwise sub-command 5
+ *   257          -> post message 0x80000008
+ *   258          -> post message 0x80000009
+ *   513          -> ifhandle sub-command 10
+ *   514          -> ifhandle sub-command 11
+ *   769          -> post message 0x00000601
+ *   1025         -> ifhandle sub-command 13
+ *   0x80000001   -> post the fault message (0xC0000000)
+ */
+__attribute__((noipa)) s32 sub_2b9c(void *ctxp, u32 cmd)
+{
+    WlanContext *ctx = (WlanContext *)ctxp;
+    void *iface = (u8 *)ctx + 0x188;
+    u32 *msg;
+
+    switch (cmd) {
+    case 1:
+        if (*(u32 *)iface != 0)
+            sceNetIfhandle_driver_263767F6(iface, 5, 0);
+        break;
+    case 2:
+    case 3:
+        if (*(u32 *)((u8 *)ctx + 0x1D4) > 0x1FFFF) {
+            if (*(u32 *)iface != 0)
+                sceNetIfhandle_driver_263767F6(iface, 6, 0);
+        } else {
+            if (*(u32 *)iface != 0)
+                sceNetIfhandle_driver_263767F6(iface, 5, 0);
+        }
+        break;
+    case 257:
+        msg = (u32 *)sub_8b70(ctx, 36);
+        msg[2] = 0x80000008;
+        msg[6] = 0;
+        sceKernelSendMbx(ctx->mbx, msg);
+        break;
+    case 258:
+        msg = (u32 *)sub_8b70(ctx, 36);
+        msg[2] = 0x80000009;
+        msg[6] = 0;
+        sceKernelSendMbx(ctx->mbx, msg);
+        break;
+    case 513:
+        if (*(u32 *)iface != 0)
+            sceNetIfhandle_driver_263767F6(iface, 10, 0);
+        break;
+    case 514:
+        if (*(u32 *)iface != 0)
+            sceNetIfhandle_driver_263767F6(iface, 11, 0);
+        break;
+    case 769:
+        msg = (u32 *)sub_8b70(ctx, 36);
+        msg[2] = 1537;
+        msg[6] = 0;
+        sceKernelSendMbx(ctx->mbx, msg);
+        break;
+    case 1025:
+        if (*(u32 *)iface != 0)
+            sceNetIfhandle_driver_263767F6(iface, 13, 0);
+        break;
+    case 0x80000001: {
+        u32 state = g_wlanFaultMsg[6];
+        g_wlanFaultMsg[2] = 0xC0000000;
+        if ((state & 1) == 0) {
+            g_wlanFaultMsg[6] = 3;
+            sceKernelSendMbx(ctx->mbx, g_wlanFaultMsg);
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    return 0;
+}
+
 /*
  * 0x49d8: apply the physical WLAN switch position to the controller. mode != 0
  * is an "on" request, mode 0 an "off" request; the switch state is cached in
