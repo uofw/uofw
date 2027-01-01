@@ -10644,6 +10644,23 @@ __attribute__((noipa)) void *sub_8ac0(void *list)
     return head;
 }
 
+/* 0xae0c: set controller enable/configuration bits. dev+36 and dev+40 hold
+ * pointers to two register words; dev+8 is a flags word. Sets 0x2020 on *r1;
+ * 0x10000, 0x20 then 0x400 on *r2; and 0x4 then 0x8 on the flags word. */
+__attribute__((noipa)) void sub_ae0c(void *dev)
+{
+    u8 *d = (u8 *)dev;
+    vu32 *r1 = *(vu32 **)(d + 36);
+    vu32 *r2 = *(vu32 **)(d + 40);
+
+    *r1 |= 0x2020;
+    *r2 |= 0x10000;
+    *(vu32 *)(d + 8) |= 0x4;
+    *r2 |= 0x20;
+    *(vu32 *)(d + 8) |= 0x8;
+    *r2 |= 0x400;
+}
+
 /* 0xadb8: Memory Stick interface #1 power-up register sequence (reset, clock
  * select/enable, delay select, bus clock, I/O enable, reset release). */
 __attribute__((noipa)) void sub_adb8(void)
