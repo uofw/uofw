@@ -189,6 +189,12 @@ static const u32 g_wlanRateTemplate[6] = { 0, 2, 4, 0x0B, 0x16, 0x2C };
  * state (3 = switch event pending, low bit marks it already queued). */
 static u32 g_wlanSwitchMsg[8];
 
+/* Mailbox message packet driven by the 200 ms maintenance alarm (retail .data
+ * 0x104, 9 words up to the next global at 0x128): word[2] carries the
+ * 0x80000012 command, word[6] the state (3 = pending, low bit marks it already
+ * queued). Parked at ctx+0x1E0 by sub_3448 and posted by sub_402c. */
+static u32 g_wlanAlarmMsg[9];
+
 /*
  * Forward declaration for the device re-initialisation / power sequence
  * (reverse-engineering in progress). It becomes an internal static once its body
@@ -237,6 +243,7 @@ s32  sub_4ebc(SceSize args, void *argp);
 s32  sub_40b0(void *ctx);
 s32  sub_91a8(void *hwDev);
 SceUInt sub_402c(void *common);
+void sub_3448(void *common);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -11241,6 +11248,43 @@ static void sub_29dc(s32 enable, void *argp)
  * marks it queued and posts it to the worker mailbox, then wakes the worker
  * thread. Returns 0 so the alarm does not repeat.
  */
+/*
+ * 0x3448: arm the 200 ms maintenance alarm. On first call (ctx+0x1DC still
+ * zero) it clears the alarm message packet, registers sub_402c via
+ * sceKernelSetAlarm, stores the alarm id at ctx+0x1DC and the packet pointer at
+ * ctx+0x1E0. ctx+0x1E4 is always cleared.
+ */
+__attribute__((noipa)) void sub_3448(void *common)
+{
+    u8 *ctx = (u8 *)common;
+    SceUID alarm;
+
+    if (*(SceUID *)(ctx + 0x1DC) != 0) {
+        *(s32 *)(ctx + 0x1E4) = 0;
+        return;
+    }
+
+    g_wlanAlarmMsg[0] = 0;
+    g_wlanAlarmMsg[1] = 0;
+    g_wlanAlarmMsg[2] = 0;
+    g_wlanAlarmMsg[3] = 0;
+    g_wlanAlarmMsg[4] = 0;
+    g_wlanAlarmMsg[5] = 0;
+    g_wlanAlarmMsg[6] = 0;
+    g_wlanAlarmMsg[7] = 0;
+    g_wlanAlarmMsg[8] = 0;
+
+    alarm = sceKernelSetAlarm(0x30D40, sub_402c, common);
+    if (alarm < 0) {
+        *(SceUID *)(ctx + 0x1DC) = 0;
+    } else {
+        *(SceUID *)(ctx + 0x1DC) = alarm;
+        *(void **)(ctx + 0x1E0) = g_wlanAlarmMsg;
+    }
+
+    *(s32 *)(ctx + 0x1E4) = 0;
+}
+
 /*
  * 0x402c: periodic alarm handler (200 ms reschedule). While a pending message
  * packet is parked at ctx+0x1E0 and not yet queued (status bit 0 clear), it
