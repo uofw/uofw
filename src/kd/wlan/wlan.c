@@ -527,6 +527,7 @@ s32 sub_11064(void *hwDev, s32 p1, const u8 *src);
 s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3);
 s32 sub_e298(void *hwDev, s32 p1, s32 p2);
 s32 sub_d578(void *hwDev, const u8 *arg);
+s32 sub_d844(void *hwDev, const u8 *arg);
 s32 sub_f640(void *hwDev, const u8 *p1);
 s32 sub_f760(void *hwDev, s32 mode, s32 p2);
 s32 sub_10648(void *hwDev, s32 p1);
@@ -8156,6 +8157,67 @@ void sub_b398(void *buf, s32 len)
     }
     sub_b398(b, 12);
     return sub_f228(hwDev, b, 12);
+}
+
+/*
+ * 0xd844: 80-byte command (opcode 19). Carries four 20-byte records from the
+ * caller's buffer. Each record's u32 index selects a type (0..3) and a copy
+ * length; non-zero types copy the record's payload into the command body.
+ */
+/* 0xd844 */ __attribute__((noipa)) s32 sub_d844(void *hwDev, const u8 *arg)
+{
+    const u16 typeTbl[5] = { 0, 1, 2, 3, 4 };
+    const u32 lenTbl[4] = { 0, 5, 13, 16 };
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+    s32 idx;
+    u8 type;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 80);
+    b[0] = 19;
+    b[2] = 80;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[9] = 0;
+    b[8] = (*(const u32 *)arg == 1) ? 2 : 4;
+    b[10] = arg[4];
+    b[11] = arg[5];
+
+    idx = *(const s32 *)(arg + 8);
+    type = (idx < 4) ? (u8)typeTbl[idx] : 0;
+    b[12] = type;
+    if (type != 0)
+        memcpy(b + 16, arg + 12, lenTbl[type]);
+    idx = *(const s32 *)(arg + 28);
+    type = (idx < 4) ? (u8)typeTbl[idx] : 0;
+    b[13] = type;
+    if (type != 0)
+        memcpy(b + 32, arg + 32, lenTbl[type]);
+    idx = *(const s32 *)(arg + 48);
+    type = (idx < 4) ? (u8)typeTbl[idx] : 0;
+    b[14] = type;
+    if (type != 0)
+        memcpy(b + 48, arg + 52, lenTbl[type]);
+    idx = *(const s32 *)(arg + 68);
+    type = (idx < 4) ? (u8)typeTbl[idx] : 0;
+    b[15] = type;
+    if (type != 0)
+        memcpy(b + 64, arg + 72, lenTbl[type]);
+
+    sub_b398(b, 80);
+    return sub_f228(hwDev, b, 80);
 }
 
 /*
