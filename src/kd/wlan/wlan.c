@@ -10644,6 +10644,19 @@ __attribute__((noipa)) void *sub_8ac0(void *list)
     return head;
 }
 
+/* 0xadb8: Memory Stick interface #1 power-up register sequence (reset, clock
+ * select/enable, delay select, bus clock, I/O enable, reset release). */
+__attribute__((noipa)) void sub_adb8(void)
+{
+    sceSysregMsifResetEnable(1);
+    sceSysregMsifClkSelect(1, 0);
+    sceSysregMsifDelaySelect(1, 4);
+    sceSysregMsifBusClockEnable(1);
+    sceSysregMsifClkEnable(1);
+    sceSysregMsifIoEnable(1);
+    sceSysregMsifResetDisable(1);
+}
+
 /* 0xaec8: pulse the WLAN controller reset line (syscon device 4): assert reset,
  * wait 100 us, deassert. Always returns 0. */
 __attribute__((noipa)) s32 sub_aec8(void)
