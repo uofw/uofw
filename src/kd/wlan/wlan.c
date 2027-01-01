@@ -264,6 +264,7 @@ void sub_77b8(void *dst, const void *src, u32 size);
 s32  sub_87e8(void *ctx, void *out, const void *src);
 s32  sub_7c14(void *ctx, void *hdr, const void *req, void *outBase);
 s32  sub_8058(void *ctx, void *out, const void *src);
+s32  sub_8484(void *ctx, void *out, void *src);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10868,6 +10869,114 @@ __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
     ctx->flags &= ~0x4u;
     sub_8bd4(ctx);
     return rv;
+}
+
+/*
+ * 0x8484: create/host a BSS (GameMode / ad-hoc group owner).
+ *
+ * Sibling of sub_87e8 (join): re-arms the per-request slot (sub_4f7c), clears
+ * context word-0xC0 bit 0x8 (sub_4f50) and allocates a zeroed 328-byte host
+ * descriptor. Copies the 32-byte network name (src+8 -> buf+6) and, when the
+ * name is the stored "PSP" wildcard and a group id is cached (ctx+0x178),
+ * substitutes the cached two-byte group id (ctx+0x178/0x17A). Fills the fixed
+ * fields (src +44/+48/+6/+60/+96 and a constant 1 at +60), folds the eight
+ * capability bits of src+62 into buf+80, and copies the two 8-byte WPA/RSN
+ * blocks (src+64 -> buf+82, src+100 -> buf+209). Raises the busy flag (ctx
+ * flags bit 0x4), programs the channel select (command 267, seed from buf+80
+ * bit 0x20 picking entry 1 or 2 of a {0,1,2} mode table stored at ctx+0xA8)
+ * and, on the 0x1b11/0x1b18 silicon revisions, a follow-up command 1540, then
+ * starts the network (command 7). On success it writes the assigned BSSID back
+ * to the caller's entry (src +0/+4), re-arms the request path
+ * (sub_4f50/sub_33dc) and sets the hosting flag (bit 0x8). Either way it drops
+ * the busy flag, wakes the pool waiter (sub_8bd4) and returns the dispatch
+ * result.
+ */
+/* 0x8484 */ __attribute__((noipa)) s32 sub_8484(void *ctxp, void *outp,
+                                                 void *srcp)
+{
+    WlanContext *ctx = (WlanContext *)ctxp;
+    u8 *src = (u8 *)srcp;
+    u8 req[160];
+    u32 modeTable[3] = { 0, 1, 2 };
+    u32 seed;
+    u32 one;
+    u8 *buf;
+    u32 rev;
+    s32 ret;
+
+    (void)outp;
+
+    *(u32 *)(req + 4) = 0;
+    sub_4f7c(ctx, req);
+
+    *(u32 *)((u8 *)ctx + 0xC0) &= ~0x8u;
+    sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+
+    buf = (u8 *)sub_8b70(ctx, 328);
+    memset(buf, 0, 328);
+
+    __builtin_memcpy(buf + 6, src + 8, 32);
+
+    if (*(s8 *)((u8 *)ctx + 0x178) != 0) {
+        if (strncmp((char *)(buf + 6), "PSP", 3) == 0) {
+            *(u16 *)(buf + 6) = *(s16 *)((u8 *)ctx + 0x178);
+            buf[8] = *(s8 *)((u8 *)ctx + 0x17A);
+        }
+    }
+
+    *(u32 *)(buf + 40) = 0;
+    *(u32 *)(buf + 44) = *(const u32 *)(src + 44);
+    *(u32 *)(buf + 60) = 1;
+    *(u32 *)(buf + 48) = *(const u32 *)(src + 48);
+    buf[64] = src[6];
+    *(u16 *)(buf + 72) = *(const u16 *)(src + 60);
+    *(u32 *)(buf + 76) = *(const u32 *)(src + 96);
+
+    /* fold src[62] bits 0..7 into buf[80] bits 0..7 (one bit at a time) */
+    *(u32 *)(buf + 80) = (*(u32 *)(buf + 80) & ~(1u << 0))
+                       | ((((u32)*(const u16 *)(src + 62) >> 0) & 1) << 0);
+    *(u32 *)(buf + 80) = (*(u32 *)(buf + 80) & ~(1u << 1))
+                       | ((((u32)*(const u16 *)(src + 62) >> 1) & 1) << 1);
+    *(u32 *)(buf + 80) = (*(u32 *)(buf + 80) & ~(1u << 2))
+                       | ((((u32)*(const u16 *)(src + 62) >> 2) & 1) << 2);
+    *(u32 *)(buf + 80) = (*(u32 *)(buf + 80) & ~(1u << 3))
+                       | ((((u32)*(const u16 *)(src + 62) >> 3) & 1) << 3);
+    *(u32 *)(buf + 80) = (*(u32 *)(buf + 80) & ~(1u << 4))
+                       | ((((u32)*(const u16 *)(src + 62) >> 4) & 1) << 4);
+    *(u32 *)(buf + 80) = (*(u32 *)(buf + 80) & ~(1u << 5))
+                       | ((((u32)*(const u16 *)(src + 62) >> 5) & 1) << 5);
+    *(u32 *)(buf + 80) = (*(u32 *)(buf + 80) & ~(1u << 6))
+                       | ((((u32)*(const u16 *)(src + 62) >> 6) & 1) << 6);
+    *(u32 *)(buf + 80) = (*(u32 *)(buf + 80) & ~(1u << 7))
+                       | ((((u32)*(const u16 *)(src + 62) >> 7) & 1) << 7);
+
+    __builtin_memcpy(buf + 82, src + 64, 8);
+    __builtin_memcpy(buf + 209, src + 100, 8);
+
+    ctx->flags |= 4;
+
+    seed = (*(u32 *)(buf + 80) & 0x20) ? 1 : 2;
+    if (wlanHwDispatch(ctx->hwDev, 267, &seed) == 0)
+        *(u32 *)((u8 *)ctx + 0xA8) = modeTable[seed];
+
+    rev = *(u16 *)((u8 *)ctx->hwDev + 0x7C);
+    if (rev == 0x1B11 || rev == 0x1B18) {
+        one = 1;
+        wlanHwDispatch(ctx->hwDev, 1540, &one);
+    }
+
+    ret = wlanHwDispatch(ctx->hwDev, 7, buf);
+    if (ret == 0) {
+        *(u32 *)(src + 0) = *(const u32 *)(buf + 0);
+        *(u16 *)(src + 4) = *(const u16 *)(buf + 4);
+        sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+        ctx->flags |= 8;
+        sub_33dc(ctx, src[6]);
+    }
+
+    ctx->flags &= ~0x4u;
+    sub_8bd4(ctx);
+    return ret;
 }
 
 /*
