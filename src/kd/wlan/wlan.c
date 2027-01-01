@@ -220,6 +220,7 @@ s32  sub_4548(void);
 void sub_34d4(void *obj);
 void sub_36a8(void *obj);
 void sub_3560(void *obj, void *arg);
+s32  sub_4f50(void *ctx, u32 arg);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10583,6 +10584,16 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/* 0x4f50: dispatch hardware command 9 with a single 9-bit argument (arg & 0x1ff
+ * placed in the request buffer's first word). Returns wlanHwDispatch's result. */
+__attribute__((noipa)) s32 sub_4f50(void *ctx, u32 arg)
+{
+    u32 buf[8];
+
+    buf[0] = arg & 0x1ff;
+    return wlanHwDispatch(*(void **)((u8 *)ctx + 388), 9, buf);
 }
 
 /* 0x34d4: cancel the pending alarm recorded at obj+476 (if any) and clear both
