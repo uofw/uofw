@@ -44,7 +44,6 @@ extern int sceKernelPollMbx(SceUID mbxId, void **pmsg);
 extern int sceKernelCancelReceiveMbx(SceUID mbxId, int *pnum);
 extern int sceKernelReceiveMbx(SceUID mbxId, void **pmsg, SceUInt *timeout);
 extern int sceKernelTerminateThread(SceUID thid);
-extern int sceKernelWakeupThread(SceUID thid);
 extern int sceKernelDeleteMbx(SceUID mbxid);
 extern int sceKernelCancelSema(SceUID semaId, int newCount, int *numWaitThreads);
 extern int sceKernelNotifyCallback(SceUID cb, int arg2);
@@ -4198,7 +4197,7 @@ fail:
 /*
  * Create and start the receive/bring-up thread (retail 0xb6c4), called by
  * wlanHwReinit as wlanHwCreateRxThread(hwDev, priority, stackSize). It raises
- * the run flag (hwDev+0xEC), clears the ready event flag (hwDev+0xF4) and drains
+ * the run flag (hwDev+0xEC), cancels the ready event flag (hwDev+0xF4) and drains
  * any packets still queued on the receive mailbox (hwDev+0xF8, bounded to 99),
  * then under an interrupt lock creates the thread entry wlanHwRxThread (name
  * "SceWlanHal", attr 0x100001) if one does not already exist, using priority 16
@@ -4217,7 +4216,7 @@ s32 wlanHwCreateRxThread(void *hwDev, s32 priority, SceSize stackSize)
     int flags;
 
     *(s32 *)(d + 0xEC) = 1;
-    sceKernelClearEventFlag(*(SceUID *)(d + 0xF4), 0);
+    sceKernelCancelEventFlag(*(SceUID *)(d + 0xF4), 0, NULL);
 
     /* Bounded drain of any packets still queued on the receive mailbox. */
     i = 99;
@@ -5057,7 +5056,7 @@ s32 wlanHwReinit(void *hwDev)
     *reg28 |= 0x20;
     *(u32 *)(d + 8) |= 8;
     *reg28 |= 0x400;
-    sceKernelCpuResumeIntr(intr);
+    sceKernelCpuResumeIntrWithSync(intr);
 
     sceKernelRegisterIntrHandler(8, 2, (void *)wlanHwIntrHandler, hwDev,
                                  (SceIntrHandler *)&g_wlanIntrHandler);
@@ -5179,6 +5178,8 @@ s32 sub_8f80(void *hwDev, s32 mode)
     intr = sceKernelCpuSuspendIntr();
     if (mode & 4) {
         *(u32 *)(d + 8) = (*(u32 *)(d + 8) & ~0xCu) | 0x10;
+        sceKernelCpuResumeIntrWithSync(intr);
+        return 0;
     } else {
         ctrl = *(vu32 **)(d + 0x28);
         if (mode & 1) {
@@ -11057,7 +11058,7 @@ __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
     __builtin_memcpy(buf + 6, src + 8, 32);
 
     if (*(s8 *)((u8 *)ctx + 0x178) != 0) {
-        if (strncmp((char *)(buf + 6), "PSP", 3) == 0) {
+        if (memcmp((char *)(buf + 6), "PSP", 3) == 0) {
             *(u16 *)(buf + 6) = *(s16 *)((u8 *)ctx + 0x178);
             buf[8] = *(s8 *)((u8 *)ctx + 0x17A);
         }
@@ -11181,7 +11182,7 @@ __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
     memcpy(buf + 10, req + 28, clen);            /* SSID */
 
     if (*(u32 *)(buf + 0) == 0 && *(const s8 *)((const u8 *)ctx + 0x178) != 0) {
-        if (clen >= 4 && strncmp((char *)(buf + 10), "PSP", 3) == 0) {
+        if (clen >= 4 && memcmp((char *)(buf + 10), "PSP", 3) == 0) {
             *(u16 *)(buf + 10) = *(u16 *)((u8 *)ctx + 0x178);
             buf[12] = *(s8 *)((u8 *)ctx + 0x17A);
         }
@@ -11254,8 +11255,8 @@ __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
                     entry = entries + eoff;
                     if (*(const s32 *)(entry + 52) == 1) {
                         if (sp8 == 0
-                            || strncmp((char *)(entry + 12),
-                                       (char *)((u8 *)ctx + 0x178), 3) == 0) {
+                            || memcmp((char *)(entry + 12),
+                                      (char *)((u8 *)ctx + 0x178), 3) == 0) {
                             sub_73a0(outp + 4, entry,
                                      *(u32 *)((u8 *)ctx + 0x1D4));
                             count++;
@@ -12764,7 +12765,7 @@ __attribute__((noipa)) s32 sub_4ebc(SceSize args, void *argp)
     } else {
         status = 1;
     }
-    sceKernelExitDeleteThread(status);
+    sceKernelExitThread(status);
     return 0;
 }
 
@@ -14470,7 +14471,7 @@ static SceUInt sub_4cf0(void *common)
     sceKernelCpuResumeIntr(flags);
     thid = *(SceUID *)(ctx + 0x16C);
     if (thid > 0)
-        sceKernelWakeupThread(thid);
+        sceKernelTerminateThread(thid);
     return 0;
 }
 
