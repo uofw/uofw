@@ -260,6 +260,7 @@ s32  sub_9430(void *hwDev);
 s32  sub_49d8(void *ctx, s32 mode);
 s32  sub_2b9c(void *ctx, u32 cmd);
 void sub_77b8(void *dst, const void *src, u32 size);
+s32  sub_87e8(void *ctx, void *out, const void *src);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10688,6 +10689,90 @@ __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
             dst[145] |= src[89] & 0x83;
         }
     }
+}
+
+/*
+ * 0x87e8: build the 296-byte association descriptor from a scan entry and hand
+ * it to the controller to join the BSS. Re-arms the per-request slot
+ * (sub_4f7c), clears context word-0xC0 bit 0x8 (sub_4f50), allocates and
+ * zeroes the 296-byte record, fills its capability half via sub_77b8, then
+ * copies five scan-entry words (src +92/+96/+108/+100/+104 -> +152/+156/+160/
+ * +164/+168). Raises the busy flag (ctx flags bit 0x4), programs the channel
+ * select (command 267, whose seed picks entry 1 or 2 of a {0,1,2} mode table
+ * stored at ctx+0xA8) and, on the 0x1b11/0x1b18 silicon revisions, a follow-up
+ * command 1540, then issues the join (command 6). On success it re-arms the
+ * request path (sub_33dc/sub_4f50), optionally resets the rate set (command 16
+ * when src+108 is non-zero), and returns 0. On failure it records a per-entry
+ * detail in out+20 (-201 for HW status 0x80410D04, -202 for 0x80410D11, else
+ * -1) and returns 0x80410D0B. Either way it drops the busy flag and notifies
+ * the worker (sub_8bd4) on the way out.
+ */
+/* 0x87e8 */ __attribute__((noipa)) s32 sub_87e8(void *ctxp, void *outp,
+                                                 const void *srcp)
+{
+    WlanContext *ctx = (WlanContext *)ctxp;
+    u8 *out = (u8 *)outp;
+    const u8 *src = (const u8 *)srcp;
+    u8 req[160];
+    u32 modeTable[3] = { 0, 1, 2 };
+    u32 seed;
+    u32 one;
+    u8 *buf;
+    u32 rev;
+    s32 ret;
+    s32 rv;
+
+    *(u32 *)(req + 4) = 0;
+    sub_4f7c(ctx, req);
+
+    *(u32 *)((u8 *)ctx + 0xC0) &= ~0x8u;
+    sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+
+    buf = (u8 *)sub_8b70(ctx, 296);
+    memset(buf, 0, 296);
+    sub_77b8(buf, src, *(u32 *)((u8 *)ctx + 0x1D4));
+
+    *(u32 *)(buf + 152) = *(const u32 *)(src + 92);
+    *(u32 *)(buf + 156) = *(const u32 *)(src + 96);
+    *(u32 *)(buf + 160) = *(const u32 *)(src + 108);
+    *(u32 *)(buf + 164) = *(const u32 *)(src + 100);
+    *(u32 *)(buf + 168) = *(const u32 *)(src + 104);
+
+    ctx->flags |= 4;
+
+    seed = (*(u32 *)(buf + 48) & 0x20) ? 1 : 2;
+    if (wlanHwDispatch(ctx->hwDev, 267, &seed) == 0)
+        *(u32 *)((u8 *)ctx + 0xA8) = modeTable[seed];
+
+    rev = *(u16 *)((u8 *)ctx->hwDev + 0x7C);
+    if (rev == 0x1B11 || rev == 0x1B18) {
+        one = 1;
+        wlanHwDispatch(ctx->hwDev, 1540, &one);
+    }
+
+    ret = wlanHwDispatch(ctx->hwDev, 6, buf);
+    if (ret == 0) {
+        ctx->flags |= 8;
+        sub_33dc(ctx, src[6]);
+        sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+        if (*(const u32 *)(src + 108) != 0)
+            wlanHwDispatch(ctx->hwDev, 16, 0);
+        rv = 0;
+    } else {
+        s32 detail;
+        if (ret == (s32)0x80410D04)          /* HW join status -2 */
+            detail = -201;
+        else if (ret == (s32)0x80410D11)     /* HW join status -3 */
+            detail = -202;
+        else
+            detail = -1;
+        *(s32 *)(out + 20) = detail;
+        rv = (s32)0x80410D0B;                /* no published SCE name */
+    }
+
+    ctx->flags &= ~0x4u;
+    sub_8bd4(ctx);
+    return rv;
 }
 
 /* 0x1284: chip power-up/init sequence (GIANT, ~1494 insns). Reversed last;
