@@ -322,7 +322,7 @@ extern s32 sceAtaStop(s32 mode);                                      /* 0x59FCB
 /* 0xD530C7D2 - program the ATA transfer-block control word for the drive. */
 extern s32 sceAtaSetupAtaBlock(SceAtaCtx *ctx, s32 control);          /* 0xD530C7D2 */
 /* 0x80FFF6B3 - flush/finalise an in-progress transfer (sceAta internal). */
-extern s32 sceAta_driver_80FFF6B3(void *arg);                        /* 0x80FFF6B3 */
+extern s32 sceAtaAhbGetAHBusMaster(void *arg);                        /* 0x80FFF6B3 */
 
 /*
  * sceAta_driver imports used only by the drive-power sequencer (not in ata.h).
@@ -330,10 +330,10 @@ extern s32 sceAta_driver_80FFF6B3(void *arg);                        /* 0x80FFF6
  * power-down helpers invoked around a drive power transition.
  */
 extern s32 sceAtaAhbSetupBus(void);                                  /* 0x12805193 */
-extern s32 sceAta_driver_4222D6F3(void);                             /* 0x4222D6F3 */
-extern s32 sceAta_driver_4D225674(void);                             /* 0x4D225674 */
+extern s32 sceAtaAhbIDEResetAssert(void);                             /* 0x4222D6F3 */
+extern s32 sceAtaAhbIDEResetNegate(void);                             /* 0x4D225674 */
 extern s32 sceAta_driver_A6EF2040(void);                             /* 0xA6EF2040 */
-extern s32 sceAta_driver_B13F6489(s32 (*cb)(void));                  /* 0xB13F6489 */
+extern s32 sceAtaRegisterMediumPresentCallBack(s32 (*cb)(void));                  /* 0xB13F6489 */
 
 /* Forward declaration: exported below (0x2CE918B1), used by the DMA engine. */
 s32 sceUmdManGetCommandTimerFlag(void);
@@ -379,7 +379,7 @@ extern s32  sceSysregAtaClkSelect(s32 clk);                           /* 0x9057C
 extern s32  sceKernelDipsw(u32 reg);                                  /* 0x86010FCB */
 extern s32  sceAtaCheckPacketCmdCompleteIE(SceAtaCtx *ctx, s32 len);  /* 0x2F774AE3 */
 extern s32  sceAtaScanDevice(void);                                   /* 0x6E639701 */
-extern s32  sceAta_driver_C144826E(void *buf);                        /* 0xC144826E */
+extern s32  sceAtaSetCreatAtapiCmd(void *buf);                        /* 0xC144826E */
 
 /*
  * Private leaves of the reboot-before path, defined after it near the end of
@@ -1091,7 +1091,7 @@ s32 module_start(SceSize argc, const void *argp)
         sceUmdRegisterGetUMDInfoCallBack(
             (s32 (*)(SceUmdDiscInfo *))sceUmdManGetDiscInfo,
             (SceUmdDiscInfo *)umdManQueryMediaPresentCb);
-        sceAta_driver_B13F6489(umdManQueryMediaPresent);
+        sceAtaRegisterMediumPresentCallBack(umdManQueryMediaPresent);
         umdManRegisterReplaceCallbacks();
         umdManRegisterInsertCallback();
 
@@ -1169,7 +1169,7 @@ s32 module_reboot_before(void *arg0, s32 arg1, s32 arg2, s32 arg3)
         } else if (sceAtaIsUmdDrive() != 0) {
             umdManDrivePowerCtrl(1, 0);
         } else if (sceAtaIsDvdDrive() != 0) {
-            sceAta_driver_4222D6F3();
+            sceAtaAhbIDEResetAssert();
             sceKernelDelayThread(10000);
         }
     }
@@ -1568,7 +1568,7 @@ void sceUmdManStop(s32 mode)
         for (i = 0; i < 2; i++)
             *(s32 *)((u8 *)g_umdDrive[i].ata + 4) = 0;
     } else {
-        sceAta_driver_80FFF6B3(buf);
+        sceAtaAhbGetAHBusMaster(buf);
         umdManDmaReset();
         umdManDmaEngineEnable();
         sceAtaStop(0);
@@ -2380,7 +2380,7 @@ pdPower:
         sceUmdManLPNNegateWakeup();
         umdManSetPort25GpioMode();
     }
-    sceAta_driver_4222D6F3();
+    sceAtaAhbIDEResetAssert();
     goto clkOff;
 
 modeNeg:
@@ -2428,7 +2428,7 @@ mode1:
     sceUmdSetDriveStatus(8);
     sceAtaEnableClkIo(SCE_ATA_CLKIO_ALL);
     sceUmdManSPKRestart(sceAtaIsDvdDrive() != 0 ? 192 : 176);
-    sceAta_driver_4D225674();
+    sceAtaAhbIDEResetNegate();
     sceAtaAhbSetupBus();
     if (sceAtaIsUmdDrive() != 0) {
         sceKernelDelayThread(300000);
@@ -5640,7 +5640,7 @@ static s32 umdManSpkExec(s32 device)   /* inferred */
             return 0x8021100B;
         sceAtaScanDevice();
         sceAtaSelectDevice((s8)device);
-        sceAta_driver_C144826E((void *)umdManFormatPacket);   /* retail v0x4C54 */
+        sceAtaSetCreatAtapiCmd((void *)umdManFormatPacket);   /* retail v0x4C54 */
         *(u8 *)(*(void **)drive) = (u8)device;
         if (umdManSpkLoadIdStorage() != 0)
             return 0xC0212007;
@@ -7250,7 +7250,7 @@ static s32 umdManDeactivateDrive(void)
         umdManSetPort25GpioMode();
         umdManSetDoorGpioMode();
     }
-    sceAta_driver_4222D6F3();
+    sceAtaAhbIDEResetAssert();
     sceAtaDisableClkIo(128);
     if (sceAtaIsUmdDrive() != 0) {
         sceSysconResetDevice(2, 1);
@@ -7667,7 +7667,7 @@ static s32 umdManActivateDrive(s32 device)
         sceAtaSelectDevice(*(s8 *)(*(void **)drive));
         umdManSetLeptonPowerPending(1);
     }
-    sceAta_driver_C144826E((void *)umdManFormatPacket);   /* retail v0x4C54 */
+    sceAtaSetCreatAtapiCmd((void *)umdManFormatPacket);   /* retail v0x4C54 */
     umdManWaitDeviceReady(device);
     result = umdManSetDriveSpeed(device);
     umdManSetLeptonPowerPending(1);
@@ -7945,7 +7945,7 @@ static s32 umdManRunDvdDetect(s32 device, s32 notify)
         sceAtaScanDevice();
         sceAtaSelectDevice(0);
         *(u8 *)(*(void **)drive) = 0;
-        sceAta_driver_C144826E((void *)umdManFormatPacket);
+        sceAtaSetCreatAtapiCmd((void *)umdManFormatPacket);
         umdManSetLeptonPowerPending(1);
     }
 
@@ -8143,7 +8143,7 @@ static s32 umdManPowerOnDrive(s32 device)
             return 0x8021100B;
         sceAtaScanDevice();
         sceAtaSelectDevice((s8)device);
-        sceAta_driver_C144826E((void *)umdManFormatPacket);   /* retail v0x4C54 */
+        sceAtaSetCreatAtapiCmd((void *)umdManFormatPacket);   /* retail v0x4C54 */
         *(u8 *)(*(void **)drive) = (u8)device;
     } else {
         drive = sceUmdManGetUmdDrive(device);
@@ -8272,7 +8272,7 @@ static s32 umdManBringUpDrive(void)
     if (sceAtaIsUmdDrive() != 0)
         umdManEnableDriveSubIntr26();
 
-    sceAta_driver_4D225674();
+    sceAtaAhbIDEResetNegate();
     sceAtaAhbSetupBus();
     if (sceAtaIsUmdDrive() == 0) {
         do {
@@ -8309,15 +8309,15 @@ static s32 umdManBringUpDrive(void)
         sceAtaWaitBusBusy1();
         {
             u32 now = sceKernelGetSystemTimeLow();
-            sceAta_driver_4222D6F3();
+            sceAtaAhbIDEResetAssert();
             if ((u32)(now - startTime) > 0x4c4b3f)
                 return 0x80211022;
         }
-        sceAta_driver_4D225674();
+        sceAtaAhbIDEResetNegate();
         sceAtaAhbSetupBus();
     }
 
-    sceAta_driver_C144826E((void *)umdManFormatPacket);   /* retail v0x4C54 */
+    sceAtaSetCreatAtapiCmd((void *)umdManFormatPacket);   /* retail v0x4C54 */
 
     if (sceAtaIsUmdDrive() != 0 && (sceUmdManGetIntrStateFlag() & 4) == 0) {
         s32 idRet = umdManSpkLoadIdStorage();
@@ -8697,7 +8697,7 @@ static s32 umdManBringUpDvdDrive(s32 device)
             sceAtaDoSoftResetBit();
             sceAtaScanDevice();
             sceAtaSelectDevice((s8)device);
-            sceAta_driver_C144826E((void *)umdManFormatPacket);   /* retail v0x4C54 */
+            sceAtaSetCreatAtapiCmd((void *)umdManFormatPacket);   /* retail v0x4C54 */
             *(u8 *)(*(void **)drive) = (u8)device;
             if (umdManSpkLoadIdStorage() != 0) { ret = 0xc0212007; break; }
             umdManSetLeptonPowerPending(1);
