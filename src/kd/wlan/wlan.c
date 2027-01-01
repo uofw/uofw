@@ -49,6 +49,17 @@ extern int sceKernelDeleteMbx(SceUID mbxid);
 extern int sceKernelCancelSema(SceUID semaId, int newCount, int *numWaitThreads);
 extern int sceKernelNotifyCallback(SceUID cb, int arg2);
 extern s64 sceKernelGetSystemTimeWide(void);
+extern s32 ThreadManForKernel_7E65B999(SceUID thid);
+
+/*
+ * Further imports referenced only by the "SceWlanMac" worker thread (sub_157c).
+ * 2D510164 reads the current Wi-Fi hardware-switch position; 2638EF48 requests
+ * the WLAN power rail; A48D2592 is the SysclibForKernel memmove used when the
+ * RX fast-path relocates a descriptor header. Named by NID (no uOFW module yet).
+ */
+extern s32 sceSyscon_driver_2D510164(void);
+extern s32 scePower_driver_2638EF48(void);
+extern void *SysclibForKernel_A48D2592(void *dst, const void *src, SceSize n);
 
 /*
  * sceNetIfhandle_driver imports (external library, no uOFW module yet; linked
@@ -69,7 +80,7 @@ extern s32 sceNetIfhandle_driver_F94BAF52(void *arg, s32 a, u32 b);
 extern s32 sceNetIfhandle_driver_FD8585E1(s32 a, s32 b);
 extern s32 sceNetIfhandle_driver_263767F6(void *iface, s32 cmd, s32 arg);
 extern s32 scePower_driver_8C6BEFD9(void);
-extern s32 sceLed_driver_EA24BE03(s32 led, s32 arg1, s32 arg2);
+extern s32 sceLed_driver_EA24BE03(s32 led, s32 arg1, const void *arg2);
 extern void *sceNetIfhandle_driver_15CFE3C0(u32 size);
 extern s32 sceNetIfhandle_driver_C28F6FF2(void *iface, void *pkt);
 extern s32 sceNetIfhandle_driver_F8825DC4(void *pkt);
@@ -214,6 +225,19 @@ static u32 g_wlanResetMsg[8];
 static u8 g_wlanSavedHostEntry[40];
 
 /*
+ * 0x192d0: the live GameMode host descriptor the worker thread publishes to the
+ * hardware. Flag bytes at +4/+5, 32-byte SSID at +6. Populated by the host-create
+ * path (command 1536) and cleared by the teardown path (command 1537).
+ */
+static u8 g_wlanActiveHostEntry[40];
+
+/*
+ * 0x18d5c: five-word LED pattern block handed to sceLed_driver_EA24BE03 (mode 2)
+ * when the worker brings up a GameMode host. Bytes taken from the 6.60 image.
+ */
+static const u32 g_18d5c[5] = { 0x14, 0x02, 0x96, 0xFFFFFFFF, 0x00 };
+
+/*
  * Forward declaration for the device re-initialisation / power sequence
  * (reverse-engineering in progress). It becomes an internal static once its body
  * is reversed; the command dispatcher below reaches it only on the cmd-514 path.
@@ -275,6 +299,17 @@ s32  sub_7c14(void *ctx, void *hdr, const void *req, void *outBase);
 s32  sub_8058(void *ctx, void *out, const void *src);
 s32  sub_8484(void *ctx, void *out, void *src);
 s32  sub_45c0(void *ctx, s32 arg);
+/*
+ * Low-level device helpers reached only by the worker thread (sub_157c), not yet
+ * reversed. WIP noipa stubs stand in just before sub_157c. sub_41c8 is blocked on
+ * an unresolved call (retail 0x427c: jal 0x0) and stays stubbed for now.
+ */
+void sub_41c8(void *ctx);
+s32  sub_b290(void *hwDev, s32 arg);
+s32  sub_b324(void *hwDev, s32 arg);
+s32  sub_ae68(void *hwDev);
+s32  sub_ad1c(void *hwDev);
+s32  sub_8dfc(void *hwDev);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -13207,8 +13242,719 @@ __attribute__((noipa)) s32 sub_aec8(void)
     return 0;
 }
 
-/* 0x157c: "SceWlanMac" command/worker thread entry. */
-__attribute__((noipa)) static s32 sub_157c(SceSize args, void *argp) { (void)args; (void)argp; return 0; }
+/* ------------------------------------------------------------------------- *
+ * WIP placeholders for the low-level device helpers the worker thread calls.
+ * Not yet reversed; sub_41c8 is blocked on an unresolved call (retail 0x427c:
+ * jal 0x0). noipa keeps the worker's call sites from being optimised away.     *
+ * ------------------------------------------------------------------------- */
+__attribute__((noipa)) void sub_41c8(void *ctx) { (void)ctx; }
+__attribute__((noipa)) s32  sub_b290(void *hwDev, s32 arg) { (void)hwDev; (void)arg; return 0; }
+__attribute__((noipa)) s32  sub_b324(void *hwDev, s32 arg) { (void)hwDev; (void)arg; return 0; }
+__attribute__((noipa)) s32  sub_ae68(void *hwDev) { (void)hwDev; return 0; }
+__attribute__((noipa)) s32  sub_ad1c(void *hwDev) { (void)hwDev; return 0; }
+__attribute__((noipa)) s32  sub_8dfc(void *hwDev) { (void)hwDev; return 0; }
+
+/* 0x157c: "SceWlanMac" command/worker thread entry. Drains the command mailbox
+ * and drives the low-level device through the flag state machine. */
+__attribute__((noipa)) static s32 sub_157c(SceSize args, void *argp)
+{
+    WlanContext *ctx = *(WlanContext **)argp;     /* s1 */
+    u8 *cb    = (u8 *)ctx;
+    u8 *hwDev = (u8 *)ctx->hwDev;                  /* s5 */
+    u8 *msg = NULL;                                /* s2 */
+    void *rxmsg;
+    int drainPending = 0;                          /* s6 */
+    int intr;
+    u32 mf;
+    /* ALT scratch, declared at function scope so the goto graph never jumps
+     * across an initializer (-Wjump-misses-init). */
+    s32 i, k;
+    s16 hn;
+    u8 *d, *node, *nxt, *e, *base, *arr;
+    u32 id, first, dv, f;
+    void *rr;
+    u8 *buf;
+    s16 cnt, sum, avg;
+    u8  cfg[72];       /* host-config scratch   (retail sp+48)  */
+    u8  hcb[72];       /* GameMode-off scratch  (retail sp+128) */
+    u8  io[8];         /* hw method out slots   (retail sp+0)   */
+    u8  dbuf[16];      /* 0x8000000C scratch    (retail sp+16)  */
+    u8  lqb[16];       /* 0x80000012 scratch    (retail sp+32)  */
+    u8  calb[16];      /* 0x80000008 scratch    (retail sp+212) */
+    (void)args;
+
+    /* 0x15b0: seed the WLAN-switch callback state with the current reading. */
+    sub_29dc(sceSyscon_driver_2D510164() != 0, ctx);
+    *(u32 *)(cb + 0x160) = 1;                      /* worker "running" latch */
+
+loop:                                              /* 0x15d4 */
+    sceKernelReceiveMbx(ctx->mbx, &rxmsg, NULL);
+    if ((ctx->flags & 0x3000) == 0)
+        goto alt_dispatch;                         /* 0x15e8 -> 0x1a0c */
+    msg = (u8 *)rxmsg;                             /* s2 */
+
+    switch (*(u32 *)(msg + 8)) {                   /* v1 = command code */
+    case 0x80000005:                               /* 0x1734 */
+        goto h_reset;
+
+    case 0x8000000A:                               /* 0x19e4 */
+        intr = sceKernelCpuSuspendIntr();
+        if (*(void **)(cb + 0x188))
+            sceNetIfhandle_driver_F94BAF52(cb + 0x188, 1, SCE_WLAN_ERROR_WRONG_STATE);
+        sceKernelCpuResumeIntr(intr);
+        goto join;
+
+    case 0x8000000B:                               /* 0x1960 */
+        intr = sceKernelCpuSuspendIntr();
+        if (*(void **)(cb + 0x188))
+            sceNetIfhandle_driver_F94BAF52(cb + 0x188, 2, SCE_WLAN_ERROR_WRONG_STATE);
+        sceKernelCpuResumeIntr(intr);
+        goto join;
+
+    case 0x8000000E:                               /* 0x19ac */
+        sub_45c0(ctx, *(s32 *)(msg + 0x14));
+        ctx->flags = (ctx->flags | 0x1000) & ~0x2000u;
+        goto join;
+
+    case 0x8000000F:                               /* 0x19cc */
+        sub_49d8(ctx, *(s32 *)(msg + 0x14));
+        ctx->flags &= ~0x1000u;
+        goto join;
+
+    case 0x80000001: case 0x80000002:              /* acknowledged, no body */
+    case 0x80000003: case 0x80000004:              /* (0x162c: != 5 -> join) */
+    case 0x80000006: case 0x80000007:
+    case 0x80000008: case 0x80000009:
+    case 0x8000000C: case 0x8000000D:              /* (0x1958: >= C -> join) */
+    case 0xC0000000:                               /* (0x19a4 -> join)       */
+        goto join;
+
+    default:                                       /* 0x16e8 : cmd < 0x80000001 */
+        intr = sceKernelCpuSuspendIntr();
+        if (*(void **)(cb + 0x188))
+            sceNetIfhandle_driver_F94BAF52(cb + 0x188, 4, SCE_WLAN_ERROR_WRONG_STATE);
+        sceKernelCpuResumeIntr(intr);
+        goto join;
+    }
+
+/* ---- command 0x80000005: stop / device reset ---------------------------- */
+h_reset:                                           /* 0x1734 */
+    if (*(u32 *)(hwDev + 0xF0) != 0)
+        goto L1778;
+L1744:                                             /* a1 = flags */
+    if (ctx->flags & 0x80)                         /* 0x1748 */
+        goto L1758;
+    *(u32 *)(cb + 0x160) = 0;                       /* 0x1754 running = 0 */
+    goto join;                                      /* 0x1750 */
+L1758:
+    sub_aec8();
+    scePower_driver_8C6BEFD9();
+    ctx->flags &= ~0x80u;                           /* 0x1768 */
+    *(u32 *)(cb + 0x160) = 0;
+    goto join;
+L1778:
+    ctx->flags &= ~0x200u;                          /* 0x1778 */
+    sceLed_driver_EA24BE03(1, 0, 0);
+    sub_ae68(hwDev);
+    if (ctx->flags & 9)                             /* 0x17a0 */
+        goto drain_teardown;
+L17ac:
+    if (!(ctx->flags & 0x800))                      /* 0x17ac -> 0x1748 body */
+        goto L1744;
+    {   /* 0x17b4: cancel every active receive descriptor */
+        s32 i;
+        s16 n = *(s16 *)(hwDev + 0x54A);
+        for (i = 0; i < n; i++) {                   /* 0x17cc */
+            u8 *arr   = *(u8 **)(hwDev + 0x55C);
+            u8 *base  = *(u8 **)(cb + 0x13C);
+            u32 div   = *(u32 *)(cb + 0x134);
+            u32 first = *(u32 *)(cb + 0x138);
+            u32 id;
+            intr = sceKernelCpuSuspendIntr();
+            id = *(u32 *)(arr + i * 4);
+            {
+                u32 slot = (id - (u32)(base + first * 20)) / div;
+                u8 *sp20 = base + slot * 20;
+                if (*(u32 *)(sp20 + 16) == id) {    /* 0x181c */
+                    *(u8 **)(cb + 0x140) = sp20;
+                    *(u32 *)sp20 = 0;
+                }
+            }
+            sceKernelCpuResumeIntr(intr);
+            n = *(s16 *)(hwDev + 0x54A);             /* 0x182c reload */
+        }
+    }
+    sub_8bd4(ctx);                                  /* 0x1840 */
+    if (*(u32 *)(hwDev + 0x560) == 0) {             /* 0x184c */
+        ctx->flags &= ~0x800u;                      /* 0x1854 */
+        goto L1744;
+    }
+    intr = sceKernelCpuSuspendIntr();               /* 0x1868 */
+    {   /* recycle the single pending transmit descriptor */
+        u32 id    = *(u32 *)(hwDev + 0x560);
+        u8 *base  = *(u8 **)(cb + 0x13C);
+        u32 div   = *(u32 *)(cb + 0x134);
+        u32 first = *(u32 *)(cb + 0x138);
+        u32 slot  = (id - (u32)(base + first * 20)) / div;
+        u8 *sp20  = base + slot * 20;
+        if (*(u32 *)(sp20 + 16) == id) {            /* 0x18ac */
+            *(u8 **)(cb + 0x140) = sp20;
+            *(u32 *)sp20 = 0;
+        }
+        sceKernelCpuResumeIntr(intr);
+        *(u32 *)(hwDev + 0x560) = 0;                /* 0x18c0 */
+    }
+    ctx->flags &= ~0x800u;                          /* 0x1854 */
+    goto L1744;
+
+drain_teardown:                                    /* 0x18dc */
+    sub_2afc(ctx);
+    memset(cb + 8, 0, 152);                         /* 0x18e4 */
+    *(s16 *)(cb + 0x15C) = 0;
+    *(s16 *)(cb + 0x15E) = 0;
+    if (*(s32 *)(cb + 0x1DC) != 0) {                /* 0x18f4 */
+        ThreadManForKernel_7E65B999(*(SceUID *)(cb + 0x1DC));
+        *(s32 *)(cb + 0x1DC) = 0;
+    }
+    ctx->flags &= ~(1u | 8u);                        /* 0x1910/0x1914 */
+    sub_33dc(ctx, 0);
+    goto L17ac;                                      /* 0x1920 -> 0x17ac */
+
+/* ---- shared post-command epilogue --------------------------------------- */
+join:                                              /* 0x1634 / 0x1638 */
+    mf = *(u32 *)(msg + 0x18);
+    if (mf & 2) {                                  /* 0x16c0 */
+        intr = sceKernelCpuSuspendIntr();
+        *(u32 *)(msg + 0x18) &= ~1u;
+        sceKernelCpuResumeIntr(intr);
+    }
+join2:                                             /* 0x1644 (a0 = msg[0x18]) */
+    if (!(*(u32 *)(msg + 0x18) & 2))               /* 0x1648 -> 0x16b0 */
+        sub_8bd4(ctx);
+    if (drainPending) {                            /* 0x1650 -> 0x16a0 */
+        sub_41c8(ctx);
+        drainPending = 0;
+    }
+    if (*(u32 *)(cb + 0x160))                       /* 0x1658 */
+        goto loop;
+    sceKernelExitDeleteThread(0);
+    return 0;
+
+/* ======================================================================== *
+ * ALT dispatch: device idle/ready (flags & 0x3000 == 0).   0x1a0c
+ * ======================================================================== */
+alt_dispatch:
+    msg = (u8 *)rxmsg;                              /* s2 */
+    switch (*(u32 *)(msg + 8)) {
+
+    /* -------- normal command codes (and 0x80000000, 3, 4) : 0x1a64 ------- */
+    default:                                        /* L1a64 : ha_cmd */
+        if (!(*(u32 *)hwDev & 1))                   /* device powered off */
+            goto ha_cmd_off;                        /* 0x1ad4 */
+        {
+            int powered;
+            if (ctx->flags & 0x80) {
+                powered = 0;
+            } else {
+                sub_b324(hwDev, 1);                 /* 0x1ac0 */
+                powered = 1;
+            }
+            sub_50f0(ctx, *(s32 *)(msg + 8),        /* 0x1a8c */
+                     *(void **)(msg + 0x10), msg + 0x1C);
+            if (powered) {
+                sub_b290(hwDev, 1);
+                sceLed_driver_EA24BE03(1, 0, 0);
+            }
+        }
+        goto join2;
+    ha_cmd_off:                                     /* 0x1ad4 */
+        intr = sceKernelCpuSuspendIntr();
+        if (*(void **)(cb + 0x188))
+            sceNetIfhandle_driver_F94BAF52(cb + 0x188, 4,
+                                           SCE_WLAN_ERROR_DEVICE_NOT_READY);
+        sceKernelCpuResumeIntr(intr);
+        goto join2;
+
+    /* -------- 0x80000001 : bring up the DMA descriptor rings : 0x2400 ---- */
+    case 0x80000001:
+        if (!(ctx->flags & 0x80))  goto join2;
+        if (ctx->flags & 0x800)    goto join2;
+        if (*(void **)(hwDev + 0xDC))           /* 0x24f0 */
+            ((s32 (*)(void *, s32))(*(void **)(hwDev + 0xDC)))(hwDev, 1);
+        k = 9;                                  /* 0x2428 (retry budget) */
+        rr = *(void **)(hwDev + 0xCC);
+        for (;;) {
+            k--;
+            if (rr) {                           /* 0x2494 */
+                s32 got = ((s32 (*)(void *, void *, s32, void *))rr)
+                            (hwDev, *(void **)(cb + 0x1C4), 2362, io);
+                node = *(u8 **)(cb + 0x158);
+                nxt  = *(u8 **)(node + 4);
+                *(u16 *)(cb + 0x15C) = *(u16 *)io;
+                *(u16 *)(cb + 0x15E) = *(u16 *)(io + 2);
+                ctx->flags |= 0x40000;
+                *(u16 *)node       = (u16)((*(u16 *)node & ~2u) | 1u);
+                *(u16 *)(node + 2) = (u16)*(s16 *)io;
+                *(u8 **)(cb + 0x158) = nxt;
+                *(u16 *)nxt = (u16)(*(u16 *)nxt | 2u);
+                i = got;
+            } else {
+                i = 0;
+            }
+            i -= 24;                            /* 0x244c */
+            if (i <= 0) goto join2;
+            d = *(u8 **)(cb + 0x1C4);
+            SysclibForKernel_A48D2592(d + 24, d + 16, 12);
+            sub_4398(cb + 0x188, d + 24, i,
+                     *(s16 *)io, *(s16 *)(io + 2));
+            if (k == -1) goto join2;            /* 0x2484 */
+            rr = *(void **)(hwDev + 0xCC);
+        }
+
+    /* -------- 0x80000002 : recycle stale receive descriptors : 0x2080 ---- */
+    case 0x80000002:
+        if (!(ctx->flags & 0x80))  goto join2;
+        if (ctx->flags & 0x800)    goto join2;
+        if (ctx->flags & 0x40) {
+            if (*(s32 *)(cb + 4) == 1) {        /* 0x20ac */
+                ctx->flags &= ~0x100u;          /* L2150 */
+                goto join2;
+            }
+            f = ctx->flags & ~0x100u;           /* 0x20b0 */
+            if (*(u32 *)(hwDev + 0x5E8) == 1) { /* 0x20b8 */
+                ctx->flags = f;
+                goto join2;
+            }
+        }
+        {   /* L20c0 -> L20c8 : drain whatever sub_8ac0 hands back */
+            u32 rg = *(u32 *)(hwDev + 0x5E8);
+            for (;;) {
+                if (rg == 1) break;             /* 0x20c8 -> L213c */
+                d = (u8 *)sub_8ac0(cb + 0x1B4);
+                if (d == NULL) break;
+                e = *(u8 **)(hwDev + 0xC8);
+                if (e && (ctx->flags & 9)) {    /* 0x20e4 / 0x20f4 */
+                    s32 rc = ((s32 (*)(void *, u32, void *))e)
+                               (hwDev, *(u32 *)(d + 16), *(void **)(d + 12));
+                    if (rc < 0) {               /* 0x2128 */
+                        sub_8a6c(cb + 0x1B4, d);
+                        break;
+                    }
+                }
+                intr = sceKernelCpuSuspendIntr();   /* 0x20fc */
+                *(u8 **)(cb + 0x140) = d;
+                sceKernelCpuResumeIntr(intr);
+                *(u32 *)d = 0;
+                rg = *(u32 *)(hwDev + 0x5E8);
+            }
+        }
+        ctx->flags &= ~0x100u;                  /* L213c */
+        drainPending = 1;                       /* 0x2140 */
+        goto join2;
+
+    /* -------- 0x80000005 : quiesce the device : 0x21f8 ------------------- */
+    case 0x80000005:
+        if (*(u32 *)(hwDev + 0xF0) != 0)
+            goto ha05_flush;                    /* L223c */
+        goto ha05_finish;                       /* 0x2204 */
+    ha05_finish:                                /* 0x2208 (a1 = flags) */
+        if (ctx->flags & 0x80) {                /* L221c */
+            sub_aec8();
+            scePower_driver_8C6BEFD9();
+            ctx->flags &= ~0x80u;
+        }
+        *(u32 *)(cb + 0x160) = 0;               /* running = 0 (0x2214/0x2218) */
+        goto join2;
+    ha05_flush:                                 /* L223c */
+        ctx->flags &= ~0x200u;
+        sceLed_driver_EA24BE03(1, 0, 0);
+        sub_ae68(hwDev);
+        if (ctx->flags & 9)                     /* 0x2264 */
+            goto ha05_reset;                    /* L23a0 */
+    ha05_rings:                                 /* 0x226c */
+        if (!(ctx->flags & 0x800))
+            goto ha05_finish;                   /* 0x2274 -> 0x220c/0x2208 */
+        hn = *(s16 *)(hwDev + 0x54A);           /* 0x2280 */
+        for (i = 0; i < hn; i++) {              /* RINGWALK-A 0x228c */
+            arr   = *(u8 **)(hwDev + 0x55C);
+            intr  = sceKernelCpuSuspendIntr();
+            id    = *(u32 *)(arr + i * 4);
+            first = *(u32 *)(cb + 0x138);
+            dv    = *(u32 *)(cb + 0x134);
+            base  = *(u8 **)(cb + 0x13C);
+            e     = base + ((id - (u32)(base + first * 20)) / dv) * 20;
+            if (*(u32 *)(e + 16) == id) {       /* L2394 */
+                *(u8 **)(cb + 0x140) = e;
+                *(u32 *)e = 0;
+            }
+            sceKernelCpuResumeIntr(intr);
+            hn = *(s16 *)(hwDev + 0x54A);        /* reload */
+        }
+        sub_8bd4(ctx);                          /* L2300 */
+        if (*(u32 *)(hwDev + 0x560) != 0) {     /* RINGWALK-B 0x2334 */
+            intr  = sceKernelCpuSuspendIntr();
+            id    = *(u32 *)(hwDev + 0x560);
+            first = *(u32 *)(cb + 0x138);
+            dv    = *(u32 *)(cb + 0x134);
+            base  = *(u8 **)(cb + 0x13C);
+            e     = base + ((id - (u32)(base + first * 20)) / dv) * 20;
+            if (*(u32 *)(e + 16) == id) {       /* L2388 */
+                *(u8 **)(cb + 0x140) = e;
+                *(u32 *)e = 0;
+            }
+            sceKernelCpuResumeIntr(intr);
+            *(u32 *)(hwDev + 0x560) = 0;
+        }
+        ctx->flags &= ~0x800u;                  /* L2318 */
+        goto ha05_finish;                       /* 0x2208 */
+    ha05_reset:                                 /* L23a0 */
+        sub_2afc(ctx);
+        memset(cb + 8, 0, 152);
+        *(s16 *)(cb + 0x15C) = 0;
+        *(s16 *)(cb + 0x15E) = 0;
+        if (*(s32 *)(cb + 0x1DC) != 0) {        /* 0x23c0 */
+            ThreadManForKernel_7E65B999(*(SceUID *)(cb + 0x1DC));
+            *(s32 *)(cb + 0x1DC) = 0;
+        } else {
+            ctx->flags &= ~(1u | 8u);           /* 0x23d4/0x23d8 */
+            sub_33dc(ctx, 0);
+        }
+        goto ha05_rings;                        /* 0x23e4 -> 0x2270 */
+
+    /* -------- 0x80000006 / 0x80000007 : radio off transitions : 0x2158 --- */
+    case 0x80000006:
+    case 0x80000007:
+        intr = sceKernelCpuSuspendIntr();
+        *(u32 *)(msg + 0x18) &= ~1u;
+        ctx->flags &= ~0x200u;
+        sceKernelCpuResumeIntr(intr);
+        if (*(u32 *)(msg + 8) == 0x80000006) {  /* L21f0 -> 0x1ff0 */
+            if (ctx->flags & 0x80) goto L2048;
+            goto L1ff8;
+        }
+        if (ctx->flags & 0x80)                  /* 0x80000007 : L2194 */
+            goto L21d4;
+    L21a4:
+        ctx->flags &= ~0x200u;
+        sceLed_driver_EA24BE03(1, 0, 0);
+        sub_9430(hwDev);
+        sub_3e8(ctx);
+        ctx->flags &= ~0x20000u;                /* 0x21cc -> 0x2040 */
+        goto join2;
+    L21d4:
+        scePower_driver_8C6BEFD9();
+        ctx->flags &= ~0x80u;
+        goto L21a4;
+
+    /* -------- 0x80000008 : re-arm calibration : 0x29a0 ------------------- */
+    case 0x80000008:
+        if (ctx->flags & 0x800)    goto join2;
+        if (!(ctx->flags & 0x40))  goto join2;
+        *(s16 *)calb = 3;
+        wlanHwDispatch(hwDev, 12, calb);
+        *(s32 *)(cb + 4) = 1;
+        goto join2;
+
+    /* -------- 0x80000009 : re-post a receive-drain request : 0x25d8 ------ */
+    case 0x80000009:
+        if (ctx->flags & 0x800)    goto join2;
+        if (!(ctx->flags & 0x40))  goto join2;
+        *(s32 *)(cb + 4) = 2;
+        if (sub_8b18(cb + 0x1B4) == 0)
+            goto join2;
+        buf = (u8 *)sub_8b70(ctx, 36);
+        *(u32 *)(buf + 0)  = 0;
+        *(u32 *)(buf + 4)  = 0;
+        *(u32 *)(buf + 8)  = 0x80000002;
+        *(u32 *)(buf + 12) = 0;
+        *(u32 *)(buf + 16) = 0;
+        *(u32 *)(buf + 20) = 0;
+        *(u32 *)(buf + 24) = 0;
+        *(u32 *)(buf + 28) = 0;
+        *(u32 *)(buf + 32) = 0;
+        sceKernelSendMbx(ctx->mbx, buf);
+        goto join2;
+
+    /* -------- 0x8000000A : power the device down : 0x2650 ---------------- */
+    case 0x8000000A:
+        if (!(ctx->flags & 0x200)) goto L271c;
+        if (!(ctx->flags & 0x80))  goto L26b8;
+    L2664:
+        e = *(u8 **)(hwDev + 0xDC);
+        ctx->flags &= ~0x100u;
+        if (e)
+            ((s32 (*)(void *, s32))e)(hwDev, 1);
+    /* L267c */
+        *(s32 *)(cb + 4) = 2;
+        intr = sceKernelCpuSuspendIntr();
+        *(u32 *)(hwDev + 0x5E8) = 0;
+        if (*(void **)(cb + 0x188) == NULL) {
+            sceKernelCpuResumeIntr(intr);
+            goto join2;
+        }
+        sceNetIfhandle_driver_F94BAF52(cb + 0x188, 1, 0);
+        sceKernelCpuResumeIntr(intr);
+        goto join2;
+    L26b8:
+        if (scePower_driver_2638EF48() < 0)
+            goto L26f4;
+        sub_b324(hwDev, 1);
+        ctx->flags |= 0x80;
+        sceLed_driver_EA24BE03(1, 1, 0);
+        goto L2664;
+    L26f4:
+        intr = sceKernelCpuSuspendIntr();
+        if (*(void **)(cb + 0x188) == NULL) {
+            sceKernelCpuResumeIntr(intr);
+            goto join2;
+        }
+        sceNetIfhandle_driver_F94BAF52(cb + 0x188, 1, 0x80410D17);
+        sceKernelCpuResumeIntr(intr);
+        goto join2;
+    L271c:
+        intr = sceKernelCpuSuspendIntr();
+        if (*(void **)(cb + 0x188) == NULL) {
+            sceKernelCpuResumeIntr(intr);
+            goto join2;
+        }
+        sceNetIfhandle_driver_F94BAF52(cb + 0x188, 1, SCE_WLAN_ERROR_DEVICE_NOT_READY);
+        sceKernelCpuResumeIntr(intr);
+        goto join2;
+
+    /* -------- 0x8000000B : disassociate / idle the radio : 0x256c -------- */
+    case 0x8000000B:
+        if ((ctx->flags & 0x280) == 0x280) {    /* L25b0 */
+            scePower_driver_8C6BEFD9();
+            ctx->flags &= ~0x80u;
+            sub_b290(hwDev, 1);
+        }
+        /* L2580 */
+        sceLed_driver_EA24BE03(1, 0, 0);
+        intr = sceKernelCpuSuspendIntr();
+        if (*(void **)(cb + 0x188) == NULL) {
+            sceKernelCpuResumeIntr(intr);
+            goto join2;
+        }
+        sceNetIfhandle_driver_F94BAF52(cb + 0x188, 2, 0);
+        sceKernelCpuResumeIntr(intr);
+        goto join2;
+
+    /* -------- 0x8000000C : push the saved channel to the device : 0x2548 - */
+    case 0x8000000C:
+        dbuf[1] = *(u8 *)(hwDev + 0x5D0);
+        wlanHwDispatch(hwDev, 261, dbuf);
+        goto join2;
+
+    /* -------- 0x8000000D : defer a teardown until the queue drains : 0x298c */
+    case 0x8000000D:
+        intr = sceKernelCpuSuspendIntr();
+        drainPending = 1;
+        *(u32 *)(msg + 0x18) &= ~1u;
+        sceKernelCpuResumeIntr(intr);
+        goto join2;
+
+    /* -------- 0x80000010 : flush the firmware log : 0x2768 --------------- */
+    case 0x80000010:
+        wlanHwDispatch(hwDev, 776, hwDev + 0x56C);
+        goto join2;
+
+    /* -------- 0x80000012 : adapt the link-quality throttle : 0x2848 ------ */
+    case 0x80000012:
+        *(u32 *)(msg + 0x18) &= ~1u;
+        if ((ctx->flags & 0x81) != 0x81) {      /* 0x2860 -> 0x2868 */
+            ctx->flags &= ~0x40000u;
+            goto join2;
+        }
+        if (!(ctx->flags & 0x40000)) {          /* L2918 : first sample */
+            *(u32 *)(lqb + 0)  = 0;
+            *(u32 *)(lqb + 4)  = 0;
+            wlanHwDispatch(hwDev, 1283, lqb);
+            node = *(u8 **)(cb + 0x158);
+            nxt  = *(u8 **)(node + 4);
+            *(u16 *)(cb + 0x15C) = *(u16 *)(msg + 0x14);
+            *(u16 *)(cb + 0x15E) = 0;
+            *(u16 *)node       = (u16)((*(u16 *)node & ~2u) | 1u);
+            *(u16 *)(node + 2) = *(u16 *)(lqb + 0);
+            ctx->flags |= 0x40000;
+            *(u16 *)nxt = (u16)(*(u16 *)nxt | 2u);
+            *(u8 **)(cb + 0x158) = nxt;
+        }
+        /* 0x2880 : average the signal strength across the active ring */
+        node = *(u8 **)(cb + 0x158);
+        cnt = 0; sum = 0;
+        for (e = *(u8 **)(node + 4); e != node; e = *(u8 **)(e + 4)) {
+            if (*(u16 *)e & 1) {
+                cnt = (s16)(cnt + 1);
+                sum = (s16)(sum + *(u16 *)(e + 2));
+            }
+        }
+        avg = (cnt > 0) ? (s16)(sum / cnt) : 0;
+        if ((u32)avg >= *(u32 *)(cb + 0x1E8)) { /* 0x28d8/0x28dc */
+            *(u32 *)(cb + 0x1E4) = 0;
+        } else {
+            id = *(u32 *)(cb + 0x1E4) + 1;      /* 0x28e4/0x28ec */
+            if (*(u32 *)(cb + 0x1EC) < id) {    /* 0x28f0/0x28f4 */
+                *(u32 *)(cb + 0x1E4) = id;
+                sub_2b9c(ctx, 1025);
+                *(u32 *)(cb + 0x1E4) = 0;
+            }
+        }
+        ctx->flags &= ~0x40000u;                /* 0x2868 tail */
+        goto join2;
+
+    /* -------- 0xC0000000 : WLAN-switch / channel change : 0x2790 --------- */
+    case 0xC0000000:
+        *(u32 *)(msg + 0x18) &= ~1u;
+        if (*(u32 *)(cb + 0x1D0) == 0)          /* switchState */
+            goto join2;
+        if (sub_ad1c(hwDev) != 0)
+            goto L281c;
+        if (*(void **)(cb + 0x188))             /* L2808 */
+            sceNetIfhandle_driver_263767F6(cb + 0x188, 4, 0);
+        /* L27c8 */
+        sceLed_driver_EA24BE03(1, 0, 0);
+        ctx->flags &= 0x6000u;
+        if (sub_40b0(ctx) < 0)
+            goto join2;
+        sub_b290(hwDev, 0);
+        ctx->flags |= 0x200;                    /* 0x1e20 tail */
+        goto join2;
+    L281c:
+        sub_8dfc(hwDev);
+        if (*(void **)(cb + 0x188) == NULL)
+            goto join2;
+        sceNetIfhandle_driver_263767F6(cb + 0x188, 4, 0);
+        goto join2;
+
+    /* -------- 0xC0000001 : acknowledged, no body : 0x2778 ---------------- */
+    case 0xC0000001:
+        goto join2;
+
+    /* -------- 1536 : create a GameMode host : 0x1c38 --------------------- */
+    case 1536:
+        memset(cfg, 0, 68);
+        if (!(ctx->flags & 0x10000)) goto L1fdc;
+        if (!(*(u32 *)hwDev & 1))    goto join2;
+        if (!(ctx->flags & 0x80))    goto L1fcc;
+    L1c7c:
+        if (!(ctx->flags & 0x20000)) goto L1cdc;
+        if (ctx->flags & 0x80)       goto L1fb4;
+    L1c98:
+        sceLed_driver_EA24BE03(1, 0, 0);
+        ctx->flags &= 0x16000u;
+        if ((s32)sub_40b0(ctx) < 0)  goto join2;
+        ctx->flags = (ctx->flags | 0x200) & ~0x20000u;
+    L1cdc:
+        {   /* copy the 32-byte SSID out of the active-host record */
+            u8 *ssid = g_wlanActiveHostEntry + 6;
+            *(u32 *)(cfg + 4)   = (*(u8 *)(g_wlanActiveHostEntry + 4) != 0);
+            *(u32 *)(cfg + 8)   = *(u8 *)(g_wlanActiveHostEntry + 5);
+            *(u32 *)(cfg + 0)   = 1;
+            *(u32 *)(cfg + 48)  = 110;
+            *(u32 *)(cfg + 52)  = 120;
+            *(u32 *)(cfg + 56)  = 3000;
+            *(u32 *)(cfg + 60)  = 10;
+            for (k = 0; k < 32; k++)
+                *(u8 *)(cfg + 16 + k) = ssid[k];
+            /* 0x1d88 : a wildcard '*' in the SSID forces a probe scan */
+            *(u32 *)(cfg + 12) = 0;
+            for (k = 0; k < 32; k++)
+                if (ssid[k] == 42) { *(u32 *)(cfg + 12) = 1; break; }
+            *(u32 *)(cfg + 64) = 1;
+        }
+        if (!(ctx->flags & 1))                  /* 0x1dcc */
+            ctx->flags &= ~1u;
+        if (ctx->flags & 8)                     /* 0x1de8 : host already up */
+            goto L1df4;                         /* -> shared 516 + LED tail */
+        /* L1e28 : build and hand over the 328-byte host descriptor */
+        buf = (u8 *)sub_8b70(ctx, 328);
+        memset(buf, 0, 328);
+        for (k = 0; k < 32; k++)
+            *(u8 *)(buf + 6 + k) = *(u8 *)(g_wlanActiveHostEntry + 6 + k);
+        *(u32 *)(buf + 44) = 100;
+        *(u32 *)(buf + 48) = 0;
+        *(u32 *)(buf + 76) = 0;
+        *(u8  *)(buf + 64) = *(u8 *)(g_wlanActiveHostEntry + 5);
+        *(u32 *)(buf + 40) = 0;
+        *(u32 *)(buf + 80) = ((*(u32 *)(buf + 80) & ~1u) | 2u) & ~0xFCu;
+        ctx->flags |= 4;
+        *(u32 *)(buf + 60) = 1;
+        *(s16 *)(buf + 72) = 0;
+        if (wlanHwDispatch(hwDev, 7, buf) == 0) {   /* L1f30 */
+            f = ctx->flags;
+            ctx->flags = f | 8;
+            sub_33dc(ctx, *(u8 *)(g_wlanActiveHostEntry + 5));
+        }
+        /* L1f14 */
+        ctx->flags &= ~4u;
+        sub_8bd4(ctx);
+    L1df4:
+        wlanHwDispatch(hwDev, 516, cfg);
+        sceLed_driver_EA24BE03(1, 2, &g_18d5c);
+        ctx->flags |= 0x20000;
+        goto join2;
+    L1fb4:
+        scePower_driver_8C6BEFD9();
+        ctx->flags &= ~0x80u;
+        goto L1c98;
+    L1fcc:
+        sub_b324(hwDev, 0);
+        goto L1c7c;
+    L1fdc:
+        if (!(ctx->flags & 0x20000)) goto join2;
+        if (ctx->flags & 0x80)       goto L2048;
+    L1ff8:
+        sceLed_driver_EA24BE03(1, 0, 0);
+        ctx->flags &= 0x16000u;
+        if ((s32)sub_40b0(ctx) < 0)  goto join2;
+        sub_b290(hwDev, 0);
+        ctx->flags = (ctx->flags | 0x200) & ~0x20000u;
+        goto join2;
+    L2048:
+        scePower_driver_8C6BEFD9();
+        ctx->flags &= ~0x80u;
+        goto L1ff8;
+
+    /* -------- 1537 : tear a GameMode host back down : 0x1b10 ------------- */
+    case 1537:
+        memset(hcb, 0, 68);
+        if (!(ctx->flags & 0x20000)) goto join2;
+        wlanHwDispatch(hwDev, 516, hcb);
+        if (wlanHwDispatch(hwDev, 8, 0) == 0) { /* L1c1c */
+            sub_33dc(ctx, 0);
+            ctx->flags &= ~8u;
+        }
+        /* L1b60 */
+        sceLed_driver_EA24BE03(1, 0, 0);
+        f = ctx->flags & ~0x20000u;
+        ctx->flags = f;
+        if (f & 0x10000) goto L1ba8;
+    L1b88:
+        if (ctx->flags & 0x80) goto join2;
+        sub_b290(hwDev, 0);
+        goto join2;
+    L1ba8:
+        *(u32 *)(g_wlanActiveHostEntry + 0)  = 0;
+        *(u32 *)(g_wlanActiveHostEntry + 4)  = 0;
+        *(u32 *)(g_wlanActiveHostEntry + 8)  = 0;
+        *(u32 *)(g_wlanActiveHostEntry + 12) = 0;
+        *(u32 *)(g_wlanActiveHostEntry + 16) = 0;
+        *(u32 *)(g_wlanActiveHostEntry + 20) = 0;
+        *(u32 *)(g_wlanActiveHostEntry + 24) = 0;
+        *(u32 *)(g_wlanActiveHostEntry + 28) = 0;
+        *(u32 *)(g_wlanActiveHostEntry + 32) = 0;
+        *(u32 *)(g_wlanActiveHostEntry + 36) = 0;
+        f = ctx->flags & ~0x10000u;
+        intr = sceKernelCpuSuspendIntr();
+        ctx->flags = f;
+        if (*(void **)(cb + 0x188))
+            sceNetIfhandle_driver_263767F6(cb + 0x188, 12, 0);
+        sceKernelCpuResumeIntr(intr);
+        goto L1b88;
+    }
+
+    goto loop;   /* unreachable: every case returns through join/join2 */
+}
 /*
  * Wi-Fi hardware-switch syscon callback (retail 0x29dc). argp is the WlanContext.
  * Ignored entirely while the context has the 0x2000 "suspended" bit set. When
