@@ -517,6 +517,10 @@ s32 sub_11720(void *hwDev, s32 p1, s32 p2);
 s32 sub_11830(void *hwDev, s32 p1, s32 p2);
 s32 sub_108e8(void *hwDev, s32 p1, s32 p2);
 s32 sub_f8b4(void *hwDev, u32 w, const u8 *src, s32 v3, s32 v4, s32 v5);
+s32 sub_fb30(void *hwDev, const u8 *src, s32 p2, s32 p3);
+s32 sub_10100(void *hwDev, s32 p1, s32 p2, u32 p3);
+s32 sub_10254(void *hwDev, s32 p1, s32 p2, u32 p3);
+s32 sub_103a8(void *hwDev, s32 p1, s32 p2, u32 p3);
 
 /*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
@@ -7657,6 +7661,193 @@ void sub_b398(void *buf, s32 len)
     b[23] = (u8)(w >> 24);
     sub_b398(b, 24);
     return sub_f228(hwDev, b, 24);
+}
+
+/*
+ * 0xfb30: 17-byte command (opcode 17, rounded to a 20-byte transfer). Bytes
+ * 8..13 carry a 6-byte address from *src, byte 14 flags p2==1 and bytes
+ * 15..16 carry the 16-bit p3.
+ */
+/* 0xfb30 */ __attribute__((noipa)) s32 sub_fb30(void *hwDev, const u8 *src,
+                                                 s32 p2, s32 p3)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x3 = (u32)p3 & 0xffff;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 17);
+    b[0] = 17;
+    b[2] = 17;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    __builtin_memcpy(b + 8, src, 4);
+    b[12] = src[4];
+    b[13] = src[5];
+    b[14] = (p2 == 1) ? 1 : 0;
+    b[16] = (u8)(x3 >> 8);
+    b[15] = (u8)x3;
+    sub_b398(b, 20);
+    return sub_f228(hwDev, b, 20);
+}
+
+/*
+ * 0x10100: 16-byte command (opcode 25, fields written individually without a
+ * memset). Rejects p2 > 0xffff with -1. Bytes 10..11 carry the 16-bit p2;
+ * when p1==1 byte 8 is set and bytes 12..15 carry the 32-bit p3.
+ */
+/* 0x10100 */ __attribute__((noipa)) s32 sub_10100(void *hwDev, s32 p1, s32 p2, u32 p3)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 y = (u32)p2 & 0xffff;
+    u32 seq;
+
+    if ((u32)p2 > 0xffff)
+        return -1;
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    b[0] = 25;
+    b[2] = 16;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[11] = (u8)(y >> 8);
+    b[4] = (u8)seq;
+    b[10] = (u8)y;
+    if (p1 == 1) {
+        b[13] = (u8)(p3 >> 8);
+        b[14] = (u8)(p3 >> 16);
+        b[15] = (u8)(p3 >> 24);
+        b[8] = 1;
+        b[9] = 0;
+        b[12] = (u8)p3;
+    } else {
+        b[8] = 0;
+        b[9] = 0;
+        b[12] = 0;
+        b[13] = 0;
+        b[14] = 0;
+        b[15] = 0;
+    }
+    sub_b398(b, 16);
+    return sub_f228(hwDev, b, 16);
+}
+
+/*
+ * 0x10254: 16-byte command (opcode 26). Identical layout to sub_10100 but a
+ * different opcode.
+ */
+/* 0x10254 */ __attribute__((noipa)) s32 sub_10254(void *hwDev, s32 p1, s32 p2, u32 p3)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 y = (u32)p2 & 0xffff;
+    u32 seq;
+
+    if ((u32)p2 > 0xffff)
+        return -1;
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    b[0] = 26;
+    b[2] = 16;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[11] = (u8)(y >> 8);
+    b[4] = (u8)seq;
+    b[10] = (u8)y;
+    if (p1 == 1) {
+        b[13] = (u8)(p3 >> 8);
+        b[14] = (u8)(p3 >> 16);
+        b[15] = (u8)(p3 >> 24);
+        b[8] = 1;
+        b[9] = 0;
+        b[12] = (u8)p3;
+    } else {
+        b[8] = 0;
+        b[9] = 0;
+        b[12] = 0;
+        b[13] = 0;
+        b[14] = 0;
+        b[15] = 0;
+    }
+    sub_b398(b, 16);
+    return sub_f228(hwDev, b, 16);
+}
+
+/*
+ * 0x103a8: 16-byte command (opcode 27). Identical layout to sub_10100 but a
+ * different opcode.
+ */
+/* 0x103a8 */ __attribute__((noipa)) s32 sub_103a8(void *hwDev, s32 p1, s32 p2, u32 p3)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 y = (u32)p2 & 0xffff;
+    u32 seq;
+
+    if ((u32)p2 > 0xffff)
+        return -1;
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    b[0] = 27;
+    b[2] = 16;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[11] = (u8)(y >> 8);
+    b[4] = (u8)seq;
+    b[10] = (u8)y;
+    if (p1 == 1) {
+        b[13] = (u8)(p3 >> 8);
+        b[14] = (u8)(p3 >> 16);
+        b[15] = (u8)(p3 >> 24);
+        b[8] = 1;
+        b[9] = 0;
+        b[12] = (u8)p3;
+    } else {
+        b[8] = 0;
+        b[9] = 0;
+        b[12] = 0;
+        b[13] = 0;
+        b[14] = 0;
+        b[15] = 0;
+    }
+    sub_b398(b, 16);
+    return sub_f228(hwDev, b, 16);
 }
 
 /* 0x13c1c: issue a command synchronously / build command buffer. */
