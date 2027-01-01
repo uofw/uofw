@@ -222,6 +222,7 @@ void sub_36a8(void *obj);
 void sub_3560(void *obj, void *arg);
 s32  sub_4f50(void *ctx, u32 arg);
 s32  sub_7164(void *ctx, s32 mode);
+s32  sub_3c70(void *ctx);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10585,6 +10586,23 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/* 0x3c70: read the chip's capability/MAC block via hardware-dispatch command
+ * 513 into a zeroed 20-byte request buffer, then extract three fields from the
+ * response: an unaligned 4-byte word at buf+6 stored to ctx+184, a halfword at
+ * buf+10 stored to ctx+188, and the IdStorage-derived region code (sub_4548) to
+ * ctx+176. Returns 0. */
+__attribute__((noipa)) s32 sub_3c70(void *ctxp)
+{
+    u8 *ctx = (u8 *)ctxp;
+    u32 buf[5] = { 0 };
+
+    wlanHwDispatch(*(void **)(ctx + 388), 513, buf);
+    __builtin_memcpy(ctx + 184, (u8 *)buf + 6, 4);
+    *(s16 *)(ctx + 188) = *(s16 *)((u8 *)buf + 10);
+    *(u16 *)(ctx + 176) = (u16)sub_4548();
+    return 0;
 }
 
 /* 0x7164: build and queue a two-part command descriptor for hardware-dispatch
