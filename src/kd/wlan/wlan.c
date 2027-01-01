@@ -236,6 +236,7 @@ s32  sub_1284(void *ctx);
 s32  sub_4ebc(SceSize args, void *argp);
 s32  sub_40b0(void *ctx);
 s32  sub_91a8(void *hwDev);
+SceUInt sub_402c(void *common);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -11240,6 +11241,28 @@ static void sub_29dc(s32 enable, void *argp)
  * marks it queued and posts it to the worker mailbox, then wakes the worker
  * thread. Returns 0 so the alarm does not repeat.
  */
+/*
+ * 0x402c: periodic alarm handler (200 ms reschedule). While a pending message
+ * packet is parked at ctx+0x1E0 and not yet queued (status bit 0 clear), it
+ * stamps the packet header (type 0x80000012, status 3) and posts it to the
+ * driver mailbox under interrupts-off. Twin of sub_4cf0.
+ */
+__attribute__((noipa)) SceUInt sub_402c(void *common)
+{
+    u8 *ctx = (u8 *)common;
+    u32 *msg = *(u32 **)(ctx + 0x1E0);
+    s32 flags;
+
+    flags = sceKernelCpuSuspendIntr();
+    if (msg != NULL && (msg[6] & 1) == 0) {
+        msg[2] = 0x80000012;
+        msg[6] = 3;
+        sceKernelSendMbx(*(SceUID *)(ctx + 0x174), msg);
+    }
+    sceKernelCpuResumeIntr(flags);
+    return 0x30D40;
+}
+
 static SceUInt sub_4cf0(void *common)
 {
     u8 *ctx = (u8 *)common;
