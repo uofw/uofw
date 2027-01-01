@@ -84,6 +84,12 @@ extern s32 sceLed_driver_EA24BE03(s32 led, s32 arg1, const void *arg2);
 extern void *sceNetIfhandle_driver_15CFE3C0(u32 size);
 extern s32 sceNetIfhandle_driver_C28F6FF2(void *iface, void *pkt);
 extern s32 sceNetIfhandle_driver_F8825DC4(void *pkt);
+/* RX-drain path (sub_41c8): peek the next received frame, copy its payload,
+ * release it, or push it back on overflow/allocation failure. */
+extern void *sceNetIfhandle_driver_E2F4F1C9(void *iface);
+extern void sceNetIfhandle_driver_9A6261EC(void *frame, u32 off, u32 len, void *dst);
+extern void sceNetIfhandle_driver_16246B99(void *iface, void *frame);
+extern void sceNetIfhandle_driver_F56FAC82(void *frame);
 
 /*
  * uOFW note: value taken from the 6.60 disassembly; no published SCE name.
@@ -301,10 +307,9 @@ s32  sub_8484(void *ctx, void *out, void *src);
 s32  sub_45c0(void *ctx, s32 arg);
 /*
  * Low-level device helpers reached only by the worker thread (sub_157c), not yet
- * reversed. WIP noipa stubs stand in just before sub_157c. sub_41c8 is blocked on
- * an unresolved call (retail 0x427c: jal 0x0) and stays stubbed for now.
+ * reversed. WIP noipa stubs stand in just before sub_157c.
  */
-void sub_41c8(void *ctx);
+void  sub_41c8(void *ctx);
 s32  sub_b290(void *hwDev, s32 arg);
 s32  sub_b324(void *hwDev, s32 arg);
 s32  sub_ae68(void *hwDev);
@@ -13242,12 +13247,105 @@ __attribute__((noipa)) s32 sub_aec8(void)
     return 0;
 }
 
+/* 0x41c8: drain the interface receive queue into the worker's completion list.
+ *
+ * Runs only while the context is up and associated (flags 0x200 and 0x9 set) and
+ * not already draining (0x100 clear); it sets the 0x100 "draining" flag, then
+ * repeatedly peeks the next received frame from the embedded interface
+ * (ctx+0x188).  Frames missing the accept bit (frame+0x12 & 2) or larger than the
+ * 1517-byte MTU are released straight back.  An accepted frame is copied into a
+ * fresh ring node (sub_0, the free-node allocator) whose data area (node+0x10,
+ * +0x18) receives the payload; the node is appended to the list at ctx+0x1B4.  On
+ * the first accepted frame a 36-byte completion message (wlanTryAllocateBuf) is allocated
+ * and tagged 0x80000002.  If a node or the message cannot be allocated the node is
+ * returned to the free ring under an interrupt lock and the drain stops.  When at
+ * least one frame was taken the message is posted to the command mailbox; when
+ * none were and the list has pending work, a bare completion message is posted;
+ * otherwise the draining flag is cleared.  noipa keeps the worker's call site and
+ * the operand-level shape intact. */
+__attribute__((noipa)) void sub_41c8(void *ctx)
+{
+    void *iface = (u8 *)ctx + 0x188;            /* s4 = ctx+0x188 */
+    s32 accepted = 0;                           /* s6 */
+    void *msg = NULL;                           /* s5 */
+    u32 flags;
+    void *frame;                                /* s0 */
+    void *node;                                 /* s2 */
+    u32 len;                                    /* s1 */
+
+    flags = *(u32 *)ctx;                        /* 0x41f8 */
+    if (!(flags & 0x200))                       /* 0x4200 */
+        return;
+    if (!(flags & 0x9))                         /* 0x420c */
+        return;
+    if (flags & 0x100)                          /* 0x4218 */
+        return;
+    *(u32 *)ctx = flags | 0x100;                /* 0x4230: mark draining */
+
+    for (;;) {
+        frame = sceNetIfhandle_driver_E2F4F1C9(iface);   /* 0x4234 */
+        if (frame == NULL)                               /* 0x4240 */
+            goto done;                                   /* -> 0x4310 (no frame) */
+
+        if (!(*(u16 *)((u8 *)frame + 0x12) & 2)) {       /* 0x424c: no accept bit */
+            sceNetIfhandle_driver_F56FAC82(frame);       /* 0x426c */
+            continue;
+        }
+        len = *(u32 *)((u8 *)frame + 0x18);              /* 0x4258 */
+        if (len >= 1517) {                               /* 0x4260: over MTU */
+            sceNetIfhandle_driver_F56FAC82(frame);       /* 0x426c */
+            continue;
+        }
+
+        node = sub_0(ctx, 1);                            /* 0x427c: take free node */
+        if (node == NULL)                                /* 0x428c */
+            goto free_frame;                             /* -> 0x4304 */
+
+        if (accepted == 0) {                             /* 0x4294 */
+            msg = wlanTryAllocateBuf(ctx, 36);           /* 0x429c */
+            if (msg == NULL) {                           /* 0x42a4: no message block */
+                s32 intr = sceKernelCpuSuspendIntr();    /* 0x42ec */
+                *(void **)((u8 *)ctx + 0x140) = node;    /* 0x42f4: back to free ring */
+                *(u32 *)node = 0;                        /* 0x4300 */
+                sceKernelCpuResumeIntr(intr);            /* 0x42fc */
+                goto free_frame;                         /* -> 0x4304 */
+            }
+            *(u32 *)((u8 *)msg + 8) = 0x80000002;        /* 0x42ac */
+            *(u32 *)((u8 *)msg + 24) = 0;                /* 0x42b0 */
+        }
+
+        *(u32 *)((u8 *)node + 12) = len;                 /* 0x42b8 */
+        sceNetIfhandle_driver_9A6261EC(frame, 0, len,
+                *(u8 **)((u8 *)node + 16) + 24);         /* 0x42c8: copy payload */
+        sub_8a18((u8 *)ctx + 0x1b4, node);               /* 0x42d4: append node */
+        sceNetIfhandle_driver_F56FAC82(frame);           /* 0x42dc: release frame */
+        accepted++;                                      /* 0x42e8 */
+    }
+
+free_frame:
+    sceNetIfhandle_driver_16246B99(iface, frame);        /* 0x4304: push frame back */
+done:
+    if (accepted != 0) {                                 /* 0x4310 */
+        sceKernelSendMbx(*(SceUID *)((u8 *)ctx + 0x174), msg);   /* 0x431c */
+        return;
+    }
+    if (sub_8b18((u8 *)ctx + 0x1b4) != 0) {              /* 0x4350/0x4358: pending work */
+        void *m2 = wlanTryAllocateBuf(ctx, 36);          /* 0x4370 */
+        if (m2 == NULL)                                  /* 0x4378 */
+            return;
+        *(u32 *)((u8 *)m2 + 8) = 0x80000002;             /* 0x4384 */
+        *(u32 *)((u8 *)m2 + 24) = 0;                     /* 0x438c */
+        sceKernelSendMbx(*(SceUID *)((u8 *)ctx + 0x174), m2);    /* 0x4390 -> 0x431c */
+        return;
+    }
+    *(u32 *)ctx &= ~0x100u;                              /* 0x4360: clear draining flag */
+}
+
 /* ------------------------------------------------------------------------- *
  * WIP placeholders for the low-level device helpers the worker thread calls.
- * Not yet reversed; sub_41c8 is blocked on an unresolved call (retail 0x427c:
- * jal 0x0). noipa keeps the worker's call sites from being optimised away.     *
+ * Not yet reversed. noipa keeps the worker's call sites from being optimised
+ * away.                                                                        *
  * ------------------------------------------------------------------------- */
-__attribute__((noipa)) void sub_41c8(void *ctx) { (void)ctx; }
 __attribute__((noipa)) s32  sub_b290(void *hwDev, s32 arg) { (void)hwDev; (void)arg; return 0; }
 __attribute__((noipa)) s32  sub_b324(void *hwDev, s32 arg) { (void)hwDev; (void)arg; return 0; }
 __attribute__((noipa)) s32  sub_ae68(void *hwDev) { (void)hwDev; return 0; }
