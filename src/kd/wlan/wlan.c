@@ -246,7 +246,6 @@ s32  sub_724c(void *ctx, s32 mode);
 s32  sub_1284(void *ctx);
 s32  sub_4ebc(SceSize args, void *argp);
 s32  sub_40b0(void *ctx);
-s32  sub_91a8(void *hwDev);
 SceUInt sub_402c(void *common);
 void sub_3448(void *common);
 s32  sub_4d80(void *arg);
@@ -10668,12 +10667,8 @@ __attribute__((noipa)) s32 sub_724c(void *ctxp, s32 mode)
     return ret;
 }
 
-/* 0x91a8: chip pre-init helper (~162 insns). Reversed later; stubbed for now so
- * its caller (sub_40b0) links. */
-/* 0x91a8 */ __attribute__((noipa)) s32 sub_91a8(void *hwDev) { (void)hwDev; return 0; }
-
 /* 0x40b0: create, run and reap the one-shot "SceWlanChipInit" worker thread.
- * After a chip pre-init step (sub_91a8) it spawns the thread (entry sub_4ebc,
+ * After a chip reinit step (wlanHwReinit at 0x91a8) it spawns the thread (entry sub_4ebc,
  * priority 16 when the context requests fast init else 120, 3 KiB stack) with
  * interrupts masked, passes the context as the thread argument, then waits for
  * it to finish. If the wait reports the thread was terminated (0x800201ac) it
@@ -10690,7 +10685,7 @@ __attribute__((noipa)) s32 sub_40b0(void *ctxp)
     for (;;) {
         s32 intr, tid;
 
-        if (sub_91a8(hw) < 0)
+        if (wlanHwReinit(hw) < 0)
             return -1;
         intr = sceKernelCpuSuspendIntr();
         tid = sceKernelCreateThread("SceWlanChipInit", sub_4ebc,
