@@ -5,7 +5,6 @@ TARGET = rtc
 OBJS = rtc.o
 
 LIBS = -lInitForKernel -lInterruptManagerForKernel -lKDebugForKernel -lSysMemForKernel -lSysclibForKernel \
-		-lThreadManForKernel -lUtilsForKernel -lsceSuspendForKernel -lsceSysEventForKernel -lsceSyscon_driver \
-			-lsceRtc -lsceRtc_driver
+		-lThreadManForKernel -lUtilsForKernel -lsceSuspendForKernel -lsceSysEventForKernel -lsceSyscon_driver
 
 include $(ROOT_DIR)/lib/build.mak

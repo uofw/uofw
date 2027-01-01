@@ -34,10 +34,99 @@ enum pspRtcCheckValidErrors {
  */
 u32 sceRtcGetTickResolution(void);
 
-s32 sceRtc_7D1FBED3(u64 *tick);
-s32 sceRtc_C2DDBEB5(u64 *tick);
+/**
+ * Set (or clear) the RTC alarm tick.
+ *
+ * @param tick - pointer to the u64 alarm tick, or NULL to clear the alarm
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcSetAlarmTick(const u64 *tick);
+
+/**
+ * Get the currently programmed alarm tick.
+ *
+ * @param tick - pointer to a u64 to receive the alarm tick (0 if none set)
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcGetAlarmTick(u64 *tick);
+
+/**
+ * Query whether the RTC alarm has gone off.
+ *
+ * @return 1 if alarmed, 0 if not, < 0 on error
+ */
 s32 sceRtcIsAlarmed(void);
 s32 sceRtcRegisterCallback(SceUID id);
+s32 sceRtcUnregisterCallback(SceUID id);
+
+/**
+ * Get the tick at the last SetCurrentTick, before the periodic half-second
+ * adjustments the clock has applied since.
+ *
+ * @param tick - pointer to a u64 to receive the tick
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcGetLastReincarnatedTime(u64 *tick);
+
+/**
+ * Get the tick as of the last periodic adjustment.
+ *
+ * @param tick - pointer to a u64 to receive the tick
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcGetLastAdjustedTime(u64 *tick);
+
+/**
+ * Get the accumulated current tick, reconstructed live from the system timer.
+ *
+ * @return the 64-bit tick
+ */
+s64 sceRtcGetAccumulativeTime(void);
+
+/** Same function as ::sceRtcGetAccumulativeTime, exported under a second (misspelled) name. */
+s64 sceRtcGetAccumlativeTime(void);
+
+/**
+ * Rebuild the clock state from the syscon scratchpad, clock and alarm.
+ *
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcSynchronize(void);
+
+/**
+ * Forget the current, secure and network ticks until they are set again.
+ *
+ * @return 0
+ */
+s32 sceRtcReset(void);
+
+/**
+ * Store the four configuration words. The last two are time zone offsets in
+ * minutes whose sum is used for local time.
+ *
+ * @return 0
+ */
+s32 sceRtcSetConf(u32 a0, u32 a1, u32 a2, u32 a3);
+
+s32 sceRtcSetCurrentTick(const u64 *tick);
+s32 sceRtcSetCurrentSecureTick(const u64 *tick);
+s32 sceRtcGetCurrentSecureTick(u64 *tick);
+
+/**
+ * Set the network tick, or clear it when @p tick is NULL or zero.
+ *
+ * @return 0 on success, < 0 on error
+ */
+s32 sceRtcSetCurrentNetworkTick(u64 *tick);
+s32 sceRtcGetCurrentNetworkTick(u64 *tick);
+
+/**
+ * Module entry points exported by the driver library.
+ */
+s32 sceRtcInit(void);
+s32 sceRtcEnd(void);
+s32 sceRtcSuspend(void);
+s32 sceRtcResume(void);
 
 /**
  * Get current tick count
@@ -71,7 +160,7 @@ s32 sceRtcGetCurrentClockLocalTime(pspTime *time);
  * @param tickLocal - pointer to u64 to receive tick in local time
  * @return 0 on success, < 0 on error
  */
-void sceRtcConvertUtcToLocalTime(u64 *tickUTC, const u64 *tickLocal);
+void sceRtcConvertUtcToLocalTime(const u64 *tickUTC, u64 *tickLocal);
 
 /**
  * Convert a local time based tickcount into a UTC-based tick count
@@ -105,7 +194,7 @@ s32 sceRtcGetDaysInMonth(int year, int month);
  * @param year - year in which to check (accounts for leap year)
  * @param month - month that day is in
  * @param day - day to get day of week for
- * @return day of week with 0 representing Monday
+ * @return day of week with 0 representing Sunday
  */
 s32 sceRtcGetDayOfWeek(int year, int month, int day);
 
@@ -236,10 +325,13 @@ s32 sceRtcTickAddMonths(u64 *destTick, const u64 *srcTick, int numMonths);
 s32 sceRtcTickAddYears(u64 *destTick, const u64 *srcTick, int numYears);
 
 //s32 sceRtcSetTime_t(pspTime* date, const time_t time);
-//s32 sceRtcGetTime_t(const pspTime* date, time_t *time);
+s32 sceRtcGetTime_t(const pspTime *date, u32 *time);
+s32 sceRtcGetTime64_t(const pspTime *date, u64 *time);
+s32 sceRtcSetTime_t(pspTime *date, u32 time);
+s32 sceRtcSetTime64_t(pspTime *date, u64 time);
 s32 sceRtcSetDosTime(pspTime *date, u32 dosTime);
-s32 sceRtcGetDosTime(pspTime *date, u32 dosTime);
-s32 sceRtcSetWin32FileTime(pspTime *date, u64 *win32Time);
+s32 sceRtcGetDosTime(pspTime *date, u32 *dosTime);
+s32 sceRtcSetWin32FileTime(pspTime *date, u64 win32Time);
 s32 sceRtcGetWin32FileTime(pspTime *date, u64 *win32Time);
 
 s32 sceRtcParseDateTime(u64 *destTick, const char *dateString);
