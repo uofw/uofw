@@ -533,6 +533,7 @@ s32 sub_ecec(void *hwDev, u32 p1, const u8 *arg);
 s32 sub_f0a0(void *hwDev, u32 p1, s32 p2, s32 p3);
 s32 sub_e9f8(void *hwDev, s32 p1, const u8 *arg);
 s32 sub_d214(void *hwDev, s32 p1, const u8 *arg);
+s32 sub_dac4(void *hwDev, s32 p1, const u8 *arg);
 s32 sub_f640(void *hwDev, const u8 *p1);
 s32 sub_f760(void *hwDev, s32 mode, s32 p2);
 s32 sub_10648(void *hwDev, s32 p1);
@@ -8213,6 +8214,96 @@ void sub_b398(void *buf, s32 len)
     }
     sub_b398(b, 12);
     return sub_f228(hwDev, b, 12);
+}
+
+/*
+ * 0xdac4: 204-byte command (opcode 16) that maintains the hardware's MAC
+ * address filter list. p1 selects the operation: 0 and 2 add the supplied
+ * address (differing only in the flag byte), 1 removes it. The built command
+ * carries the full resulting list. Early failures release the semaphore and
+ * return a negative code or 1; success is deferred to the submit helper.
+ */
+/* 0xdac4 */ __attribute__((noipa)) s32 sub_dac4(void *hwDev, s32 p1, const u8 *arg)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 204);
+    b[0] = 16;
+    b[2] = 204;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    if (p1 == 1) {
+        u32 scanned = 0;
+        u32 copied = 0;
+        const u8 *slot = (const u8 *)chip + 132;
+        u8 *dst = b + 12;
+
+        if (*(u32 *)((u8 *)chip + 128) == 0) {
+            sceKernelSignalSema(*(SceUID *)buf, 1);
+            return -3;
+        }
+        b[8] = (u8)p1;
+        b[9] = 0;
+        while (scanned < *(u32 *)((u8 *)chip + 128)) {
+            if (memcmp(slot, arg, 6) != 0) {
+                memcpy(dst, slot, 6);
+                copied++;
+                dst += 6;
+            }
+            scanned++;
+            slot += 6;
+        }
+        if (copied == scanned) {
+            sceKernelSignalSema(*(SceUID *)buf, 1);
+            return 1;
+        }
+        {
+            u32 n = (u32)(*(u16 *)((u8 *)chip + 128)) - 1;
+            b[10] = (u8)n;
+            b[11] = (u8)(n >> 8);
+        }
+    } else if (p1 == 0 || p1 == 2) {
+        u32 idx = 0;
+
+        b[8] = (p1 == 0) ? 1 : 0;
+        b[9] = 0;
+        for (;;) {
+            const u8 *slot = (const u8 *)chip + 132 + idx * 6;
+            if (slot[0] == 0)
+                break;
+            if (memcmp(slot, arg, 6) == 0) {
+                sceKernelSignalSema(*(SceUID *)buf, 1);
+                return 1;
+            }
+            memcpy(b + 12 + idx * 6, slot, 6);
+            idx++;
+            if (idx >= 32)
+                break;
+        }
+        if (idx >= 32) {
+            sceKernelSignalSema(*(SceUID *)buf, 1);
+            return -2;
+        }
+        memcpy(b + 12 + idx * 6, arg, 6);
+        idx++;
+        b[10] = (u8)idx;
+        b[11] = (u8)(idx >> 8);
+    }
+    sub_b398(b, 204);
+    return sub_f228(hwDev, b, 204);
 }
 
 /*
