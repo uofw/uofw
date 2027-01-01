@@ -529,6 +529,7 @@ s32 sub_e298(void *hwDev, s32 p1, s32 p2);
 s32 sub_d578(void *hwDev, const u8 *arg);
 s32 sub_d844(void *hwDev, const u8 *arg);
 s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2);
+s32 sub_ecec(void *hwDev, u32 p1, const u8 *arg);
 s32 sub_f640(void *hwDev, const u8 *p1);
 s32 sub_f760(void *hwDev, s32 mode, s32 p2);
 s32 sub_10648(void *hwDev, s32 p1);
@@ -8174,6 +8175,106 @@ void sub_b398(void *buf, s32 len)
     }
     sub_b398(b, 12);
     return sub_f228(hwDev, b, 12);
+}
+
+/*
+ * 0xecec: 268-byte command (opcode 48) carrying a WPA or RSN security
+ * information element. When arg[136] is set it emits a WPA (00:50:f2) vendor
+ * IE; otherwise an RSN (00:0f:ac) IE, or nothing when arg[142] is also clear.
+ * Each cipher/AKM suite's selector byte is chosen by priority-testing the bits
+ * of the matching flags byte. Does not wait on the command semaphore.
+ */
+/* 0xecec */ __attribute__((noipa)) s32 sub_ecec(void *hwDev, u32 p1, const u8 *arg)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    memset(b, 0, 267);
+    b[0] = 48;
+    b[2] = 11;
+    b[3] = 1;
+    b[1] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[9] = (u8)((p1 & 0xffff) >> 8);
+    b[8] = (u8)p1;
+
+    if (arg[136] != 0) {
+        /* WPA (00:50:f2) vendor-specific IE. */
+        b[10] = 0xDD;
+        b[12] = 0x00;
+        b[13] = 0x50;
+        b[14] = 0xf2;
+        b[15] = 1;
+        b[16] = 1;
+        b[17] = 0;
+        b[18] = 0x00;
+        b[19] = 0x50;
+        b[20] = 0xf2;
+        if (arg[137] & 1) b[21] = 1;
+        if (arg[137] & 2) b[21] = 5;
+        if (arg[137] & 4) b[21] = 2;
+        if (arg[137] & 8) b[21] = 4;
+        b[22] = 1;
+        b[23] = 0;
+        b[24] = 0x00;
+        b[25] = 0x50;
+        b[26] = 0xf2;
+        if (arg[138] & 4) b[27] = 2;
+        if (arg[138] & 8) b[27] = 4;
+        b[28] = 1;
+        b[29] = 0;
+        b[30] = 0x00;
+        b[31] = 0x50;
+        b[32] = 0xf2;
+        if (arg[139] & 1) b[33] = 1;
+        if (arg[139] & 2) b[33] = 2;
+        b[11] = 22;
+    } else if (arg[142] != 0) {
+        /* RSN (00:0f:ac) IE. */
+        b[10] = 48;
+        b[12] = 1;
+        b[13] = 0;
+        b[14] = 0x00;
+        b[15] = 0x0f;
+        b[16] = 0xac;
+        if (arg[143] & 1) b[17] = 1;
+        if (arg[143] & 2) b[17] = 5;
+        if (arg[143] & 4) b[17] = 2;
+        if (arg[143] & 8) b[17] = 4;
+        b[18] = 1;
+        b[19] = 0;
+        b[20] = 0x00;
+        b[21] = 0x0f;
+        b[22] = 0xac;
+        if (arg[144] & 1) b[23] = 1;
+        if (arg[144] & 2) b[23] = 5;
+        if (arg[144] & 4) b[23] = 2;
+        if (arg[144] & 8) b[23] = 4;
+        b[24] = 1;
+        b[25] = 0;
+        b[26] = 0x00;
+        b[27] = 0x0f;
+        b[28] = 0xac;
+        if (arg[145] & 1) b[29] = 1;
+        if (arg[145] & 2) b[29] = 2;
+        b[30] = 0;
+        b[31] = 0;
+        b[11] = 20;
+    }
+
+    sub_b398(b, 268);
+    sub_f228(hwDev, b, 268);
+    return 0;
 }
 
 /*
