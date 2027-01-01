@@ -31,7 +31,7 @@ typedef struct {
     u32 lbnSize;
 } PrepareIntoCacheParams;
 
-s32 sceUmdMan_driver_65E2B3E0();
+s32 sceUmdManIsDvdDrive();
 s32 sceUmdManUnRegisterInsertEjectUMDCallBack(s32 id);
 s32 sceUmdManRegisterInsertEjectUMDCallBack(s32 id, void *cb, void *cbArg);
 
