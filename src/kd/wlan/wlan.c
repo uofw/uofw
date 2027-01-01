@@ -251,6 +251,7 @@ SceUInt sub_402c(void *common);
 void sub_3448(void *common);
 s32  sub_4d80(void *arg);
 s32  sub_4e9c(void **pp);
+s32  sub_4f7c(void *ctx, void *req);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -11306,6 +11307,62 @@ __attribute__((noipa)) s32 sub_4e9c(void **pp)
 {
     sub_4d80(pp[0]);
     return 0;
+}
+
+/*
+ * 0x4f7c: build and dispatch a command buffer (88 bytes, zero-filled) from the
+ * request at "req". req[4] selects the command: 0 = plain dispatch 14; 1 = pack
+ * four 20-byte sub-entries (each with a type index < 4 driving a value table and
+ * a memcpy length table) then dispatch 14; 2 = dispatch 1027 when the sub-code
+ * at req+156 is 4 or 8, else error 0x8041D05. Any other selector is error
+ * 0x8041D04. Always finishes with sub_8bd4 and returns the dispatch/error code.
+ */
+__attribute__((noipa)) s32 sub_4f7c(void *ctxp, void *reqp)
+{
+    u8 *ctx = (u8 *)ctxp;
+    u8 *req = (u8 *)reqp;
+    u32 *buf = (u32 *)wlanAllocateBuf((WlanContext *)ctx, 88);
+    s32 cmd = *(s32 *)(req + 4);
+    s32 ret;
+
+    memset(buf, 0, 88);
+
+    if (cmd == 1) {
+        static const u32 subValue[4] = { 0, 1, 2, 3 };
+        static const u32 subLen[4] = { 0, 5, 13, 16 };
+        s32 i;
+
+        buf[0] = 1;
+        buf[1] = *(u32 *)(req + 8);
+        for (i = 0; i < 4; i++) {
+            u8 *re = req + i * 20;
+            u8 *be = (u8 *)buf + i * 20;
+            u32 t = *(u32 *)(re + 12);
+
+            if (t < 4) {
+                *(u32 *)(be + 8) = subValue[t];
+                memcpy(be + 12, re + 16, subLen[t]);
+            }
+        }
+        ret = wlanHwDispatch(*(void **)(ctx + 388), 14, buf);
+    } else if (cmd == 2) {
+        s32 sub = *(s32 *)(req + 156);
+
+        if (sub == 4 || sub == 8) {
+            u32 arg = 1;
+            ret = wlanHwDispatch(*(void **)(ctx + 388), 1027, &arg);
+        } else {
+            ret = 0x8041D05;
+        }
+    } else if (cmd == 0) {
+        buf[0] = 0;
+        ret = wlanHwDispatch(*(void **)(ctx + 388), 14, buf);
+    } else {
+        ret = 0x8041D04;
+    }
+
+    sub_8bd4(ctx);
+    return ret;
 }
 
 /*
