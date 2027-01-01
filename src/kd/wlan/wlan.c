@@ -57,6 +57,7 @@ extern s32 ThreadManForKernel_7E65B999(SceUID thid);
  * RX fast-path relocates a descriptor header. Named by NID (no uOFW module yet).
  */
 extern s32 sceSyscon_driver_2D510164(void);
+extern s32 sceSyscon_driver_1605847F(void);   /* sceSysconIsLowBattery: nonzero if low */
 extern s32 scePower_driver_2638EF48(void);
 extern void *SysclibForKernel_A48D2592(void *dst, const void *src, SceSize n);
 
@@ -153,11 +154,27 @@ typedef struct {
 /* Global device-context pointer (retail: single relocated global). */
 static WlanContext *g_wlanCtx;
 
+/* 0x313c: system-event handler body (registered as g_wlanSysEvent). */
+static s32 wlanSysEvent(s32 eventId, char *eventName, void *param, s32 *result);
+
 /*
- * System-event handler for suspend/resume power management. Registered by
- * module_start and torn down by module_stop.
+ * 0x192a4: latched low-battery state (.bss word). Set by the low-battery query
+ * (system event 0x100 -> sceSysconIsLowBattery) and forwarded, by value, as the
+ * argument to sub_4d80 on the suspend path.
  */
-static SceSysEventHandler g_wlanSysEvent;
+static s32 g_wlanLowBattery;
+
+/*
+ * System-event handler for suspend/resume power management (retail .data
+ * 0x19260: the module's sole initialised global). Registered by module_start
+ * and torn down by module_stop. name "WlanSysEventHandler", typeMask 0x514502.
+ */
+static SceSysEventHandler g_wlanSysEvent = {
+    .size     = sizeof(SceSysEventHandler),
+    .name     = "WlanSysEventHandler",
+    .typeMask = 0x514502,
+    .handler  = wlanSysEvent,
+};
 
 /*
  * Wake-up configuration parameters (40-byte module global). Filled by
@@ -14131,6 +14148,105 @@ __attribute__((noipa)) s32 sub_4e9c(void **pp)
 {
     sub_4d80(pp[0]);
     return 0;
+}
+
+/*
+ * 0x313c: WLAN system-event handler (registered as g_wlanSysEvent, typeMask
+ * 0x514502). Steps the driver through the power-manager suspend/resume
+ * sequence. Event 0x100 latches the low-battery state; 0x400/0x402 are the two
+ * suspend steps; 0x100000/0x100002 the two resume steps; 0x4000 and any other
+ * event are ignored. Returns 0, or SCE_ERROR_BUSY when the driver is not in the
+ * state a step expects. ctx+0x184 is the HW device, ctx+0x188 the embedded
+ * ifhandle, ctx+0x168 the worker thread id, ctx+0x174 the worker mailbox.
+ */
+__attribute__((noipa)) static s32
+wlanSysEvent(s32 eventId, char *eventName, void *param, s32 *result)
+{
+    u8 *ctx = (u8 *)g_wlanCtx;
+    u32 flags;
+    s32 intr;
+
+    (void)eventName;
+    (void)result;
+
+    switch (eventId) {
+    case 0x100:
+        g_wlanLowBattery = (sceSyscon_driver_1605847F() != 0);
+        return 0;
+
+    case 0x400:
+        if (*(s32 *)(ctx + 0x188) != 0)
+            sceNetIfhandle_driver_263767F6(ctx + 0x188, 7, 0);
+        flags = *(u32 *)ctx;
+        if ((flags & 9) == 0)
+            return sub_4d80((void *)g_wlanLowBattery);
+        sceKernelSetAlarm(1000000, (SceKernelAlarmHandler)sub_4e9c,
+                          &g_wlanLowBattery);
+        return 0;
+
+    case 0x402: {
+        u32 *p;
+        flags = *(u32 *)ctx;
+        if ((flags & 0x1000) == 0)
+            return (s32)SCE_ERROR_BUSY;
+        p = *(u32 **)((u8 *)param + 0x10);
+        if (flags & 0x4000)
+            *p |= 0x10;
+        else
+            *p &= ~0x10u;
+        return 0;
+    }
+
+    case 0x4000:
+        return 0;
+
+    case 0x100000: {
+        void *entry;
+        sub_adb8();
+        entry = *(void **)((u8 *)param + 4);
+        sub_ae0c(*(void **)(ctx + 0x184));
+        if ((*(u32 *)((u8 *)entry + 4) & 0x3f) == 2) {
+            if (*(s32 *)(ctx + 0x188) != 0)
+                sceNetIfhandle_driver_263767F6(ctx + 0x188, 9, 0);
+            intr = sceKernelCpuSuspendIntr();
+            g_wlanResetMsg[2] = 0x8000000F;
+            if ((g_wlanResetMsg[6] & 1) == 0) {
+                g_wlanResetMsg[6] = 3;
+                g_wlanResetMsg[5] = 1;
+                sceKernelSendMbx(*(SceUID *)(ctx + 0x174), g_wlanResetMsg);
+            }
+            sceKernelCpuResumeIntr(intr);
+        } else {
+            if (*(s32 *)(ctx + 0x188) != 0)
+                sceNetIfhandle_driver_263767F6(ctx + 0x188, 8, 0);
+            intr = sceKernelCpuSuspendIntr();
+            g_wlanResetMsg[2] = 0x8000000F;
+            if ((g_wlanResetMsg[6] & 1) == 0) {
+                g_wlanResetMsg[6] = 3;
+                g_wlanResetMsg[5] = 0;
+                sceKernelSendMbx(*(SceUID *)(ctx + 0x174), g_wlanResetMsg);
+            }
+            sceKernelCpuResumeIntr(intr);
+        }
+        return 0;
+    }
+
+    case 0x100002: {
+        u8 *hwDev;
+        flags = *(u32 *)ctx;
+        hwDev = *(u8 **)(ctx + 0x184);
+        if (flags & 0x1000)
+            return (s32)SCE_ERROR_BUSY;
+        if (*(s32 *)(hwDev + 0xf0) > 0)
+            sceKernelChangeThreadPriority(*(SceUID *)(hwDev + 0xf0), 39);
+        if (*(s32 *)(ctx + 0x168) > 0)
+            sceKernelChangeThreadPriority(*(SceUID *)(ctx + 0x168), 39);
+        return 0;
+    }
+
+    default:
+        return 0;
+    }
 }
 
 /*
