@@ -68,6 +68,8 @@ extern void *sceNetIfhandle_driver_D5AD6DEA(void *iface);
 extern s32 sceNetIfhandle_driver_F94BAF52(void *arg, s32 a, u32 b);
 extern s32 sceNetIfhandle_driver_FD8585E1(s32 a, s32 b);
 extern s32 sceNetIfhandle_driver_263767F6(void *iface, s32 cmd, s32 arg);
+extern s32 scePower_driver_8C6BEFD9(void);
+extern s32 sceLed_driver_EA24BE03(s32 led, s32 arg1, s32 arg2);
 extern void *sceNetIfhandle_driver_15CFE3C0(u32 size);
 extern s32 sceNetIfhandle_driver_C28F6FF2(void *iface, void *pkt);
 extern s32 sceNetIfhandle_driver_F8825DC4(void *pkt);
@@ -229,6 +231,8 @@ s32  sub_3c70(void *ctx);
 void sub_4398(void *iface, void *src, u32 len, s16 v32, s16 v34);
 s32  sub_3e8(void *ctx);
 s32  sub_3d34(const void *regInfo, s32 chan);
+s32  sub_724c(void *ctx, s32 mode);
+s32  sub_1284(void *ctx);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10592,6 +10596,57 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/* 0x1284: chip power-up/init sequence (GIANT, ~1494 insns). Reversed last;
+ * stubbed for now so its callers (sub_724c, sub_4ebc) link. */
+/* 0x1284 */ __attribute__((noipa)) s32 sub_1284(void *ctx) { (void)ctx; return 0; }
+
+/* 0x724c: set the chip's operating mode. Allocates a 4-byte command buffer,
+ * maps the requested mode to the chip's code (0->1, 1->3, 2->2, 3->4, other
+ * ->2), and issues hardware-dispatch command 514. When the context's "power
+ * notify" flag (bit 7) is set it pokes scePower and the activity LED and clears
+ * the flag. For mode 0 (power down) it also trims the context flags to the
+ * 0x6000 mask and, if the dispatch succeeded, runs the chip bring-up path
+ * (hwDev+192 callback, then sub_3c70 and sub_1284), marking the context ready
+ * (bit 9) on success. Wakes the pool waiter (sub_8bd4) and returns the dispatch
+ * result. */
+__attribute__((noipa)) s32 sub_724c(void *ctxp, s32 mode)
+{
+    u8 *ctx = (u8 *)ctxp;
+    u32 *buf = (u32 *)wlanAllocateBuf((WlanContext *)ctx, 4);
+    s32 ret;
+    s32 code;
+
+    *buf = 0;
+    switch (mode) {
+    case 0:  code = 1; break;
+    case 1:  code = 3; break;
+    case 2:  code = 2; break;
+    case 3:  code = 4; break;
+    default: code = 2; break;
+    }
+    *buf = code;
+    ret = wlanHwDispatch(*(void **)(ctx + 388), 514, buf);
+
+    if (*(u32 *)ctx & 0x80) {
+        scePower_driver_8C6BEFD9();
+        sceLed_driver_EA24BE03(1, 0, 0);
+        *(u32 *)ctx &= ~(1u << 7);
+    }
+
+    if (mode == 0) {
+        *(u32 *)ctx &= 0x6000;
+        if (ret == 0) {
+            u8 *hw = *(u8 **)(ctx + 388);
+            s32 (*bringup)(void *) = *(s32 (**)(void *))(hw + 192);
+            if (bringup(hw) >= 0 && sub_3c70(ctx) >= 0 && sub_1284(ctx) >= 0)
+                *(u32 *)ctx |= 0x200;
+        }
+    }
+
+    sub_8bd4(ctx);
+    return ret;
 }
 
 /* 0x3d34: test whether channel "chan" is permitted in the regulatory domain
