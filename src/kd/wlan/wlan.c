@@ -10604,6 +10604,24 @@ __attribute__((noipa)) void sub_2afc(void *ctx)
     }
 }
 
+/* 0x4548: read the 2-byte region code from ID storage key 0x45 and map it to a
+ * channel/config value shifted left by 8: code 2 -> 48, code 3 -> 64, anything
+ * else (including a lookup failure) -> 16. */
+__attribute__((noipa)) s32 sub_4548(void)
+{
+    u16 v;
+    s32 a1 = 16;
+
+    if (sceIdStorageLookup(0x45, 0, &v, 2) == 0) {
+        s32 code = v & 0xfff;
+        if (code == 2)
+            a1 = 48;
+        else if (code == 3)
+            a1 = 64;
+    }
+    return a1 << 8;
+}
+
 /* 0x8b18: non-zero test of the first word of an object (returns 0 or 1). */
 __attribute__((noipa)) s32 sub_8b18(void *p)
 {
