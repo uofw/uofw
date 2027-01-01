@@ -26,7 +26,8 @@
  *
  * @param flags One or more SCE_ATA_CLKIO_* bits, or SCE_ATA_CLKIO_ALL.
  *
- * @return 0 on success.
+ * @return 0 on success, or 0x8021101D for a selective request
+ *         (flags != SCE_ATA_CLKIO_ALL) that does not include SCE_ATA_CLKIO_BUS_CLOCK.
  */
 s32 sceAtaEnableClkIo(s32 flags);
 
@@ -35,7 +36,8 @@ s32 sceAtaEnableClkIo(s32 flags);
  *
  * @param flags One or more SCE_ATA_CLKIO_* bits, or SCE_ATA_CLKIO_ALL.
  *
- * @return 0 on success.
+ * @return 0 on success, or 0x8021101D for a selective request
+ *         (flags != SCE_ATA_CLKIO_ALL) that does not include SCE_ATA_CLKIO_IO.
  */
 s32 sceAtaDisableClkIo(s32 flags);
 
@@ -51,14 +53,16 @@ s32 sceAtaSelectDevice(s32 device);
 /**
  * Wait until the ATA bus leaves the busy state (polls the alternate status register).
  *
- * @return 0 once the bus is ready, < 0 on timeout.
+ * @return 0 once the bus is ready, 0x8021100F if the drive latched an error
+ *         (ERR bit set), or < 0 on timeout.
  */
 s32 sceAtaWaitBusBusy1(void);
 
 /**
  * Wait until the ATA bus leaves the busy state (polls the command/status register).
  *
- * @return 0 once the bus is ready, < 0 on timeout.
+ * @return 0 once the bus is ready, 0x8021100F if the drive latched an error
+ *         (ERR bit set), or < 0 on timeout.
  */
 s32 sceAtaWaitBusBusy2(void);
 
