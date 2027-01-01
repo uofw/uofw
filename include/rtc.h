@@ -160,7 +160,7 @@ s32 sceRtcGetCurrentClockLocalTime(pspTime *time);
  * @param tickLocal - pointer to u64 to receive tick in local time
  * @return 0 on success, < 0 on error
  */
-void sceRtcConvertUtcToLocalTime(u64 *tickUTC, const u64 *tickLocal);
+void sceRtcConvertUtcToLocalTime(const u64 *tickUTC, u64 *tickLocal);
 
 /**
  * Convert a local time based tickcount into a UTC-based tick count

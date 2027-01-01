@@ -698,7 +698,9 @@ s32 sceRtcSetAlarmTick(const u64 *tick)
             base = ((u64)ctx.setTickHi << 32) | ctx.setTickLo;
             want = ((u64)tHi << 32) | tLo;
             quot = (want - base) / 500000ULL;
-            if ((quot >> 32) != 0 || (u32)quot >= 0xFF00)
+            // 0xC40 - sltiu $a3, $t1, -256: the low word is out of range only
+            // once it reaches 0xFFFFFF00, not 0xFF00.
+            if ((quot >> 32) != 0 || (u32)quot >= 0xFFFFFF00)
                 alarm = -1;
             else
                 alarm = (s32)(u32)quot;
@@ -724,11 +726,13 @@ s32 sceRtcSetAlarmTick(const u64 *tick)
         ctx.upperUnk = 0;
         ctx.lowerUnk = 0;
     }
-    // 0xCA0 - if the alarm fired meanwhile (szStatus bumped to 2), notify now
-    if (ctx.szStatus != 1) {
-        ctx.szStatus = 0;
+    // 0xCA0 - if the alarm fired meanwhile (szStatus bumped to 2), notify now.
+    // szStatus is cleared on both paths (retail 0xCA8 delay slot and 0xCC0);
+    // leaving it at 1 would make primaryCallback latch instead of notify and
+    // make sceRtcSetCurrentTick skip its own deferred notification.
+    if (ctx.szStatus != 1)
         sceKernelNotifyCallback(ctx.rtc_cb, sceRtcIsAlarmed());
-    }
+    ctx.szStatus = 0;
     sceKernelCpuResumeIntr(intr);
 
     pspSetK1(oldK1);
@@ -1141,16 +1145,16 @@ s32 sceRtcUnregisterCallback(SceUID cb)
 s32 sceRtcGetCurrentClock(pspTime *time, int tz)
 {
     int oldK1 = pspShiftK1();
-    pspTime *oldTime = (pspTime *) time;
-    int oldTZ = tz;
-    s32 res = SCE_ERROR_OK;
+    s32 res = SCE_ERROR_PRIV_REQUIRED;
 
     if (pspK1PtrOk(time)) {
-        sceRtcGetCurrentTick((u64 *)oldTime);
-        sceRtcTickAddMinutes((u64 *)oldTime, (u64 *)oldTime, (u64)oldTZ);
-        sceRtcSetTick(oldTime, (u64 *)oldTime);
-    } else {
-        res = SCE_ERROR_PRIV_REQUIRED;
+        u64 tick;
+
+        // 0x15B4 - work on a local tick, not in the caller's buffer
+        sceRtcGetCurrentTick(&tick);
+        // 0x15CC/0x15D0 - return the tick-arithmetic result (kept in $s0)
+        res = sceRtcTickAddMinutes(&tick, &tick, (u64)tz);
+        sceRtcSetTick(time, &tick);
     }
 
     pspSetK1(oldK1);
@@ -1196,10 +1200,12 @@ s64 sceRtcGetAccumlativeTime(void) __attribute__((alias("sceRtcGetAccumulativeTi
 // Subroutine sceRtcConvertUtcToLocalTime - Address 0x000016F8
 // Exported in sceRtc
 // Exported in sceRtc_driver
-void sceRtcConvertUtcToLocalTime(u64 *tickUTC, const u64 *tickLocal)
+void sceRtcConvertUtcToLocalTime(const u64 *tickUTC, u64 *tickLocal)
 {
-    u64 res = ctx.dUnk + ctx.cUnk;
-    sceRtcTickAddMinutes(tickUTC, tickLocal, res);
+    // 0x1718 - the timezone offset is a signed 32-bit minute count
+    u64 res = (u64)(s32)(ctx.dUnk + ctx.cUnk);
+    // 0x1708-0x1724 - source is the UTC tick, destination the local tick
+    sceRtcTickAddMinutes(tickLocal, tickUTC, res);
 }
 
 // DONE!
@@ -1208,7 +1214,8 @@ void sceRtcConvertUtcToLocalTime(u64 *tickUTC, const u64 *tickLocal)
 // Exported in sceRtc_driver
 void sceRtcConvertLocalTimeToUTC(const u64 *tickLocal, u64 *tickUTC)
 {
-    u64 res = -(ctx.dUnk + ctx.cUnk);
+    // 0x1750/0x1758 - negate, then sign-extend the signed 32-bit minute count
+    u64 res = (u64)(s32)-(ctx.dUnk + ctx.cUnk);
     sceRtcTickAddMinutes(tickUTC, tickLocal, res);
 }
 
