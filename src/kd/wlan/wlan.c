@@ -234,6 +234,8 @@ s32  sub_3d34(const void *regInfo, s32 chan);
 s32  sub_724c(void *ctx, s32 mode);
 s32  sub_1284(void *ctx);
 s32  sub_4ebc(SceSize args, void *argp);
+s32  sub_40b0(void *ctx);
+s32  sub_91a8(void *hwDev);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10648,6 +10650,48 @@ __attribute__((noipa)) s32 sub_724c(void *ctxp, s32 mode)
 
     sub_8bd4(ctx);
     return ret;
+}
+
+/* 0x91a8: chip pre-init helper (~162 insns). Reversed later; stubbed for now so
+ * its caller (sub_40b0) links. */
+/* 0x91a8 */ __attribute__((noipa)) s32 sub_91a8(void *hwDev) { (void)hwDev; return 0; }
+
+/* 0x40b0: create, run and reap the one-shot "SceWlanChipInit" worker thread.
+ * After a chip pre-init step (sub_91a8) it spawns the thread (entry sub_4ebc,
+ * priority 16 when the context requests fast init else 120, 3 KiB stack) with
+ * interrupts masked, passes the context as the thread argument, then waits for
+ * it to finish. If the wait reports the thread was terminated (0x800201ac) it
+ * tells the hardware to abort (dispatch 0x80000002). The thread is always
+ * deleted and its handle (ctx+364) cleared; a thread exit status of 1 retries
+ * the whole sequence. Returns the thread's exit status, or -1 on setup error. */
+__attribute__((noipa)) s32 sub_40b0(void *ctxp)
+{
+    void *arg = ctxp;
+    u8 *ctx = (u8 *)ctxp;
+    u8 *hw = *(u8 **)(ctx + 388);
+    s32 status;
+
+    for (;;) {
+        s32 intr, tid;
+
+        if (sub_91a8(hw) < 0)
+            return -1;
+        intr = sceKernelCpuSuspendIntr();
+        tid = sceKernelCreateThread("SceWlanChipInit", sub_4ebc,
+                                    (*(u32 *)ctx & 0x2000) ? 16 : 120,
+                                    3072, 0x100001, NULL);
+        *(s32 *)(ctx + 364) = tid;
+        sceKernelCpuResumeIntr(intr);
+        if (sceKernelStartThread(tid, 4, &arg) != 0)
+            return -1;
+        status = sceKernelWaitThreadEnd(tid, NULL);
+        if (status == (s32)0x800201ac)
+            wlanHwDispatch(hw, 0x80000002, NULL);
+        sceKernelDeleteThread(tid);
+        *(s32 *)(ctx + 364) = 0;
+        if (status != 1)
+            return status;
+    }
 }
 
 /* 0x4ebc: "SceWlanChipInit" thread entry. Fetches the context from its argument
