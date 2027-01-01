@@ -13,8 +13,8 @@
  * lifecycle. Exports sceWlanDrv, sceWlanDrv_lib and sceWlanDrv_driver.
  *
  * NOTE: this file is being reverse-engineered from the 6.60 retail wlan.prx.
- * Scaffolding stubs below are being replaced cluster by cluster with real,
- * disassembly-verified bodies; the final module carries no stubs.
+ * The bodies below are from-scratch, disassembly-verified reconstructions;
+ * the module carries no scaffolding stubs.
  */
 
 #include <common_imp.h>
@@ -252,9 +252,8 @@ s32 wlanHwReinit(void *hwDev);
 
 /*
  * Forward declaration for the chip-variant detection / method-table installer
- * (retail 0xba6c, reverse-engineering in progress). Address-taken indirectly
- * through the device object by wlanHwRxThread; a WIP weak stub below stands in
- * until the chip method-table functions (0x137f0..0x16198) are reversed.
+ * (retail 0xba6c). Address-taken indirectly through the device object by
+ * wlanHwRxThread; it installs the chip method table (retail 0x137f0..0x16198).
  */
 s32 wlanHwChipDetect(void *hwDev);
 
@@ -356,7 +355,7 @@ static void *wlanAllocateBuf(WlanContext *ctx, SceSize size)
 static int wlanFreeBuffer(WlanContext *ctx, void *buf);
 
 /* ------------------------------------------------------------------------- */
-/* Scaffolding - temporary stub bodies (replaced incrementally).             */
+/* Forward declarations: module entry points and internal helpers.           */
 /* ------------------------------------------------------------------------- */
 
 s32 module_start(SceSize args, void *argp);
@@ -366,15 +365,13 @@ void sceWlanDevDetach(void);
 
 /*
  * Low-level device-object constructor (retail 0x8bf0): allocates and wires up
- * the device handle stored at ctx->hwDev. Reverse-engineering in progress; a
- * WIP stub below stands in for it.
+ * the device handle stored at ctx->hwDev.
  */
 static void *sub_8bf0(WlanContext *ctx);
 
 /*
  * MAC worker-thread entry (retail 0x157c) and the Wi-Fi hardware-switch syscon
- * callback (retail 0x29dc). Both are address-taken by the start-up path;
- * reverse-engineering in progress, WIP stubs below.
+ * callback (retail 0x29dc). Both are address-taken by the start-up path.
  */
 static s32  sub_157c(SceSize args, void *argp);
 static void sub_29dc(s32 enable, void *argp);
@@ -590,7 +587,7 @@ out:
     return ret;
 }
 
-/* Network-interface operation handlers installed by sceWlanDevAttach (WIP). */
+/* Network-interface operation handlers installed by sceWlanDevAttach.       */
 static void sub_9fc(void *iface);
 static void sub_b08(void *iface);
 static void sub_3fb4(void *iface);
@@ -904,7 +901,8 @@ s32 sceWlanSetHostDiscover(s32 enable, const void *params)
 /*
  * Issue an 8-byte command (two 32-bit words) to the chip over the MMIO command
  * FIFO, with the controller handshake and IRQ event-flag synchronisation
- * (inferred name). Returns 0 on success, -1 on a controller timeout or error.
+ * (inferred name; retail 0xa238). Returns 0 on success, -1 on a controller
+ * timeout or error.
  */
 static s32 wlanHwSendCmd(WlanHwXfer *x, const u32 *data)
 {
@@ -1023,7 +1021,8 @@ s32 sub_b06c(void *hwDev, u32 ms)
 }
 
 /*
- * Drive the chip GPIO-power control line down (inferred name). When armed
+ * Drive the chip GPIO-power control line down (inferred name; retail 0xb290).
+ * When armed
  * (keep != 0) and the context id field selects the slow rail, wait a second for
  * it to settle; then send GPIO command 17 and set hwDev flags2 bit 0x20.
  * Returns 0, or -1 if the chip is not powered.
@@ -1052,7 +1051,8 @@ static s32 wlanGpioPowerDown(void *hwDev, s32 keep)
 }
 
 /*
- * Drive the chip GPIO-power control line up (inferred name). Only while powered:
+ * Drive the chip GPIO-power control line up (inferred name; retail 0xb324).
+ * Only while powered:
  * send GPIO command 18, wait half a second, then clear hwDev flags2 bit 0x20.
  * Returns 0 while powered, -1 otherwise.
  */
@@ -2985,7 +2985,8 @@ int wlanHwIsReady(void *hwDev)
 }
 
 /*
- * Reset register 16 and re-check the controller (inferred name): write 0x80 to
+ * Reset register 16 and re-check the controller (inferred name; retail 0xad1c):
+ * write 0x80 to
  * register 16 and gate the MSIF clock off; if the status read then succeeds the
  * controller recovered (return 0). Otherwise write 0x7F, gate the clock back on
  * and report whether the status read still fails.
@@ -3053,7 +3054,8 @@ static int wlanDeleteBufferPool(SceUID vpl)
 
 /*
  * Stop and tear down the receive thread and its interrupt plumbing (inferred
- * name). Signals the thread to exit via the event flag, waits for it, then
+ * name; retail 0x8dfc). Signals the thread to exit via the event flag, waits
+ * for it, then
  * drains and cancels the receive mailbox and releases interrupt 8's handlers.
  * If the thread fails to exit within the timeout it is force-terminated and its
  * per-connection state block (hwDev+0x78..0xE7) is run through the optional
@@ -3128,7 +3130,8 @@ s32 wlanHwStopRxThread(void *hwDev)
 }
 
 /*
- * Power the MSIF/WLAN clock domain down (inferred name): stop the receive
+ * Power the MSIF/WLAN clock domain down (inferred name; retail 0xae68): stop
+ * the receive
  * thread, then assert reset and disable the I/O pads, clock and bus clock
  * before releasing reset. Mirror of wlanHwMsifPowerOn. Returns 0.
  */
@@ -4111,9 +4114,7 @@ s32 wlanHwPowerDown(void *hwDev)
  * it signals bit 2 and exits with status 1.
  *
  * Build-clean (-Wall -Wextra -Werror); funcdiff vs retail 0x95c0 = semantically
- * equivalent (branch-sense and register allocation only). wlanHwChipDetect
- * (0xba6c) is still a weak stub, so the chip method table it installs - and the
- * service/cleanup methods called here through it - are not yet the real ones.
+ * equivalent (branch-sense and register allocation only).
  */
 s32 wlanHwRxThread(SceSize args, void *argp)
 {
@@ -4255,9 +4256,8 @@ s32 wlanHwCreateRxThread(void *hwDev, s32 priority, SceSize stackSize)
 }
 
 /* ------------------------------------------------------------------------- */
-/* WIP forward declarations for chip-engine subtree callees not yet reversed. */
-/* Each has a temporary stub body in the WIP block below and is replaced by    */
-/* its real body as the subtree is reversed; the final module carries none.    */
+/* Forward declarations for the chip method-table (DESC) callees and the      */
+/* hardware-layer helpers they share; their bodies are defined further below.  */
 /* ------------------------------------------------------------------------- */
 static s32 sub_136b0(void *hwDev, void *frame, void *arg);
 static s32 sub_16288(void *hwDev);
@@ -4981,10 +4981,8 @@ static s32 wlanChipMethodC8(void *hwDev, void *buf, u32 len)
 }
 
 /* ========================================================================= */
-/* WIP stubs - TEMPORARY, NOT FOR COMMIT.                                     */
-/* These let the module link so each reversed function can be funcdiff'd      */
-/* against retail. Each stub is deleted as its real body is reversed; the     */
-/* final module carries none of them.                                        */
+/* Hardware-layer and chip-engine bodies: controller reinit and chip detect,  */
+/* the DESC method-table callees and the helpers they share.                  */
 /* ========================================================================= */
 /*
  * Static interrupt-handler descriptor passed as the fifth argument of
@@ -6639,7 +6637,7 @@ s32 sub_de20(void *hwDev, const u8 *ev)
  * 0x12e24: decodes the raw scan-result descriptor list at "src" (its extent
  * bounded by "field") into up to "count" fixed 152-byte entries written to
  * "buf", using the per-request template at "p14". The buffer is passed in the
- * fifth (kernel-ABI) argument register. NOT YET REVERSED - WIP stub.
+ * fifth (kernel-ABI) argument register.
  */
 static s32 sub_12e24(const u8 *src, u32 field, u32 count, const u8 *p14, void *buf);
 static s32 sub_3db0(s32 chan);
@@ -6996,7 +6994,7 @@ s32 sub_11f90(void *hwDev, const u8 *ev)
 
 /* Default (empty-slot) event handler (retail 0xd0ac): ignores the event and
  * returns 0. Every NULL entry in the dispatch tables falls through to it. */
-__attribute__((noipa)) static s32 sub_d0ac(void *hwDev, const u8 *ev)
+__attribute__((noipa)) static s32 wlanHwIgnoreEvent(void *hwDev, const u8 *ev)
 {
     (void)hwDev;
     (void)ev;
@@ -7027,7 +7025,7 @@ __attribute__((noipa)) static s32 sub_b120(void *hwDev, s32 cmd, u16 *out)
  * Chip-event dispatch tables (retail module data 0x19080 and 0x191c0). Table 1
  * is indexed by (event code - 0x8000) for codes 0x8000..0x804f; table 2 by
  * (event code - 0x8079) for codes 0x8079..0x807d. Empty slots are NULL and
- * fall through to sub_d0ac.
+ * fall through to wlanHwIgnoreEvent.
  */
 typedef s32 (*WlanEventHandler)(void *hwDev, const u8 *ev);
 
@@ -7050,7 +7048,7 @@ static const WlanEventHandler g_wlanEventTable2[5] = {
 /*
  * 0xcf00: chip-event dispatcher. Runs a 74-byte "read event" command through
  * the command engine, then decodes the returned event packet and routes it to
- * the matching handler in one of the two dispatch tables (or sub_d0ac for an
+ * the matching handler in one of the two dispatch tables (or wlanHwIgnoreEvent for an
  * empty slot). On a command-engine failure it posts an error notification
  * (0x80000001) to the control mailbox. The command-engine semaphore at the
  * head of the receive buffer is always released before returning.
@@ -7104,7 +7102,7 @@ s32 sub_cf00(void *hwDev)
             if (h != NULL)
                 h(hwDev, rec);
             else
-                sub_d0ac(hwDev, rec);
+                wlanHwIgnoreEvent(hwDev, rec);
             ret = 0;
         }
     }
@@ -7146,7 +7144,7 @@ void sub_b398(void *buf, s32 len)
         *p = __builtin_bswap32(*p) << ((4 - rem) << 3);
 }
 
-/* ---- HW command-buffer builder subtree (WIP, see DECODE-13c1c.md) ---- */
+/* ---- HW command-buffer builder subtree (callees of sub_13c1c) ---- */
 
 /*
  * 0x0: claim a free entry from the circular node ring at *(arg+0x140).
@@ -10648,7 +10646,7 @@ static void *sub_8bf0(WlanContext *ctx)
     return dev;
 }
 /* ------------------------------------------------------------------------- */
-/* "SceWlanMac" worker-thread (sub_157c) subtree, reversed bottom-up (WIP).   */
+/* "SceWlanMac" worker-thread (sub_157c) subtree, reversed bottom-up.         */
 /* ------------------------------------------------------------------------- */
 
 /* 0x33dc: notify the context's secondary event callback (ctx+0x1F4) with the
