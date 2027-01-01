@@ -10603,6 +10603,16 @@ __attribute__((noipa)) s32 sub_8a18(void *list, void *node)
     return 0;
 }
 
+/* 0xaec8: pulse the WLAN controller reset line (syscon device 4): assert reset,
+ * wait 100 us, deassert. Always returns 0. */
+__attribute__((noipa)) s32 sub_aec8(void)
+{
+    sceSysconResetDevice(4, 1);
+    sceKernelDelayThread(100);
+    sceSysconResetDevice(4, 0);
+    return 0;
+}
+
 /* 0x157c: "SceWlanMac" command/worker thread entry. */
 __attribute__((noipa)) static s32 sub_157c(SceSize args, void *argp) { (void)args; (void)argp; return 0; }
 /*
