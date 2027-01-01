@@ -207,6 +207,7 @@ s32 wlanHwChipDetect(void *hwDev);
  * are defined together just before sub_157c.
  */
 void sub_33dc(WlanContext *ctx, s32 arg);
+s32  sub_3514(s16 x);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10559,6 +10560,17 @@ __attribute__((noipa)) void sub_33dc(WlanContext *ctx, s32 arg)
 
     if (cb > 0)
         sceKernelNotifyCallback(cb, arg);
+}
+
+/* 0x3514: scale a 0..40 signal metric to a 0..100 percentage. Values <=0 clamp
+ * to 1, values >=40 clamp to 100, otherwise (x*100)/40 truncated to a byte. */
+__attribute__((noipa)) s32 sub_3514(s16 x)
+{
+    if (x <= 0)
+        return 1;
+    if (x >= 40)
+        return 100;
+    return (u8)((s32)x * 100 / 40);
 }
 
 /* 0x157c: "SceWlanMac" command/worker thread entry. */
