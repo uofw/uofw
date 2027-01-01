@@ -228,6 +228,7 @@ s32  sub_7164(void *ctx, s32 mode);
 s32  sub_3c70(void *ctx);
 void sub_4398(void *iface, void *src, u32 len, s16 v32, s16 v34);
 s32  sub_3e8(void *ctx);
+s32  sub_3d34(const void *regInfo, s32 chan);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10591,6 +10592,38 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/* 0x3d34: test whether channel "chan" is permitted in the regulatory domain
+ * named by *(u16 *)regInfo. Resolves the domain to a row of the per-domain
+ * channel table (same key/channel tables as sub_3cd8/sub_3d10, clamped to row
+ * 5) and scans the row's 14 slots; returns 1 if the channel is listed, else 0.
+ * (-fmerge-constants folds these tables onto the copies in sub_3cd8/sub_3d10,
+ * matching the single shared copy in retail.) */
+__attribute__((noipa)) s32 sub_3d34(const void *regInfo, s32 chan)
+{
+    static const u16 keys[6] = { 16, 32, 48, 49, 50, 64 };
+    static const u8 chans[6][14] = {
+        {  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11,  0,  0,  0 },
+        {  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11,  0,  0,  0 },
+        {  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13,  0 },
+        { 10, 11,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0 },
+        { 10, 11, 12, 13,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0 },
+        {  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14 },
+    };
+    u16 dom = *(const u16 *)regInfo;
+    s32 col;
+
+    for (col = 0; col < 14; col++) {
+        s32 k;
+        for (k = 0; k < 6; k++) {
+            if (keys[k] == dom)
+                break;
+        }
+        if (chans[k < 5 ? k : 5][col] == chan)
+            break;
+    }
+    return col < 14;
 }
 
 /* 0x3e8: reset the packet-handling state of a context. When the context is
