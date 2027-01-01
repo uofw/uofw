@@ -498,6 +498,11 @@ static s32 sub_be4(void *iface, s32 cmd, void *arg, void *arg4);
 void *sub_8b70(void *ctx, SceSize size);
 s32 sub_35e8(void *arg);
 void sub_3644(void *arg);
+s32 sub_10034(void *hwDev);
+s32 sub_109ec(void *hwDev);
+s32 sub_10810(void *hwDev);
+s32 sub_10ba0(void *hwDev);
+s32 sub_10ab8(void *hwDev, s32 chan);
 
 /*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
@@ -6988,6 +6993,153 @@ void sub_b398(void *buf, s32 len)
     if (sceKernelAllocateVpl(*(SceUID *)((u8 *)ctx + 0x17C), size, &buf, NULL) < 0)
         return NULL;
     return buf;
+}
+
+/*
+ * Short fixed-length chip commands (retail 0x10034..0x10ba0).  Each grabs the
+ * command-buffer slot (*(chip+0x40), chip = *(hwDev+0xB8); body at buf+4),
+ * writes a 4-byte header {opcode, 0, len, 0} followed by the running 16-bit
+ * transmit sequence number (g_wlanTxSeqNo) in bytes 4..5, byte-swaps the body
+ * (sub_b398) and hands it to the transmit helper (sub_f228).
+ */
+
+/* 0x10034: "idle" control command (opcode 64). */
+/* 0x10034 */ __attribute__((noipa)) s32 sub_10034(void *hwDev)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 8);
+    b[0] = 64;
+    b[2] = 8;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    sub_b398(b, 8);
+    return sub_f228(hwDev, b, 8);
+}
+
+/* 0x109ec: control command (opcode 31, 16-byte body). */
+/* 0x109ec */ __attribute__((noipa)) s32 sub_109ec(void *hwDev)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 16);
+    b[0] = 31;
+    b[2] = 16;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    sub_b398(b, 16);
+    return sub_f228(hwDev, b, 16);
+}
+
+/* 0x10810: control command (opcode 34, 20-byte body, sub-field 2 at byte 8). */
+/* 0x10810 */ __attribute__((noipa)) s32 sub_10810(void *hwDev)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 20);
+    b[0] = 34;
+    b[2] = 20;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[8] = 2;
+    b[9] = 0;
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    sub_b398(b, 20);
+    return sub_f228(hwDev, b, 20);
+}
+
+/* 0x10ba0: query command (opcode 73); does not gate on the slot semaphore. */
+/* 0x10ba0 */ __attribute__((noipa)) s32 sub_10ba0(void *hwDev)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    memset(b, 0, 8);
+    b[0] = 73;
+    b[2] = 8;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    sub_b398(b, 8);
+    return sub_f228(hwDev, b, 8);
+}
+
+/* 0x10ab8: control command (opcode 40, 12-byte body) carrying a 9-bit channel. */
+/* 0x10ab8 */ __attribute__((noipa)) s32 sub_10ab8(void *hwDev, s32 chan)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 c = (u32)chan & 0x1ff;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 12);
+    b[0] = 40;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[9] = (u8)(c >> 8);
+    b[4] = (u8)seq;
+    b[8] = (u8)c;
+    sub_b398(b, 12);
+    return sub_f228(hwDev, b, 12);
 }
 
 /* 0x13c1c: issue a command synchronously / build command buffer. */
