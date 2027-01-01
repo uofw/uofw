@@ -11440,9 +11440,121 @@ cleanup:
     return s2;
 }
 
-/* 0x1284: chip power-up/init sequence (GIANT, ~1494 insns). Reversed last;
- * stubbed for now so its callers (sub_724c, sub_4ebc) link. */
-/* 0x1284 */ __attribute__((noipa)) s32 sub_1284(void *ctx) { (void)ctx; return 0; }
+/* 0x18b64: channel-code group table, indexed by the context's mode field
+ * (ctx+0xA8). For 6.60 the three entries are the identity mapping. */
+static const u32 g_wlanChanCodeTbl[3] = { 0u, 1u, 2u };
+
+/*
+ * 0x1284: loads the WLAN chip's radio defaults right after power-up. Reads a
+ * region byte from ID storage (key 0x45) for its side effect, then programs
+ * the sequencer with a fixed run of hardware-dispatch commands: bring the
+ * radio sequencer down then up (263), select the channel-code group for the
+ * current mode (267), push the default TX power / preamble (261) and the
+ * antenna word (259), and write three RF registers through the set-parameter
+ * channel (257, codes 0x2010101 / 0x2010104 / 0x2010102). On the "0x1000"
+ * hardware variant it derives a capability pair from the Baryon version and
+ * pushes it via command 1538. Any failing dispatch aborts with -1; the final
+ * channel poke (command 9) runs on every path and its result is ignored.
+ *
+ * Called by sub_724c and sub_4ebc.
+ */
+/* 0x1284 */ __attribute__((noipa)) s32 sub_1284(void *ctxp)
+{
+    u8 *ctx = (u8 *)ctxp;
+    s8 regionByte;                                   /* ID-storage read, then discarded */
+    u32 cmd263[2];
+    u32 cmd267;
+    u8  cmd261[4];
+    u32 cmd259;
+    struct { u32 code; u32 len; void *data; } setParam;
+    u16 paramVal;
+    u32 cmd9;
+
+    if (sceIdStorageLookup(0x45, 2, &regionByte, 1) < 0)
+        regionByte = 0;
+    (void)regionByte;
+
+    /* command 263: stop then start the radio sequencer */
+    cmd263[0] = 0;
+    cmd263[1] = 0;
+    if (wlanHwDispatch(*(void **)(ctx + 0x184), 263, cmd263) < 0)
+        return -1;
+    cmd263[0] = 1;
+    cmd263[1] = 0;
+    if (wlanHwDispatch(*(void **)(ctx + 0x184), 263, cmd263) < 0)
+        return -1;
+
+    /* command 267: select the channel-code group for the current mode */
+    cmd267 = g_wlanChanCodeTbl[*(u32 *)(ctx + 0xA8)];
+    if (wlanHwDispatch(*(void **)(ctx + 0x184), 267, &cmd267) < 0)
+        return -1;
+
+    /* command 261: default TX power / preamble */
+    *(u32 *)(ctx + 0xB4) = 10;
+    *(s8 *)(ctx + 0xB3)  = -32;
+    *(u8 *)(ctx + 0xB2)  = 7;
+    cmd261[1] = 7;
+    if (wlanHwDispatch(*(void **)(ctx + 0x184), 261, cmd261) < 0)
+        return -1;
+
+    /* command 259: antenna / diversity word */
+    cmd259 = *(u32 *)(ctx + 0xAC);
+    if (wlanHwDispatch(*(void **)(ctx + 0x184), 259, &cmd259) < 0)
+        return -1;
+
+    /* command 257: three RF registers via the set-parameter channel */
+    paramVal = *(u16 *)(ctx + 0xCA);
+    setParam.code = 0x2010101;
+    setParam.len  = 2;
+    setParam.data = &paramVal;
+    if (wlanHwDispatch(*(void **)(ctx + 0x184), 257, &setParam) < 0)
+        return -1;
+
+    paramVal = *(u16 *)(ctx + 0xC8);
+    setParam.code = 0x2010104;
+    setParam.len  = 2;
+    setParam.data = &paramVal;
+    if (wlanHwDispatch(*(void **)(ctx + 0x184), 257, &setParam) < 0)
+        return -1;
+
+    paramVal = *(u8 *)(ctx + 0xCC);
+    setParam.code = 0x2010102;
+    setParam.len  = 2;
+    setParam.data = &paramVal;
+    if (wlanHwDispatch(*(void **)(ctx + 0x184), 257, &setParam) < 0)
+        return -1;
+
+    /* command 1538: Baryon-version capability pair, only on the 0x1000 variant */
+    if (*(u16 *)(ctx + 0x1D8) == 0x1000) {
+        u32 ver = (u32)_sceSysconGetBaryonVersion();
+        u32 hb  = (ver >> 16) & 0xff;
+        s32 capA, capB;
+
+        if ((hb & 0xf0) == 0x20) {
+            if (hb < 38)      { capA = 8;  capB = 5; }
+            else if (hb < 41) { capA = 10; capB = 8; }
+            else if (hb < 44) { capA = 8;  capB = 5; }
+            else              { capA = 10; capB = 8; }
+        } else if ((hb - 0x30) < 16) {
+            capA = 10; capB = 8;
+        } else {
+            capA = 8;  capB = 5;
+        }
+
+        {
+            u16 cap[3];
+            cap[0] = 1;
+            cap[1] = (u16)capA;
+            cap[2] = (u16)capB;
+            wlanHwDispatch(*(void **)(ctx + 0x184), 1538, cap);
+        }
+    }
+
+    /* command 9: final channel poke (result ignored) */
+    cmd9 = *(u32 *)(ctx + 0xC0) & 0x1ff;
+    wlanHwDispatch(*(void **)(ctx + 0x184), 9, &cmd9);
+    return 0;
+}
 
 /* 0x724c: set the chip's operating mode. Allocates a 4-byte command buffer,
  * maps the requested mode to the chip's code (0->1, 1->3, 2->2, 3->4, other
