@@ -263,6 +263,7 @@ s32  sub_73a0(void *dst, const void *src, u32 size);
 void sub_77b8(void *dst, const void *src, u32 size);
 s32  sub_87e8(void *ctx, void *out, const void *src);
 s32  sub_7c14(void *ctx, void *hdr, const void *req, void *outBase);
+s32  sub_8058(void *ctx, void *out, const void *src);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -11043,6 +11044,176 @@ __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
         sub_8bd4(ctx);
     sub_8bd4(ctx);
     return ret;
+}
+
+/*
+ * 0x8058: associate/join an infrastructure BSS and drive the connect handshake.
+ *
+ * Builds a 16-byte association request from the candidate entry (BSSID word at
+ * src+0, type/flags from src+4 and the eight capability bits of src+62 folded
+ * into buf[4] bits 16..23, src+92, and the cached group id at ctx+0xCE), raises
+ * the busy flag (bit 0x4) and programs the channel select (command 267, seed
+ * from buf[4] bit 21 picking entry 1 or 2 of the {0,1,2} mode table stored at
+ * ctx+0xA8). Depending on the security mode (ctx+0xD4): mode 3 first builds a
+ * 152-byte join descriptor via sub_77b8, masks its WPA/RSN cipher bits
+ * (ctx+0xD8 == 2 -> 0x4, == 4 -> 0x8) and issues command 1029; all modes then
+ * issue the association command 10, the connect timeout (command 1281, 10 s),
+ * the join (command 3) and the blocking wait (command 1281). On success it sets
+ * the connected flag (bit 0x1), re-arms the request path (sub_33dc/sub_4f50),
+ * and for an active scan (flags bit 0x40) either marks hidden (bit 0x8000 in
+ * mode 3) or waits and enables the rate set (command 12); sub_3448 notifies the
+ * worker. On the handshake errors 0x80410D11/0x80410D04 it records a detail
+ * (-102/-101) in out+20 and returns 0x80410D07/0x80410D09; any other failure
+ * records -1, fires a disconnect notification (command 11) and returns -1.
+ * Drops the busy flag and wakes the pool waiter (sub_8bd4) on the way out.
+ */
+/* 0x8058 */ __attribute__((noipa)) s32 sub_8058(void *ctxp, void *outp,
+                                                 const void *srcp)
+{
+    WlanContext *ctx = (WlanContext *)ctxp;
+    u8 *out = (u8 *)outp;
+    const u8 *src = (const u8 *)srcp;
+    u8 *buf;
+    u32 seed;
+    u32 modeArg;
+    u8 c10[12];
+    u32 timeout;
+    u8 rec[152];
+    s32 s2;
+    s32 mode;
+
+    buf = (u8 *)sub_8b70(ctx, 16);
+    *(u32 *)(buf + 0) = 0;
+    *(u32 *)(buf + 4) = 0;
+    *(u32 *)(buf + 8) = 0;
+    *(u32 *)(buf + 12) = 0;
+
+    *(u32 *)(buf + 0) = *(const u32 *)(src + 0);
+    *(u16 *)(buf + 4) = *(const u16 *)(src + 4);
+    /* fold src[62] bits 0..7 into buf[4] bits 16..23 (one bit at a time) */
+    *(u32 *)(buf + 4) = (*(u32 *)(buf + 4) & ~(1u << 16))
+                      | ((((u32)*(const u16 *)(src + 62) >> 0) & 1) << 16);
+    *(u32 *)(buf + 4) = (*(u32 *)(buf + 4) & ~(1u << 17))
+                      | ((((u32)*(const u16 *)(src + 62) >> 1) & 1) << 17);
+    *(u32 *)(buf + 4) = (*(u32 *)(buf + 4) & ~(1u << 18))
+                      | ((((u32)*(const u16 *)(src + 62) >> 2) & 1) << 18);
+    *(u32 *)(buf + 4) = (*(u32 *)(buf + 4) & ~(1u << 19))
+                      | ((((u32)*(const u16 *)(src + 62) >> 3) & 1) << 19);
+    *(u32 *)(buf + 4) = (*(u32 *)(buf + 4) & ~(1u << 20))
+                      | ((((u32)*(const u16 *)(src + 62) >> 4) & 1) << 20);
+    *(u32 *)(buf + 4) = (*(u32 *)(buf + 4) & ~(1u << 21))
+                      | ((((u32)*(const u16 *)(src + 62) >> 5) & 1) << 21);
+    *(u32 *)(buf + 4) = (*(u32 *)(buf + 4) & ~(1u << 22))
+                      | ((((u32)*(const u16 *)(src + 62) >> 6) & 1) << 22);
+    *(u32 *)(buf + 4) = (*(u32 *)(buf + 4) & ~(1u << 23))
+                      | ((((u32)*(const u16 *)(src + 62) >> 7) & 1) << 23);
+    *(u32 *)(buf + 8) = *(const u32 *)(src + 92);
+    *(u16 *)(buf + 12) = *(u16 *)((u8 *)ctx + 0xCE);
+
+    ctx->flags |= 4;
+
+    seed = ((*(u32 *)(buf + 4) >> 21) & 1) ? 1 : 2;
+    modeArg = seed;
+    if (wlanHwDispatch(ctx->hwDev, 267, &modeArg) == 0) {
+        u32 modeTable[3] = { 0, 1, 2 };
+        *(u32 *)((u8 *)ctx + 0xA8) = modeTable[seed];
+    }
+
+    *(u32 *)(c10 + 0) = 0;
+    *(u32 *)(c10 + 4) = *(u32 *)(buf + 0);
+    *(u16 *)(c10 + 8) = *(u16 *)(buf + 4);
+
+    mode = *(s32 *)((u8 *)ctx + 0xD4);
+    if (mode == 1) {
+        *(u32 *)(c10 + 0) = (*(u32 *)((u8 *)ctx + 0xDC) != 0);
+    } else if (mode == 3) {
+        memset(rec, 0, 152);
+        sub_77b8(rec, src, *(u32 *)((u8 *)ctx + 0x1D4));
+
+        {
+            s32 d8 = *(s32 *)((u8 *)ctx + 0xD8);
+            if (d8 == 2 || d8 == 4) {
+                u8 mask = (d8 == 4) ? 0x8 : 0x4;
+                rec[138] &= mask;
+                rec[144] &= mask;
+                if (rec[136] != 0 && rec[142] != 0) {
+                    if (rec[138] != 0) {
+                        rec[142] = 0;
+                        rec[144] = 0;
+                    } else if (rec[144] != 0) {
+                        rec[136] = 0;
+                    }
+                }
+            }
+        }
+        wlanHwDispatch(ctx->hwDev, 1029, rec);
+    }
+
+    s2 = wlanHwDispatch(ctx->hwDev, 10, c10);
+    if (s2 < 0)
+        return s2;
+
+    timeout = 10000000;
+    wlanHwDispatch(ctx->hwDev, 1281, &timeout);
+    wlanHwDispatch(ctx->hwDev, 3, buf);
+    s2 = wlanHwDispatch(ctx->hwDev, 1281, 0);
+
+    if (s2 == (s32)0x80410D11) {
+        *(s32 *)(out + 20) = -102;
+        s2 = (s32)0x80410D07;
+        goto cleanup;
+    }
+    ctx->flags &= ~4u;
+    if ((s32)0x80410D11 < s2) {
+        if (s2 == 0) {
+            ctx->flags |= 1;
+            sub_33dc(ctx, src[6]);
+            *(s32 *)(out + 20) = 0;
+            sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+            if (ctx->flags & 0x40) {
+                if (*(s32 *)((u8 *)ctx + 0xD4) == 3) {
+                    ctx->flags |= 0x8000u;
+                    goto cleanup;
+                }
+                sceKernelDelayThread((u32)*(u16 *)((u8 *)ctx + 0xCE) * 1000);
+                {
+                    u16 one = 1;
+                    wlanHwDispatch(ctx->hwDev, 12, &one);
+                }
+            }
+            sub_3448(ctx);
+            goto cleanup;
+        }
+        /* s2 != 0: fall through to the generic-failure notification */
+    } else if (s2 == (s32)0x80410D04) {
+        *(s32 *)(out + 20) = -101;
+        s2 = (s32)0x80410D09;
+        goto cleanup;
+    }
+
+    /* generic failure: record -1 and fire a disconnect notification */
+    s2 = -1;
+    *(s32 *)(out + 20) = -1;
+    {
+        u8 *nb = (u8 *)sub_8b70(ctx, 8);
+        if (nb == 0) {
+            s2 = (s32)0x80410D09;
+        } else {
+            *(u16 *)(nb + 0) = 0;
+            *(u16 *)(nb + 2) = 0;
+            *(u16 *)(nb + 4) = 0;
+            *(u16 *)(nb + 6) = 0;
+            *(u32 *)(nb + 0) = *(const u32 *)(buf + 0);
+            *(u16 *)(nb + 4) = *(u16 *)(buf + 4);
+            *(u16 *)(nb + 6) = 1;
+            wlanHwDispatch(ctx->hwDev, 11, nb);
+            sub_8bd4(ctx);
+        }
+    }
+
+cleanup:
+    sub_8bd4(ctx);
+    return s2;
 }
 
 /* 0x1284: chip power-up/init sequence (GIANT, ~1494 insns). Reversed last;
