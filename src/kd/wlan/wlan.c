@@ -227,6 +227,7 @@ s32  sub_4f50(void *ctx, u32 arg);
 s32  sub_7164(void *ctx, s32 mode);
 s32  sub_3c70(void *ctx);
 void sub_4398(void *iface, void *src, u32 len, s16 v32, s16 v34);
+s32  sub_3e8(void *ctx);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10590,6 +10591,99 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/* 0x3e8: reset the packet-handling state of a context. When the context is
+ * still running (flags bit 0 or 3 set) it first drains the active path:
+ * sub_2afc, zero the 152-byte scratch block at +8, cancel the retry alarm and
+ * clear the "started" flags, then sub_33dc. When bit 11 (busy) is set it hands
+ * every outstanding buffer recorded in the chip's in-flight table (hw+1372,
+ * hw+1354 entries) and the single slot at hw+1376 back to the free list (by the
+ * same base/stride slot lookup used elsewhere), wakes the pool waiter (sub_8bd4),
+ * clears the busy/arm flags, and notifies the chip via the hw+220 callback.
+ * Finally it zeroes the four 20-byte descriptor slots at +228. */
+__attribute__((noipa)) s32 sub_3e8(void *ctxp)
+{
+    u8 *ctx = (u8 *)ctxp;
+    u8 *hw;
+    u8 *a;
+    s32 i;
+    s32 intr;
+
+    if (*(u32 *)ctx & 0x9) {
+        SceUID alarm;
+        sub_2afc(ctx);
+        memset(ctx + 8, 0, 152);
+        alarm = *(SceUID *)(ctx + 476);
+        if (alarm != 0) {
+            sceKernelCancelAlarm(alarm);
+            *(u32 *)(ctx + 476) = 0;
+            *(u32 *)(ctx + 480) = 0;
+        }
+        *(s16 *)(ctx + 348) = 0;
+        *(s16 *)(ctx + 350) = 0;
+        *(u32 *)ctx &= ~0x9u;
+        sub_33dc((WlanContext *)ctx, 0);
+    }
+
+    if (*(u32 *)ctx & 0x800) {
+        hw = *(u8 **)(ctx + 388);
+        for (i = 0; i < *(s16 *)(hw + 1354); i++) {
+            u8 *p = *(u8 **)(*(u8 **)(hw + 1372) + i * 4);
+            intr = sceKernelCpuSuspendIntr();
+            {
+                u32 first = *(u32 *)(ctx + 312);
+                u8 *base = *(u8 **)(ctx + 316);
+                s32 stride = *(s32 *)(ctx + 308);
+                s32 idx = (s32)(p - (base + first * 20)) / stride;
+                u8 *slot = base + idx * 20;
+                if (*(u8 **)(slot + 16) == p) {
+                    *(u8 **)(ctx + 320) = slot;
+                    *(u32 *)slot = 0;
+                }
+            }
+            sceKernelCpuResumeIntr(intr);
+        }
+        sub_8bd4(ctx);
+        {
+            u8 *s0 = *(u8 **)(hw + 1376);
+            if (s0 != (u8 *)0) {
+                intr = sceKernelCpuSuspendIntr();
+                {
+                    u32 first = *(u32 *)(ctx + 312);
+                    u8 *base = *(u8 **)(ctx + 316);
+                    s32 stride = *(s32 *)(ctx + 308);
+                    s32 idx = (s32)(s0 - (base + first * 20)) / stride;
+                    u8 *slot = base + idx * 20;
+                    if (*(u8 **)(slot + 16) == s0) {
+                        *(u8 **)(ctx + 320) = slot;
+                        *(u32 *)slot = 0;
+                    }
+                }
+                sceKernelCpuResumeIntr(intr);
+                *(u32 *)(hw + 1376) = 0;
+            }
+        }
+        {
+            void (*cb)(void *, s32) = *(void (**)(void *, s32))(hw + 220);
+            *(u32 *)ctx &= ~(1u << 11);
+            if (cb != 0)
+                cb(hw, 1);
+            *(u32 *)ctx &= ~(1u << 8);
+        }
+    }
+
+    *(u32 *)(ctx + 224) = 0;
+    a = ctx;
+    for (i = 3; i >= 0; i--) {
+        *(u32 *)(a + 228) = 0;
+        *(u32 *)(a + 232) = 0;
+        *(u32 *)(a + 236) = 0;
+        *(u32 *)(a + 240) = 0;
+        *(u32 *)(a + 244) = 0;
+        a += 20;
+    }
+    return 0;
 }
 
 /* 0x4398: wrap a raw frame (src/len) into a sceNetIfhandle packet and hand it to
