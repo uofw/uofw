@@ -199,6 +199,15 @@ s32 wlanHwReinit(void *hwDev);
  */
 s32 wlanHwChipDetect(void *hwDev);
 
+/*
+ * Forward declarations for the "SceWlanMac" worker-thread (sub_157c) subtree,
+ * reversed bottom-up. Kept non-static (external linkage) while work is in
+ * progress so an as-yet-uncalled body does not trip -Werror=unused-function;
+ * a final DCE pass restores static once the whole subtree is reachable. Bodies
+ * are defined together just before sub_157c.
+ */
+void sub_33dc(WlanContext *ctx, s32 arg);
+
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
 /* ------------------------------------------------------------------------- */
@@ -10538,6 +10547,20 @@ static void *sub_8bf0(WlanContext *ctx)
     }
     return dev;
 }
+/* ------------------------------------------------------------------------- */
+/* "SceWlanMac" worker-thread (sub_157c) subtree, reversed bottom-up (WIP).   */
+/* ------------------------------------------------------------------------- */
+
+/* 0x33dc: notify the context's secondary event callback (ctx+0x1F4) with the
+ * caller-supplied argument, if one is registered (UID > 0). */
+__attribute__((noipa)) void sub_33dc(WlanContext *ctx, s32 arg)
+{
+    SceUID cb = *(SceUID *)((u8 *)ctx + 0x1F4);
+
+    if (cb > 0)
+        sceKernelNotifyCallback(cb, arg);
+}
+
 /* 0x157c: "SceWlanMac" command/worker thread entry. */
 __attribute__((noipa)) static s32 sub_157c(SceSize args, void *argp) { (void)args; (void)argp; return 0; }
 /*
