@@ -526,6 +526,7 @@ s32 sub_111f4(void *hwDev, s32 p1, const u8 *src);
 s32 sub_11064(void *hwDev, s32 p1, const u8 *src);
 s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3);
 s32 sub_e298(void *hwDev, s32 p1, s32 p2);
+s32 sub_d578(void *hwDev, const u8 *arg);
 s32 sub_f640(void *hwDev, const u8 *p1);
 s32 sub_f760(void *hwDev, s32 mode, s32 p2);
 s32 sub_10648(void *hwDev, s32 p1);
@@ -8155,6 +8156,63 @@ void sub_b398(void *buf, s32 len)
     }
     sub_b398(b, 12);
     return sub_f228(hwDev, b, 12);
+}
+
+/*
+ * 0xd578: 80-byte command (opcode 43) serialized from the caller's config
+ * structure. Copies a 32-byte block, several scalar fields, a conditional
+ * block selected by the u32 at arg+60, and the eight low bits of the u32 at
+ * arg+80 packed into one flags byte.
+ */
+/* 0xd578 */ __attribute__((noipa)) s32 sub_d578(void *hwDev, const u8 *arg)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 79);
+    b[0] = 43;
+    b[2] = 79;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    memcpy(b + 8, arg + 6, 32);
+    b[40] = (*(const u32 *)(arg + 40) != 0) ? 1 : 2;
+    b[41] = arg[44];
+    b[42] = arg[45];
+    b[43] = arg[48];
+    b[44] = 6;
+    b[45] = 2;
+    b[46] = arg[72];
+    b[47] = arg[73];
+    if (*(const u32 *)(arg + 60) != 0) {
+        b[52] = 3;
+        b[53] = 1;
+        b[54] = arg[64];
+    } else {
+        b[52] = 2;
+        b[53] = 5;
+        b[54] = arg[64];
+        b[55] = arg[65];
+        b[56] = arg[66];
+        b[57] = arg[67];
+        b[58] = arg[68];
+    }
+    b[59] = arg[76];
+    b[60] = arg[77];
+    b[61] = (u8)(*(const u32 *)(arg + 80));
+    sub_b398(b, 80);
+    return sub_f228(hwDev, b, 80);
 }
 
 /*
