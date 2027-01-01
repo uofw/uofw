@@ -300,7 +300,8 @@ typedef struct {
     /* 0x114 */ void *fsQualDst;             /* inferred: full-speed device-qualifier destination */
     /* 0x118 */ void *hsGetDescBuf;          /* inferred: linearised HS GetDescriptor buffer */
     /* 0x11C */ void *fsGetDescBuf;          /* inferred: linearised FS GetDescriptor buffer */
-    /* 0x120 */ void *unk120;                /* points at descState (0x19C) once built, else NULL */
+    /* 0x120 */ void *unk120;                /* GetDescriptor(STRING,0) source: points at
+                                                langIdDesc (0x19C) once built, else NULL */
     /* 0x124 */ void *cfgSecPtr[3];          /* inferred: string-descriptor section pointers */
     /* 0x130 */ s32 unk130;                  /* string-descriptor index; cleared on deactivate */
     /* 0x134 */ struct DeviceRequest setup;   /* the EP0 control setup packet currently being served
@@ -318,7 +319,8 @@ typedef struct {
     /* 0x190 */ s32 unk190;                  /* set to 1 at module start */
     /* 0x194 */ s32 chargingEnabled;         /* charging flag from sceUsbActivateWithCharging */
     /* 0x198 */ SceUID notifyCbId;           /* state-change callback UID, -1 when none */
-    /* 0x19C */ s32 descState;               /* inferred: descriptor-table state; unk120 points here */
+    /* 0x19C */ u32 langIdDesc;              /* USB String Descriptor Zero (LANGID list); unk120
+                                                points here. Initialised in .data, see g_ctrl. */
     u8  reserved_1a0[0x1DC - 0x1a0];
     /* 0x1DC */ SceSysEventHandler sysEvent;  /* registered by sub_7564 on suspend power-up (0x1DC..0x21C) */
     /* 0x21C */ UsbAccessoryBackend accNoPower;   /* GPIO host-power back-end */
@@ -363,6 +365,19 @@ static int  sub_2cdc(int size, void *args);
 
 static UsbBusCtrl g_ctrl = {
     .gpsDebugName = "USBGpsDebug_Driver",
+    /* Initial USB state, present in the retail .data image of the control block.
+       sceUsbGetState returns unkE8|unkEC|unkF0 = 0x111 before the first state
+       change (retail g_ctrl+0xE8/+0xEC/+0xF0), and sub_3304 reads the connection
+       state from unkE4 (+0xE4). Without these the module reports state 0. */
+    .unkE4 = 0x20,
+    .unkE8 = 0x100,
+    .unkEC = 0x10,
+    .unkF0 = 0x1,
+    /* USB String Descriptor Zero (retail g_ctrl+0x19C): bLength 4, bDescriptorType
+       STRING (3), wLANGID 0x0409 (English - United States). Returned for
+       GetDescriptor(STRING, index 0) through unk120. Little-endian u32 0x04090304
+       == bytes 04 03 09 04. */
+    .langIdDesc = 0x04090304,
     /* The bus controller's own start/stop routines (retail .data function
        pointers at g_ctrl+0x188/+0x18C), dispatched by sceUsbStart/sceUsbStop. */
     .busStartFunc = sub_2c08,
@@ -400,6 +415,13 @@ typedef char usbbus_ctrl_layout_check[
      __builtin_offsetof(UsbBusCtrl, accPwrPending)  == 0x6B8 &&
      __builtin_offsetof(UsbBusCtrl, gpsDebugFlag) == 0x6BC &&
      sizeof(UsbBusCtrl)                           == 0x6C4) ? 1 : -1];
+
+/* The retail module exports one variable, NID 0x0F28C4EF, under the otherwise
+   empty library sceUsbSer (see exports.exp). In the retail image its export
+   entry resolves to an address inside sceUsbRestart and nothing imports it: it
+   is a leftover library marker carrying no data. It is reproduced here only so
+   usb.prx presents the same export table as retail. */
+s32 sceUsbSer_0F28C4EF;
 
 /* Empty reserved hook invoked at module start (retail: returns 0, no side effects).
    noipa keeps the (otherwise side-effect-free) call from being optimised away so the
@@ -2078,7 +2100,7 @@ extern s32 sceSysregUsbClkEnable(s32 clk);
 extern s32 sceSysregUsbClkDisable(s32 clk);
 extern s32 sceSysreg_driver_9275DD37(void);   /* inferred: sceSysregUsbDplusOpen */
 extern s32 sceSysreg_driver_1561BCD2(void);   /* inferred: sceSysregUsbDplusPullUp */
-extern s32 sceSysregUsbhostBusClockDisable(void);
+extern s32 sceSysreg_driver_87B61303(void);
 extern s32 sceSysreg_driver_6F3B6D7D(void);
 extern s32 sceSysregUsbGetConnectStatus(void);
 extern s32 _sceSysconGetUsbPowerType(void);
@@ -2974,7 +2996,7 @@ static s32 sub_0bc0(s32 pid, s32 *scratch)
     }
 
     if (g_ctrl.unk130 != 0 || g_ctrl.serialTmp != NULL)
-        g_ctrl.unk120 = &g_ctrl.descState;
+        g_ctrl.unk120 = &g_ctrl.langIdDesc;
     else
         g_ctrl.unk120 = NULL;
     sceKernelDcacheWritebackRange(g_ctrl.devDescBuf, allocSize);
@@ -3677,7 +3699,9 @@ static void sub_57fc(s32 enable)
             HW(0xBC1000C4) |= 1;
         sceSysreg_driver_6F3B6D7D();
     } else {
-        sceSysregUsbhostBusClockDisable();
+        /* Pair of sceSysreg_driver_6F3B6D7D on the enable path; retail imports
+           0x87B61303 here, not sceSysregUsbhostBusClockDisable (0x4479C9BD). */
+        sceSysreg_driver_87B61303();
         if ((sceSysregGetTachyonVersion() & 0xFFE00000) == 0x800000
             && (u32)(minor - 50) >= 14)
             HW(0xBC1000C4) &= ~1u;
