@@ -545,6 +545,9 @@ int lfatfsInit(SceSize argc, const void *argp)
     if (lfatfsRegisterLflash(bootArg) < 0)
         return 1;
 
+    /* Sony bug: retail module_start (0x09ec) tests this with `bltz` (< 0), but
+       lfatfsInitFs returns 1 on every failure and never a negative value, so the
+       cleanup branch is dead in retail too. Reproduced byte-faithfully. */
     if (lfatfsInitFs(2, (char **)argv) < 0) {
         lfatfsUnregisterLflash();
         return 1;
@@ -5466,7 +5469,8 @@ static int lflashReadSpare(LflashDev *dev, u32 pageBase, u8 *spareDst, u32 scram
  * spare areas. Blocks are accepted when their spare marks them valid, used and
  * owning an in-range logical block. A block that fails ECC, is out of range or
  * is a stale duplicate is erased (recycled to the free list); when two blocks
- * claim the same logical block the newer generation wins. Always succeeds.
+ * claim the same logical block the newer generation wins. Returns 0 -- but see
+ * the Sony bug in the body: a failed LPT allocation is not propagated.
  */
 static int lflashZoneScan(LflashDev *dev, u32 zoneIndex, LflashZone *zone)
 {
@@ -5475,6 +5479,9 @@ static int lflashZoneScan(LflashDev *dev, u32 zoneIndex, LflashZone *zone)
     u32 ppb = dev->pagesPerBlock;
     u32 phys;
 
+    /* Sony bug: retail (0x9958) ignores lflashZoneInit's return, so a failed LPT
+       allocation (0x80270001, which leaves zone->lpt NULL) is not caught and the
+       loop below dereferences zone->lpt. Reproduced byte-faithfully. */
     lflashZoneInit(dev, zone, zoneIndex);
 
     for (phys = zone->physBlockStart; phys < zone->physBlockEnd; phys++) {
@@ -5859,6 +5866,8 @@ wholeDevice:
     h0->unk04 = 0;
     h0->baseSector = 0;
     h0->unk00 = (u32)dev;
+    /* retail-exact: this whole-device fallback stores unk30 - 1, whereas
+       lflashOpenWorker (0xa038) stores unk30 (see the Sony bug note there). */
     h0->sectorCount = dev->unk30 - 1;
     h0->scramble0 = 0;
     h0->scramble1 = 0;
@@ -6019,6 +6028,9 @@ static int lflashOpenWorker(SceIoIob *iob, const char *path, int flags, SceMode 
         h->baseSector = 0;
         dev->unk00 = f | 8;
         h->unk00 = (u32)dev;
+        /* Sony bug: retail's two whole-device paths disagree -- this one
+           (openWorker @0xa038) stores unk30, while lflashBindHandles (0xa758)
+           stores unk30 - 1. Both reproduced byte-faithfully. */
         h->sectorCount = dev->unk30;
         h->scramble1 = 0;
         h->scramble0 = 0;
@@ -6247,6 +6259,9 @@ static int lflashFlush(LflashDev *dev)
 
     for (;;) {
         block = lflashFreeListPop(dev, zone);
+        /* Sony bug: lflashFreeListPop returns 1 (not 0xffff) on an empty free
+           list, so this guard is dead in retail (0x9554) too and an exhausted
+           zone is mishandled as in retail. Reproduced byte-faithfully. */
         if (block == 0xffff)
             return 0x80270001;
 
@@ -6370,6 +6385,9 @@ static int lflashWriteBlock(LflashDev *dev, u32 physBlock, u32 logicalBlock)
  * 0x8778 : read from an open lflash handle. The request must be whole pages and
  * stay inside the handle's sector range; the cache is flushed first, then each
  * page is translated and fetched. The IOB position advances by the byte count.
+ * The range test (ceil(end/512) >= sectorCount) is retail-exact: it rejects an
+ * access ending on the final sector, exactly as retail -- not an off-by-one to
+ * "fix" here. The same test guards the write and lseek paths below.
  */
 static SceSSize lflashDrvRead(SceIoIob *iob, void *data, SceSize size)
 {
@@ -6506,7 +6524,8 @@ static int lflashCacheWritePage(LflashDev *dev, u32 sector, const void *data)
  * 0x8944 : write to an open lflash handle. Like the read path the request must
  * stay inside the handle's sector range, but writes pass through the write-back
  * cache and no flush is forced up front. The IOB position advances by the byte
- * count; the number of whole pages written is returned.
+ * count; the number of whole pages written is returned. The range test is
+ * retail-exact (see lflashDrvRead @0x8778).
  */
 static SceSSize lflashDrvWrite(SceIoIob *iob, const void *data, SceSize size)
 {
@@ -6553,7 +6572,8 @@ static SceSSize lflashDrvWrite(SceIoIob *iob, const void *data, SceSize size)
 /*
  * 0x8af4 : seek within an open lflash handle. Only SEEK_SET and SEEK_CUR are
  * supported; the resulting position must stay inside the handle's sector range
- * (rounded up to whole 512-byte sectors). The position lives in the IOB.
+ * (rounded up to whole 512-byte sectors). The position lives in the IOB. The
+ * range test is retail-exact (see lflashDrvRead @0x8778).
  */
 static SceOff lflashDrvLseek(SceIoIob *iob, SceOff offset, int whence)
 {
