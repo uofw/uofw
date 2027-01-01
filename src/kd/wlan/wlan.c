@@ -8118,6 +8118,45 @@ void sub_b398(void *buf, s32 len)
     return sub_f228(hwDev, b, 12);
 }
 
+/*
+ * 0xf760: 12-byte command (opcode 32). The mode selects a single-bit code from
+ * {1,2,4,8}; modes >= 4 use 4. Only codes with bit0/bit1 set (modes 0 and 1)
+ * carry a body: byte 8 = the code and bytes 10..11 = the 16-bit argument p2.
+ */
+/* 0xf760 */ __attribute__((noipa)) s32 sub_f760(void *hwDev, s32 mode, s32 p2)
+{
+    const u16 codeBits[4] = { 1, 2, 4, 8 };
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+    u16 v = (mode < 4) ? codeBits[mode] : 4;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 12);
+    b[0] = 32;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[9] = (u8)(v >> 8);
+    if ((v & 0xff) & 3) {
+        b[8] = (u8)v;
+        b[11] = (u8)((u32)p2 >> 8);
+        b[10] = (u8)p2;
+    }
+    sub_b398(b, 12);
+    return sub_f228(hwDev, b, 12);
+}
+
 /* 0x13c1c: issue a command synchronously / build command buffer. */
 __attribute__((noipa)) static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg)
 {
