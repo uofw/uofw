@@ -195,6 +195,11 @@ static u32 g_wlanSwitchMsg[8];
  * queued). Parked at ctx+0x1E0 by sub_3448 and posted by sub_402c. */
 static u32 g_wlanAlarmMsg[9];
 
+/* Mailbox message packet for the device stop / reset request (retail .data
+ * 0xE0): word[2] carries the 0x8000000E command, word[5] the caller argument,
+ * word[6] the state (3 = pending, low bit marks it already queued). */
+static u32 g_wlanResetMsg[8];
+
 /*
  * Forward declaration for the device re-initialisation / power sequence
  * (reverse-engineering in progress). It becomes an internal static once its body
@@ -244,6 +249,8 @@ s32  sub_40b0(void *ctx);
 s32  sub_91a8(void *hwDev);
 SceUInt sub_402c(void *common);
 void sub_3448(void *common);
+s32  sub_4d80(void *arg);
+s32  sub_4e9c(void **pp);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -11248,6 +11255,59 @@ static void sub_29dc(s32 enable, void *argp)
  * marks it queued and posts it to the worker mailbox, then wakes the worker
  * thread. Returns 0 so the alarm does not repeat.
  */
+/*
+ * 0x4d80: request a device stop / reset. Under interrupts-off it raises the
+ * 0x2000 flag in the context. When the 0x4000 flag was already set it only
+ * re-prioritises the worker thread; otherwise it terminates the chip-init
+ * thread (ctx+0x16C). It then boosts the worker (ctx+0x168) and the device's
+ * own thread (hwDev+240) to priority 16 and posts the stop message (command
+ * 0x8000000E, argument "arg") to the driver mailbox.
+ */
+__attribute__((noipa)) s32 sub_4d80(void *arg)
+{
+    u8 *ctx = (u8 *)g_wlanCtx;
+    u8 *hw = *(u8 **)(ctx + 388);
+    s32 intr;
+    u32 flags;
+
+    intr = sceKernelCpuSuspendIntr();
+    flags = *(u32 *)ctx;
+    *(u32 *)ctx = flags | 0x2000;
+    if ((flags | 0x2000) & 0x4000) {
+        if (*(s32 *)(ctx + 364) > 0)
+            sceKernelChangeThreadPriority(*(SceUID *)(ctx + 360), 16);
+    } else {
+        if (*(s32 *)(ctx + 364) > 0)
+            sceKernelTerminateThread(*(SceUID *)(ctx + 364));
+    }
+    sceKernelCpuResumeIntr(intr);
+
+    if (*(s32 *)(ctx + 360) > 0)
+        sceKernelChangeThreadPriority(*(SceUID *)(ctx + 360), 16);
+    if (*(s32 *)(hw + 240) > 0)
+        sceKernelChangeThreadPriority(*(SceUID *)(hw + 240), 16);
+
+    intr = sceKernelCpuSuspendIntr();
+    if ((g_wlanResetMsg[6] & 1) == 0) {
+        g_wlanResetMsg[2] = 0x8000000E;
+        g_wlanResetMsg[6] = 3;
+        g_wlanResetMsg[5] = (u32)arg;
+        sceKernelSendMbx(*(SceUID *)(ctx + 372), g_wlanResetMsg);
+    }
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
+/*
+ * 0x4e9c: thin adapter invoked as a callback; forwards the dereferenced
+ * argument slot to sub_4d80.
+ */
+__attribute__((noipa)) s32 sub_4e9c(void **pp)
+{
+    sub_4d80(pp[0]);
+    return 0;
+}
+
 /*
  * 0x3448: arm the 200 ms maintenance alarm. On first call (ctx+0x1DC still
  * zero) it clears the alarm message packet, registers sub_402c via
