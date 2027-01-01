@@ -6590,6 +6590,41 @@ __attribute__((noipa)) static s32 sub_3db0(s32 chan)
 }
 
 /*
+ * 0x3cd8: classify a rate/length value against a fixed table of six, returning
+ * the matching index, clamped to 5 (which also covers "not found").
+ */
+/* 0x3cd8 */ __attribute__((noipa)) s32 sub_3cd8(const u16 *p)
+{
+    static const u16 tbl[6] = { 16, 32, 48, 49, 50, 64 };
+    u16 v = *p;
+    s32 i;
+
+    for (i = 0; i < 6; i++) {
+        if (tbl[i] == v)
+            break;
+    }
+    return i < 5 ? i : 5;
+}
+
+/*
+ * 0x3d10: look up a channel number from the per-regulatory-domain channel
+ * table (six rows of fourteen), indexed by domain and position.
+ */
+/* 0x3d10 */ __attribute__((noipa)) u8 sub_3d10(s32 domain, s32 pos)
+{
+    static const u8 tbl[6][14] = {
+        {  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11,  0,  0,  0 },
+        {  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11,  0,  0,  0 },
+        {  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13,  0 },
+        { 10, 11,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0 },
+        { 10, 11, 12, 13,  0,  0,  0,  0,  0,  0,  0,  0,  0,  0 },
+        {  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14 },
+    };
+
+    return tbl[domain][pos];
+}
+
+/*
  * 0x12e24: parse a scan-result event payload into fixed 152-byte descriptors.
  *
  * "src" points at the first packed record, "field" bounds the total payload,
