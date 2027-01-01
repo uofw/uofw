@@ -10582,6 +10582,27 @@ __attribute__((noipa)) s32 sub_8b18(void *p)
     return *(u32 *)p != 0;
 }
 
+/* 0x8a18: append a node to a singly-linked FIFO under an interrupt lock. The
+ * list head is at list+0, the tail at list+4 and each node's link at node+8.
+ * An empty list (tail == NULL) also gets its head set. Always returns 0. */
+__attribute__((noipa)) s32 sub_8a18(void *list, void *node)
+{
+    u8 *l = (u8 *)list;
+    s32 intr = sceKernelCpuSuspendIntr();
+
+    *(void **)((u8 *)node + 8) = NULL;
+    {
+        void *tail = *(void **)(l + 4);
+        if (tail != NULL)
+            *(void **)((u8 *)tail + 8) = node;
+        else
+            *(void **)(l + 0) = node;
+    }
+    *(void **)(l + 4) = node;
+    sceKernelCpuResumeIntr(intr);
+    return 0;
+}
+
 /* 0x157c: "SceWlanMac" command/worker thread entry. */
 __attribute__((noipa)) static s32 sub_157c(SceSize args, void *argp) { (void)args; (void)argp; return 0; }
 /*
