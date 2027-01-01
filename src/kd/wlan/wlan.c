@@ -489,6 +489,17 @@ static s32 sub_8bd4(void *ctx);
 static s32 sub_be4(void *iface, s32 cmd, void *arg, void *arg4);
 
 /*
+ * HW command-buffer builder subtree: the callees of sub_13c1c (retail
+ * 0xd214..0x11830) plus the ring helpers 0x35e8/0x3644/0x8b70.  Reversed
+ * bottom-up; see wlan-re-refs/DECODE-13c1c.md.  Kept non-static while WIP so
+ * unused leaves do not trip -Werror=unused-function before their callers land;
+ * a final commit restores static once sub_13c1c references them all.
+ */
+void *sub_8b70(void *ctx, SceSize size);
+s32 sub_35e8(void *arg);
+void sub_3644(void *arg);
+
+/*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
  *
  * Requires a device context whose chip is powered on (hwDev[0] bit0), whose
@@ -6933,6 +6944,50 @@ void sub_b398(void *buf, s32 len)
     }
     if (rem != 0)
         *p = __builtin_bswap32(*p) << ((4 - rem) << 3);
+}
+
+/* ---- HW command-buffer builder subtree (WIP, see DECODE-13c1c.md) ---- */
+
+/* 0x35e8: count ring entries at *(arg+0x140) whose first word is zero. */
+/* 0x35e8 */ __attribute__((noipa)) s32 sub_35e8(void *arg)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    void **head = *(void ***)((u8 *)arg + 0x140);
+    s32 count = (*(u32 *)head == 0);
+    void **node = (void **)head[1];
+
+    while (node != head) {
+        count += (*(u32 *)node == 0);
+        node = (void **)node[1];
+    }
+    sceKernelCpuResumeIntr(intr);
+    return count;
+}
+
+/* 0x3644: clear the first word of every ring entry at *(arg+0x140). */
+/* 0x3644 */ __attribute__((noipa)) void sub_3644(void *arg)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    void **head = *(void ***)((u8 *)arg + 0x140);
+    void **node;
+
+    if (*(u32 *)head != 0)
+        *(u32 *)head = 0;
+    for (node = (void **)head[1]; node != head; node = (void **)node[1]) {
+        if (*(u32 *)node != 0)
+            *(u32 *)node = 0;
+    }
+    sceKernelCpuResumeIntr(intr);
+}
+
+/* 0x8b70: allocate a packet buffer from the context VPL (NULL on failure). */
+/* 0x8b70 */ __attribute__((noipa)) void *sub_8b70(void *ctx, SceSize size)
+{
+    void *buf = NULL;
+
+    if (sceKernelAllocateVpl(*(SceUID *)((u8 *)ctx + 0x17C), size, &buf, NULL) < 0)
+        return NULL;
+    return buf;
 }
 
 /* 0x13c1c: issue a command synchronously / build command buffer. */
