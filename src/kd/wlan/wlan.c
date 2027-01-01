@@ -8157,6 +8157,49 @@ void sub_b398(void *buf, s32 len)
     return sub_f228(hwDev, b, 12);
 }
 
+/*
+ * 0x10648: 20-byte command (opcode 34). Selects the p1-th 10-byte record from a
+ * fixed 5-entry template and copies it into the command body: the record's
+ * first halfword becomes bytes 8..9 and its remaining eight bytes become bytes
+ * 12..19 (bytes 10..11 stay clear).
+ */
+/* 0x10648 */ __attribute__((noipa)) s32 sub_10648(void *hwDev, s32 p1)
+{
+    const u8 tpl[50] = {
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 2, 0, 0, 0, 0, 0, 0, 0,
+        1, 0, 3, 0, 0, 0, 0, 0, 0, 0,
+    };
+    const u8 *rec = tpl + p1 * 10;
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 20);
+    b[0] = 34;
+    b[2] = 20;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[4] = (u8)seq;
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[8] = rec[0];
+    b[9] = rec[1];
+    memcpy(b + 12, rec + 2, 8);
+    sub_b398(b, 20);
+    return sub_f228(hwDev, b, 20);
+}
+
 /* 0x13c1c: issue a command synchronously / build command buffer. */
 __attribute__((noipa)) static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg)
 {
