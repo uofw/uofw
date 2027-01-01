@@ -259,6 +259,7 @@ s32  sub_4f7c(void *ctx, void *req);
 s32  sub_9430(void *hwDev);
 s32  sub_49d8(void *ctx, s32 mode);
 s32  sub_2b9c(void *ctx, u32 cmd);
+void sub_77b8(void *dst, const void *src, u32 size);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10622,6 +10623,71 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/*
+ * 0x77b8: build a public 152-byte BSS/capability descriptor ("dst") from the
+ * driver's internal connection record ("src"). Copies the fixed header block,
+ * clamps the channel to 32, unpacks the low eight capability bits into the
+ * descriptor status word (dst+48), translates the DS channel (sub_3db0) and
+ * splits the eight supported-rate bytes into a present-flag / value pair each.
+ * The signal metric (dst+44) is always carried over; when "size" exceeds
+ * 0x1FFFF and the WPA (src+80) / RSN (src+86) markers are set, their cipher and
+ * AKM bitmaps are folded into the descriptor's security flag bytes (dst+136..
+ * and dst+142..). Companion builder to the scan parser sub_12e24. */
+__attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
+{
+    u8 *dst = (u8 *)dstp;
+    const u8 *src = (const u8 *)srcp;
+    u32 ch;
+    s32 k;
+
+    *(u32 *)(dst + 4)  = *(const u32 *)(src + 0);
+    *(u16 *)(dst + 8)  = *(const u16 *)(src + 4);
+    *(u32 *)(dst + 12) = *(const u32 *)(src + 8);
+    *(u32 *)(dst + 16) = *(const u32 *)(src + 12);
+    *(u32 *)(dst + 20) = *(const u32 *)(src + 16);
+    *(u32 *)(dst + 24) = *(const u32 *)(src + 20);
+    *(u32 *)(dst + 28) = *(const u32 *)(src + 24);
+    *(u32 *)(dst + 32) = *(const u32 *)(src + 28);
+    *(u32 *)(dst + 36) = *(const u32 *)(src + 32);
+    *(u32 *)(dst + 40) = *(const u32 *)(src + 36);
+
+    ch = (src[7] < 33) ? src[7] : 32;
+    *(u16 *)(dst + 10) = (u16)ch;
+    *(u32 *)(dst + 92) = (*(const u32 *)(src + 40) == 2) ? 0 : 1;
+
+    /* capability: low eight bits of src+62 -> low eight bits of dst+48 */
+    *(u32 *)(dst + 48) = (*(u32 *)(dst + 48) & ~0xFFu)
+                       | ((u32)*(const u16 *)(src + 62) & 0xFF);
+
+    *(u32 *)(dst + 60) = *(const u32 *)(src + 44);
+    dst[50] = src[48];
+    *(u32 *)(dst + 76) = (u32)sub_3db0(src[6]);
+    *(u32 *)(dst + 64) = *(const u16 *)(src + 60);
+
+    for (k = 0; k < 8; k++) {
+        u8 r = src[64 + k];
+        dst[96 + 2 * k] = (r & 0x80) ? 0 : 1;
+        dst[97 + 2 * k] = r & 0x7F;
+    }
+
+    *(s32 *)(dst + 44) = *(const s16 *)(src + 72);
+
+    if (size > 0x1FFFF) {
+        if (src[80] == 1) {
+            dst[136] = 1;
+            dst[137] |= src[81] & 0x8F;
+            dst[138] |= src[82] & 0x8C;
+            dst[139] |= src[83] & 0x83;
+        }
+        if (src[86] == 1) {
+            dst[142] = 1;
+            dst[143] |= src[87] & 0x8F;
+            dst[144] |= src[88] & 0x8C;
+            dst[145] |= src[89] & 0x83;
+        }
+    }
 }
 
 /* 0x1284: chip power-up/init sequence (GIANT, ~1494 insns). Reversed last;
