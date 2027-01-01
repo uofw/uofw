@@ -525,6 +525,7 @@ s32 sub_104fc(void *hwDev, s32 p1, s32 p2, s32 len, const u8 *src);
 s32 sub_111f4(void *hwDev, s32 p1, const u8 *src);
 s32 sub_11064(void *hwDev, s32 p1, const u8 *src);
 s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3);
+s32 sub_e298(void *hwDev, s32 p1, s32 p2);
 
 /*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
@@ -8014,6 +8015,59 @@ void sub_b398(void *buf, s32 len)
     }
     sub_b398(b, 12);
     return sub_f228(hwDev, b, 12);
+}
+
+/*
+ * 0xe298: 12-byte command (opcode 33) with driver-state bookkeeping. The p1
+ * selector sets the command byte and updates chip/device state, then the
+ * 0xFFFFF9FF event-flag bits are cleared. Byte 10 reflects p2 == 1. Returns a
+ * negative transmit error, else 1 for the p1==3 reset and 0 otherwise.
+ */
+/* 0xe298 */ __attribute__((noipa)) s32 sub_e298(void *hwDev, s32 p1, s32 p2)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+    s32 seed = 0;
+    s32 r;
+
+    memset(b, 0, 12);
+    b[0] = 33;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    if (p1 == 2) {
+        b[8] = 49;
+        b[9] = 0;
+        *(u32 *)((u8 *)chip + 48) = 0;
+        *(u32 *)((u8 *)hwDev + 1512) = 0;
+    } else if (p1 == 1) {
+        b[8] = 48;
+        b[9] = 0;
+        *(u32 *)((u8 *)chip + 48) = 33;
+        *(u32 *)((u8 *)hwDev + 1512) = 0;
+    } else if (p1 == 3) {
+        b[8] = 52;
+        b[9] = 0;
+        *(u32 *)((u8 *)chip + 48) = 1;
+        seed = 1;
+    }
+    sceKernelClearEventFlag(*(SceUID *)((u8 *)chip + 56), 0xFFFFF9FF);
+    b[10] = (p2 == 1) ? 1 : 0;
+    b[11] = 0;
+    sub_b398(b, 12);
+    r = sub_f228(hwDev, b, 12);
+    return (r < 0) ? r : seed;
 }
 
 /* 0x13c1c: issue a command synchronously / build command buffer. */
