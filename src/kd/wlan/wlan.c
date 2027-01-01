@@ -215,6 +215,8 @@ void *sub_8ac0(void *list);
 void sub_ae0c(void *dev);
 void sub_adb8(void);
 s32  sub_aec8(void);
+void sub_2afc(void *ctx);
+s32  sub_4548(void);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10578,6 +10580,28 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/* 0x2afc: drain both of the context's buffer lists (ctx+436 and ctx+444). Each
+ * node is popped (sub_8ac0, itself interrupt-locked), then under a second
+ * interrupt lock recorded at ctx+320 and its first word cleared. */
+__attribute__((noipa)) void sub_2afc(void *ctx)
+{
+    u8 *c = (u8 *)ctx;
+    void *n;
+
+    while ((n = sub_8ac0(c + 436)) != NULL) {
+        s32 intr = sceKernelCpuSuspendIntr();
+        *(void **)(c + 320) = n;
+        sceKernelCpuResumeIntr(intr);
+        *(u32 *)n = 0;
+    }
+    while ((n = sub_8ac0(c + 444)) != NULL) {
+        s32 intr = sceKernelCpuSuspendIntr();
+        *(void **)(c + 320) = n;
+        sceKernelCpuResumeIntr(intr);
+        *(u32 *)n = 0;
+    }
 }
 
 /* 0x8b18: non-zero test of the first word of an object (returns 0 or 1). */
