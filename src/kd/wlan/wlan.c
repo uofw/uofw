@@ -208,6 +208,9 @@ s32 wlanHwChipDetect(void *hwDev);
  */
 void sub_33dc(WlanContext *ctx, s32 arg);
 s32  sub_3514(s16 x);
+s32  sub_8b18(void *p);
+s32  sub_8a18(void *list, void *node);
+s32  sub_aec8(void);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10571,6 +10574,12 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/* 0x8b18: non-zero test of the first word of an object (returns 0 or 1). */
+__attribute__((noipa)) s32 sub_8b18(void *p)
+{
+    return *(u32 *)p != 0;
 }
 
 /* 0x157c: "SceWlanMac" command/worker thread entry. */
