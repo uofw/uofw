@@ -180,6 +180,11 @@ static s32 g_wlanReqArg0, g_wlanReqArg1, g_wlanReqArg2, g_wlanReqArg3;
 /* Rolling notification counter (retail .data 0x130); wraps 0xFF -> 0. */
 static u8 g_wlanNotifyCounter;
 
+/* Retail .data 0x4C: option byte latched into the controller-enable command
+ * (516) when the switch is turned on. Never written inside this module (set by
+ * another component), so it reads as 0 on a stock firmware. */
+static u8 g_wlanHwInitFlag;
+
 /* 802.11b supported-rate template (retail .data 0x18C50), in 500 kbit/s units
  * (1, 2, 5.5, 11, 22 Mbit/s); indexed when patching a scan entry's rate byte. */
 static const u32 g_wlanRateTemplate[6] = { 0, 2, 4, 0x0B, 0x16, 0x2C };
@@ -252,6 +257,7 @@ s32  sub_4d80(void *arg);
 s32  sub_4e9c(void **pp);
 s32  sub_4f7c(void *ctx, void *req);
 s32  sub_9430(void *hwDev);
+s32  sub_49d8(void *ctx, s32 mode);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -11313,6 +11319,129 @@ __attribute__((noipa)) s32 sub_4e9c(void **pp)
  * at req+156 is 4 or 8, else error 0x8041D05. Any other selector is error
  * 0x8041D04. Always finishes with sub_8bd4 and returns the dispatch/error code.
  */
+/*
+ * 0x49d8: apply the physical WLAN switch position to the controller. mode != 0
+ * is an "on" request, mode 0 an "off" request; the switch state is cached in
+ * ctx->switchState (0x1D0) and the worker is notified through the switch
+ * mailbox message (g_wlanSwitchMsg).
+ *
+ * Any pending re-scan alarm (ctx+0x1C8) is cancelled first. Turning on: if the
+ * switch is physically off, post an "off" event (0x80000007) and clear the
+ * pending bit; otherwise, when the chip still reports power, push the enable
+ * command (516, carrying g_wlanHwInitFlag) and the start command (8), drop the
+ * GPIO power line unless the powered bit 0x80 is set, and on any failure post
+ * an "on" event (0x80000006); then clear the busy/pending flags and run
+ * sub_33dc. Turning off: if the switch is off, power the rail and LED down and
+ * post 0x80000007; otherwise reset the 16-bit register path -- or power the
+ * controller fully down (sub_9430) when game-mode bit 0x4000 is set -- power
+ * the rail and LED down and post 0x80000006. Always returns 0.
+ */
+__attribute__((noipa)) s32 sub_49d8(void *ctxp, s32 mode)
+{
+    WlanContext *ctx = (WlanContext *)ctxp;
+    void *hwDev;
+    u8   buf[68];
+    s32  intr;
+    s32  st;
+
+    if (*(SceUID *)((u8 *)ctx + 0x1C8) != 0) {
+        sceKernelCancelAlarm(*(SceUID *)((u8 *)ctx + 0x1C8));
+        *(SceUID *)((u8 *)ctx + 0x1C8) = 0;
+    }
+    hwDev = ctx->hwDev;
+
+    if (mode != 0) {
+        memset(buf, 0, sizeof buf);
+        if (sceSysconGetWlanSwitch() == 0) {
+            ctx->switchState = 0;
+            intr = sceKernelCpuSuspendIntr();
+            g_wlanSwitchMsg[2] = 0x80000007;
+            if ((g_wlanSwitchMsg[6] & 1) == 0) {
+                g_wlanSwitchMsg[6] = 3;
+                sceKernelSendMbx(ctx->mbx, g_wlanSwitchMsg);
+            }
+            sceKernelCpuResumeIntr(intr);
+            ctx->flags &= ~0x4000u;
+            return 0;
+        }
+        ctx->switchState = 1;
+        if (sceSysconGetWlanPowerStatus() != 0) {
+            wlanHwMsifClockGate(hwDev, 1);
+            *(u32 *)(buf + 0)  = 0;
+            *(u32 *)(buf + 4)  = (g_wlanHwInitFlag != 0);
+            *(u32 *)(buf + 64) = 0;
+            wlanHwDispatch(hwDev, 516, buf);
+            st = wlanHwDispatch(hwDev, 8, NULL);
+            if (st == 0)
+                ctx->flags &= ~0x8u;
+            if ((ctx->flags & 0x80) == 0)
+                wlanGpioPowerDown(hwDev, 0);
+        } else {
+            st = -1;
+        }
+        if (st < 0) {
+            intr = sceKernelCpuSuspendIntr();
+            g_wlanSwitchMsg[2] = 0x80000006;
+            if ((g_wlanSwitchMsg[6] & 1) == 0) {
+                g_wlanSwitchMsg[6] = 3;
+                sceKernelSendMbx(ctx->mbx, g_wlanSwitchMsg);
+            }
+            sceKernelCpuResumeIntr(intr);
+        }
+        if (ctx->flags & 0x80) {
+            scePower_driver_8C6BEFD9();
+            ctx->flags &= ~0x80u;
+        }
+        ctx->flags &= ~0x8u;
+        sub_33dc(ctx, 0);
+        ctx->flags &= ~0x4000u;
+        return 0;
+    }
+
+    /* mode == 0: turn the controller off */
+    if (sceSysconGetWlanSwitch() == 0) {
+        ctx->switchState = 0;
+        if (ctx->flags & 0x80) {
+            scePower_driver_8C6BEFD9();
+            sceLed_driver_EA24BE03(1, 0, 0);
+            ctx->flags &= ~0x80u;
+        }
+        intr = sceKernelCpuSuspendIntr();
+        g_wlanSwitchMsg[2] = 0x80000007;
+        if ((g_wlanSwitchMsg[6] & 1) == 0) {
+            g_wlanSwitchMsg[6] = 3;
+            sceKernelSendMbx(ctx->mbx, g_wlanSwitchMsg);
+        }
+        sceKernelCpuResumeIntr(intr);
+        ctx->flags &= ~0x4000u;
+        return 0;
+    }
+    ctx->switchState = 1;
+    if (ctx->flags & 0x4000) {
+        if (wlanHwReg16Reset(hwDev) != 0)
+            sub_9430(hwDev);
+        else
+            ctx->flags &= ~0x8u;
+    } else {
+        if (wlanHwReg16Reset(hwDev) == 0)
+            *(u32 *)hwDev |= 1u;
+    }
+    if (ctx->flags & 0x80) {
+        scePower_driver_8C6BEFD9();
+        sceLed_driver_EA24BE03(1, 0, 0);
+        ctx->flags &= ~0x80u;
+    }
+    intr = sceKernelCpuSuspendIntr();
+    g_wlanSwitchMsg[2] = 0x80000006;
+    if ((g_wlanSwitchMsg[6] & 1) == 0) {
+        g_wlanSwitchMsg[6] = 3;
+        sceKernelSendMbx(ctx->mbx, g_wlanSwitchMsg);
+    }
+    sceKernelCpuResumeIntr(intr);
+    ctx->flags &= ~0x4000u;
+    return 0;
+}
+
 /*
  * 0x9430: power the WLAN controller down. Stops the receive thread, then gates
  * the MSIF block (reset asserted, I/O and clocks disabled, clock source 0 and
