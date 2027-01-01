@@ -251,6 +251,7 @@ void sub_3448(void *common);
 s32  sub_4d80(void *arg);
 s32  sub_4e9c(void **pp);
 s32  sub_4f7c(void *ctx, void *req);
+s32  sub_9430(void *hwDev);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -11312,6 +11313,32 @@ __attribute__((noipa)) s32 sub_4e9c(void **pp)
  * at req+156 is 4 or 8, else error 0x8041D05. Any other selector is error
  * 0x8041D04. Always finishes with sub_8bd4 and returns the dispatch/error code.
  */
+/*
+ * 0x9430: power the WLAN controller down. Stops the receive thread, then gates
+ * the MSIF block (reset asserted, I/O and clocks disabled, clock source 0 and
+ * a delay-select of 4, reset released). When the device still holds power
+ * (flags bit0 set) it switches WLAN power off and clears the flag. Returns 0.
+ */
+__attribute__((noipa)) s32 sub_9430(void *hwDev)
+{
+    u8 *d = hwDev;
+
+    wlanHwStopRxThread(hwDev);
+    sceSysregMsifResetEnable(1);
+    sceSysregMsifIoDisable(1);
+    sceSysregMsifClkDisable(1);
+    sceSysregMsifBusClockDisable(1);
+    sceSysregMsifClkSelect(1, 0);
+    sceSysregMsifDelaySelect(1, 4);
+    sceSysregMsifResetDisable(1);
+
+    if (*(u32 *)d & 1) {
+        sceSysconCtrlWlanPower(0);
+        *(u32 *)d &= ~1u;
+    }
+    return 0;
+}
+
 __attribute__((noipa)) s32 sub_4f7c(void *ctxp, void *reqp)
 {
     u8 *ctx = (u8 *)ctxp;
