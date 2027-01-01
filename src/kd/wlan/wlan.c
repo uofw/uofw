@@ -531,6 +531,7 @@ s32 sub_d844(void *hwDev, const u8 *arg);
 s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2);
 s32 sub_ecec(void *hwDev, u32 p1, const u8 *arg);
 s32 sub_f0a0(void *hwDev, u32 p1, s32 p2, s32 p3);
+s32 sub_e9f8(void *hwDev, s32 p1, const u8 *arg);
 s32 sub_f640(void *hwDev, const u8 *p1);
 s32 sub_f760(void *hwDev, s32 mode, s32 p2);
 s32 sub_10648(void *hwDev, s32 p1);
@@ -8176,6 +8177,55 @@ void sub_b398(void *buf, s32 len)
     }
     sub_b398(b, 12);
     return sub_f228(hwDev, b, 12);
+}
+
+/*
+ * 0xe9f8: 60-byte command (opcode 67). With no descriptor it sends the bare
+ * header; otherwise it serializes a 32-byte parameter block plus several
+ * scalar fields from the caller's descriptor. Does not wait on the semaphore.
+ */
+/* 0xe9f8 */ __attribute__((noipa)) s32 sub_e9f8(void *hwDev, s32 p1, const u8 *arg)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    memset(b, 0, 57);
+    b[0] = 67;
+    b[2] = 57;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    if (arg != NULL) {
+        b[8] = (p1 == 1) ? 1 : 0;
+        b[9] = 0;
+        b[10] = (arg[0] == 1) ? 2 : 1;
+        b[11] = (arg[3] != 0) ? 0x80 : 4;
+        b[12] = arg[1];
+        b[13] = arg[2];
+        memcpy(b + 14, arg + 4, 32);
+        b[47] = arg[36];
+        b[48] = arg[37];
+        b[49] = arg[38];
+        b[50] = arg[39];
+        b[51] = arg[40];
+        b[52] = arg[41];
+        b[53] = arg[42];
+        b[54] = arg[43];
+        b[55] = 0xE8;
+        b[56] = 3;
+    }
+    sub_b398(b, 60);
+    return sub_f228(hwDev, b, 60);
 }
 
 /*
