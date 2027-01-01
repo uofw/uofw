@@ -532,6 +532,7 @@ s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2);
 s32 sub_ecec(void *hwDev, u32 p1, const u8 *arg);
 s32 sub_f0a0(void *hwDev, u32 p1, s32 p2, s32 p3);
 s32 sub_e9f8(void *hwDev, s32 p1, const u8 *arg);
+s32 sub_d214(void *hwDev, s32 p1, const u8 *arg);
 s32 sub_f640(void *hwDev, const u8 *p1);
 s32 sub_f760(void *hwDev, s32 mode, s32 p2);
 s32 sub_10648(void *hwDev, s32 p1);
@@ -8212,6 +8213,97 @@ void sub_b398(void *buf, s32 len)
     }
     sub_b398(b, 12);
     return sub_f228(hwDev, b, 12);
+}
+
+/*
+ * 0xd214: 76-byte command (opcode 6) that programs a channel scan. It derives
+ * the regulatory domain from the hardware state, then either serializes the
+ * caller's scan descriptor (expanding a channel bitmap into a channel list via
+ * the per-domain table and clamping three dwell-time fields to 16 bits) or, in
+ * the absence of a descriptor, fills in a default full-domain scan.
+ */
+/* 0xd214 */ __attribute__((noipa)) s32 sub_d214(void *hwDev, s32 p1, const u8 *arg)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    void *dev2 = *(void **)((u8 *)hwDev + 0xFC);
+    u16 tmp = (u16)(*(u16 *)((u8 *)dev2 + 0xB0) >> 8);
+    s32 domain;
+    u32 seq;
+    s32 i;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 72);
+    b[0] = 6;
+    b[2] = 72;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    domain = sub_3cd8(&tmp);
+    if (arg != NULL) {
+        static const u8 t1[3] = { 2, 1, 3 };
+        static const u8 t2[2] = { 0, 1 };
+        u32 mask;
+        u16 c;
+        s32 count;
+
+        b[10] = t1[*(const u32 *)arg];
+        memcpy(b + 11, arg + 4, 38);
+        b[49] = t2[arg[42]];
+        {
+            u32 v = *(const u32 *)(arg + 44);
+            c = (v > 0xffff) ? (u16)0xffff : (u16)v;
+        }
+        b[50] = (u8)c;
+        b[51] = (u8)(c >> 8);
+        mask = *(const u32 *)(arg + 48);
+        count = 0;
+        for (i = 0; i < 14; i++) {
+            if (mask & (1u << i)) {
+                u8 ch = sub_3d10(domain, i);
+                if (ch != 0)
+                    b[52 + count++] = ch;
+            }
+        }
+        {
+            u32 v = *(const u32 *)(arg + 52);
+            c = (v > 0xffff) ? (u16)0xffff : (u16)v;
+        }
+        b[66] = (u8)c;
+        b[67] = (u8)(c >> 8);
+        {
+            u32 v = *(const u32 *)(arg + 56);
+            c = (v > 0xffff) ? (u16)0xffff : (u16)v;
+        }
+        b[68] = (u8)c;
+        b[69] = (u8)(c >> 8);
+    } else {
+        b[10] = 3;
+        memset(b + 11, 0xFF, 6);
+        memset(b + 17, 0, 32);
+        b[49] = 0;
+        b[50] = 20;
+        b[51] = 0;
+        for (i = 0; i < 14; i++)
+            b[52 + i] = sub_3d10(domain, i);
+        b[66] = 12;
+        b[67] = 0;
+        b[68] = 24;
+        b[69] = 0;
+    }
+    b[8] = (p1 != 0) ? 1 : 0;
+    b[9] = 0;
+    sub_b398(b, 72);
+    return sub_f228(hwDev, b, 72);
 }
 
 /*
