@@ -530,6 +530,7 @@ s32 sub_d578(void *hwDev, const u8 *arg);
 s32 sub_d844(void *hwDev, const u8 *arg);
 s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2);
 s32 sub_ecec(void *hwDev, u32 p1, const u8 *arg);
+s32 sub_f0a0(void *hwDev, u32 p1, s32 p2, s32 p3);
 s32 sub_f640(void *hwDev, const u8 *p1);
 s32 sub_f760(void *hwDev, s32 mode, s32 p2);
 s32 sub_10648(void *hwDev, s32 p1);
@@ -8175,6 +8176,54 @@ void sub_b398(void *buf, s32 len)
     }
     sub_b398(b, 12);
     return sub_f228(hwDev, b, 12);
+}
+
+/*
+ * 0xf0a0: 16-byte command (opcode 50). When p1 == 1 it embeds a single WPA
+ * (00:50:f2) cipher suite whose type byte is selected by p2 (1 or 2) and sets
+ * a presence flag from p3; otherwise it sends the bare header.
+ */
+/* 0xf0a0 */ __attribute__((noipa)) s32 sub_f0a0(void *hwDev, u32 p1, s32 p2, s32 p3)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    memset(b, 0, 16);
+    b[0] = 50;
+    b[2] = 16;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[8] = (u8)p1;
+    b[9] = (u8)((p1 & 0xffff) >> 8);
+    if ((p1 & 0xffff) == 1) {
+        if (p2 == 1) {
+            b[10] = 0x00;
+            b[11] = 0x50;
+            b[12] = 0xf2;
+            b[13] = 0x01;
+        } else if (p2 == 2) {
+            b[10] = 0x00;
+            b[11] = 0x50;
+            b[12] = 0xf2;
+            b[13] = 0x02;
+        }
+        b[14] = (p3 != 0) ? 1 : 0;
+        b[15] = 0;
+    }
+    sub_b398(b, 16);
+    sub_f228(hwDev, b, 16);
+    return 0;
 }
 
 /*
