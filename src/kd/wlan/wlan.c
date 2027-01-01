@@ -528,6 +528,7 @@ s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3);
 s32 sub_e298(void *hwDev, s32 p1, s32 p2);
 s32 sub_d578(void *hwDev, const u8 *arg);
 s32 sub_d844(void *hwDev, const u8 *arg);
+s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2);
 s32 sub_f640(void *hwDev, const u8 *p1);
 s32 sub_f760(void *hwDev, s32 mode, s32 p2);
 s32 sub_10648(void *hwDev, s32 p1);
@@ -8173,6 +8174,66 @@ void sub_b398(void *buf, s32 len)
     }
     sub_b398(b, 12);
     return sub_f228(hwDev, b, 12);
+}
+
+/*
+ * 0xfd74: 104-byte command (opcode 44). Serializes the caller's association
+ * descriptor: a 32-byte parameter block, several scalars, the channel index
+ * resolved from the frequency at arg+76, a 6-bit flags byte from arg+48 and a
+ * variable-length list of up to eight rate/flag pairs starting at arg+96.
+ */
+/* 0xfd74 */ __attribute__((noipa)) s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+    s32 i;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 103);
+    b[0] = 44;
+    b[2] = 103;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[92] = (u8)((p2 & 0xffff) >> 8);
+    b[91] = (u8)p2;
+
+    memcpy(b + 8, arg + 4, 4);
+    b[12] = arg[8];
+    b[13] = arg[9];
+    memcpy(b + 14, arg + 12, 32);
+    b[46] = (*(const u32 *)(arg + 92) != 0) ? 1 : 2;
+    b[47] = arg[60];
+    b[48] = arg[61];
+    b[49] = arg[50];
+    b[66] = 3;
+    b[67] = 1;
+    b[68] = (u8)sub_3dc8(*(const u32 *)(arg + 76));
+    b[73] = 6;
+    b[74] = 2;
+    b[75] = arg[64];
+    b[76] = arg[65];
+    b[81] = (u8)(*(const u32 *)(arg + 48) & 0x3f);
+
+    for (i = 0; i < 8; i++) {
+        u8 v = arg[97 + 2 * i];
+        if (v == 0)
+            break;
+        b[83 + i] = (u8)((arg[96 + 2 * i] == 0 ? 0x80 : 0) | v);
+    }
+
+    sub_b398(b, 104);
+    return sub_f228(hwDev, b, 104);
 }
 
 /*
