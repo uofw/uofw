@@ -217,6 +217,9 @@ void sub_adb8(void);
 s32  sub_aec8(void);
 void sub_2afc(void *ctx);
 s32  sub_4548(void);
+void sub_34d4(void *obj);
+void sub_36a8(void *obj);
+void sub_3560(void *obj, void *arg);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10580,6 +10583,20 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/* 0x34d4: cancel the pending alarm recorded at obj+476 (if any) and clear both
+ * the alarm handle (obj+476) and its companion word (obj+480). */
+__attribute__((noipa)) void sub_34d4(void *obj)
+{
+    u8 *o = (u8 *)obj;
+    SceUID alarm = *(SceUID *)(o + 476);
+
+    if (alarm != 0) {
+        sceKernelCancelAlarm(alarm);
+        *(u32 *)(o + 480) = 0;
+        *(u32 *)(o + 476) = 0;
+    }
 }
 
 /* 0x2afc: drain both of the context's buffer lists (ctx+436 and ctx+444). Each
