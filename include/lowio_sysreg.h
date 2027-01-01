@@ -22,7 +22,7 @@ s32 sceSysregAtaBusClockEnable(void);
 s32 sceSysregAtaBusClockDisable(void);
 s32 sceSysregAtaClkEnable(void);
 s32 sceSysregAtaClkDisable(void);
-s32 sceSysregAtaClkSelect(void);
+s32 sceSysregAtaClkSelect(u32 sel);
 s32 sceSysregAtaIoEnable(void);
 s32 sceSysregAtaIoDisable(void);
 s32 sceSysregMsifResetEnable(s32 no);

@@ -243,13 +243,19 @@ s32 sceAtaEnableClkIo(s32 flags)
         sceSysregAtaIoEnable();
         return 0;
     }
-    if (flags & SCE_ATA_CLKIO_BUS_CLOCK) {
-        sceSysregAtaBusClockEnable();
-        if (flags & SCE_ATA_CLKIO_CLOCK) {
-            sceSysregAtaClkEnable();
-            if (flags & SCE_ATA_CLKIO_IO)
-                sceSysregAtaIoEnable();
-        }
+    /*
+     * Retail rejects any selective request that does not at least start at the
+     * bus clock: if SCE_ATA_CLKIO_BUS_CLOCK (0x10) is clear it returns the
+     * unsupported-flags error without touching the clock tree.
+     */
+    if (!(flags & SCE_ATA_CLKIO_BUS_CLOCK))
+        return 0x8021101D;
+
+    sceSysregAtaBusClockEnable();
+    if (flags & SCE_ATA_CLKIO_CLOCK) {
+        sceSysregAtaClkEnable();
+        if (flags & SCE_ATA_CLKIO_IO)
+            sceSysregAtaIoEnable();
     }
     return 0;
 }
@@ -262,13 +268,19 @@ s32 sceAtaDisableClkIo(s32 flags)
         sceSysregAtaBusClockDisable();
         return 0;
     }
-    if (flags & SCE_ATA_CLKIO_IO) {
-        sceSysregAtaIoDisable();
-        if (flags & SCE_ATA_CLKIO_CLOCK) {
-            sceSysregAtaClkDisable();
-            if (flags & SCE_ATA_CLKIO_BUS_CLOCK)
-                sceSysregAtaBusClockDisable();
-        }
+    /*
+     * Mirror image of the enable path: a selective teardown must start at the
+     * I/O block (SCE_ATA_CLKIO_IO, 0x40); if that bit is clear retail returns
+     * the unsupported-flags error and leaves the clocks running.
+     */
+    if (!(flags & SCE_ATA_CLKIO_IO))
+        return 0x8021101D;
+
+    sceSysregAtaIoDisable();
+    if (flags & SCE_ATA_CLKIO_CLOCK) {
+        sceSysregAtaClkDisable();
+        if (flags & SCE_ATA_CLKIO_BUS_CLOCK)
+            sceSysregAtaBusClockDisable();
     }
     return 0;
 }
@@ -328,10 +340,13 @@ s32 sceAtaWaitBusBusy1(void)
     for (i = 0; i < 200; i++) {
         s8 status = (s8)ATA_HW8(ATA_REG_ALT_STATUS);
 
-        if (status >= 0)                            /* BSY clear */
+        if (status >= 0) {                          /* BSY clear */
+            if (status & ATA_STATUS_ERR)            /* ...but ERR latched */
+                return 0x8021100F;
             return 0;
-        if (status & ATA_STATUS_ERR)
-            return status;
+        }
+        if (status & ATA_STATUS_ERR)                /* BSY still set + ERR */
+            return 0x8021100F;
 
         sceKernelDelayThread(g_ataBusyDelay[i / 15]);
     }
@@ -349,10 +364,13 @@ s32 sceAtaWaitBusBusy2(void)
     for (i = 0; i < 200; i++) {
         s8 status = (s8)ATA_HW8(ATA_REG_STATUS);
 
-        if (status >= 0)                            /* BSY clear */
+        if (status >= 0) {                          /* BSY clear */
+            if (status & ATA_STATUS_ERR)            /* ...but ERR latched */
+                return 0x8021100F;
             return 0;
-        if (status & ATA_STATUS_ERR)
-            return status;
+        }
+        if (status & ATA_STATUS_ERR)                /* BSY still set + ERR */
+            return 0x8021100F;
 
         sceKernelDelayThread(g_ataBusyDelay[i / 16]);
     }
@@ -2296,8 +2314,9 @@ static void ataInit(void)
  * 0x0, called once from module_start with @p enable == 1.  The retail code also
  * invokes an internal helper at 0x22c4 whose only effect is to return 0 (so its
  * result never aborts the reset) and passes @p enable to the clock selector in
- * a0; the uofw sceSysregAtaClkSelect prototype takes no argument, so that flag
- * is dropped here.  The drive block (SceAtaDrive at g_ata.drive) is reset with
+ * a0.  sceSysregAtaClkSelect uses that value to pick the ATA clock source, so
+ * the argument must be forwarded; dropping it (the old (void) prototype) fed
+ * the selector a garbage $a0.  The drive block (SceAtaDrive at g_ata.drive) is reset with
  * the byte/word writes the retail routine performs; the fields past stat are
  * still being reverse engineered, so they are addressed by offset.
  */
@@ -2308,7 +2327,7 @@ static s32 ataResetDrive(s32 enable)
     sceSysregAtaResetDisable();
 
     if (enable != 0) {
-        s32 ret = sceSysregAtaClkSelect();
+        s32 ret = sceSysregAtaClkSelect((u32)enable);
         if (ret < 0)
             return ret;
     }
