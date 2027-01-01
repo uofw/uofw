@@ -294,7 +294,6 @@ void sub_3448(void *common);
 s32  sub_4d80(void *arg);
 s32  sub_4e9c(void **pp);
 s32  sub_4f7c(void *ctx, void *req);
-s32  sub_9430(void *hwDev);
 s32  sub_49d8(void *ctx, s32 mode);
 s32  sub_2b9c(void *ctx, u32 cmd);
 s32  sub_73a0(void *dst, const void *src, u32 size);
@@ -3850,7 +3849,8 @@ static u32 g_wlanChipOpStart;       /* module data +0x144: sceKernelGetSystemTim
 static u32 g_gpChipTimeoutUs;       /* module data +0x148: chip op timeout (us), default 5,000,000 */
 /* module data +0x14C: latched once (under the HAL lock) the first time a scan
  * turns up a beacon whose entry flag word (+8) has bit 0 set, so the worker is
- * told "scan has results" (message 0x80000010) exactly one time. */
+ * told "scan has results" (message 0x80000010) exactly one time. Re-armed
+ * (cleared to 0) by the GameMode start/stop handler (commands 769/770). */
 static u32 g_wlanScanResultPosted;
 static u32 g_gpThrottleCount;       /* module data +0x150: GFSR range / modulus  */
 static u32 g_gpThrottleBase;        /* module data +0x154: window length (seconds) */
@@ -4084,7 +4084,7 @@ s32 wlanHwWaitInitReady(void *hwDev)
  * is still powered (flags bit 0), cuts WLAN power at the syscon and clears the
  * power flag. Returns 0.
  */
-s32 wlanHwPowerDown(void *hwDev)
+__attribute__((noipa)) s32 wlanHwPowerDown(void *hwDev)
 {
     wlanHwStopRxThread(hwDev);
     sceSysregMsifResetEnable(1);
@@ -8967,13 +8967,6 @@ void sub_b398(void *buf, s32 len)
 }
 
 /*
- * retail .data +0x14C (vaddr 0x193AC): GameMode engine state word. Cleared
- * when GameMode starts (command 769) and stops (command 770); the value is
- * consumed by the GameMode TX path (not yet reversed).
- */
-static u32 g_wlanGmState14C;
-
-/*
  * retail rodata table used by commands 257/258 to translate the 32-bit
  * selector at arg[0] into a 16-bit channel/rate code (0xFFFF when unknown).
  */
@@ -9208,7 +9201,7 @@ __attribute__((noipa)) static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg)
         *(u32 *)((u8 *)hwDev + 1488) = *(u8 *)((u8 *)ctx + 178);
         *(u32 *)((u8 *)hwDev + 1500) = 0;
         r = sub_e510(hwDev, 0, buf);
-        g_wlanGmState14C = 0;
+        g_wlanScanResultPosted = 0;
         if (r != 0) {
             sub_8bd4(ctx);
             return r;
@@ -9272,7 +9265,7 @@ __attribute__((noipa)) static s32 sub_13c1c(void *hwDev, s32 cmd, void *arg)
         *(u32 *)((u8 *)hwDev + 1488) =
             *(u8 *)((u8 *)(*(void **)((u8 *)hwDev + 252)) + 178);
         *(u32 *)((u8 *)hwDev + 1496) = 0;
-        g_wlanGmState14C = 0;
+        g_wlanScanResultPosted = 0;
         return r;
     case 771:
         if (sceKernelPollEventFlag(*(SceUID *)(cfg + 56), 1024, 1, NULL) != 0)
@@ -10674,7 +10667,7 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
  * 0x45c0: re-apply the retained GameMode host network after the WLAN hardware
  * switch is toggled. When the switch reads off (syscon), the adapter holds no
  * cached MAC (flags bit 0x200 clear), or this is a plain client / an explicit
- * teardown (arg != 0), it powers the interface back down (sub_9430 + sub_3e8).
+ * teardown (arg != 0), it powers the interface back down (wlanHwPowerDown + sub_3e8).
  * Otherwise it rebuilds the 328-byte host descriptor from the saved entry
  * (g_wlanSavedHostEntry), tears down any active state (command 8), re-hosts the
  * BSS (command 7) and reports the new status (command 516), driving the
@@ -10770,7 +10763,7 @@ down:
     if (sceSysconGetWlanSwitch() == 0)
         goto do_3e8;
 reset:
-    sub_9430(dev);
+    wlanHwPowerDown(dev);
 do_3e8:
     sub_3e8(ctx);
     return 0;
@@ -13714,7 +13707,7 @@ alt_dispatch:
     L21a4:
         ctx->flags &= ~0x200u;
         sceLed_driver_EA24BE03(1, 0, 0);
-        sub_9430(hwDev);
+        wlanHwPowerDown(hwDev);
         sub_3e8(ctx);
         ctx->flags &= ~0x20000u;                /* 0x21cc -> 0x2040 */
         goto join2;
@@ -14245,7 +14238,7 @@ __attribute__((noipa)) s32 sub_2b9c(void *ctxp, u32 cmd)
  * an "on" event (0x80000006); then clear the busy/pending flags and run
  * sub_33dc. Turning off: if the switch is off, power the rail and LED down and
  * post 0x80000007; otherwise reset the 16-bit register path -- or power the
- * controller fully down (sub_9430) when game-mode bit 0x4000 is set -- power
+ * controller fully down (wlanHwPowerDown) when game-mode bit 0x4000 is set -- power
  * the rail and LED down and post 0x80000006. Always returns 0.
  */
 __attribute__((noipa)) s32 sub_49d8(void *ctxp, s32 mode)
@@ -14331,7 +14324,7 @@ __attribute__((noipa)) s32 sub_49d8(void *ctxp, s32 mode)
     ctx->switchState = 1;
     if (ctx->flags & 0x4000) {
         if (wlanHwReg16Reset(hwDev) != 0)
-            sub_9430(hwDev);
+            wlanHwPowerDown(hwDev);
         else
             ctx->flags &= ~0x8u;
     } else {
@@ -14351,32 +14344,6 @@ __attribute__((noipa)) s32 sub_49d8(void *ctxp, s32 mode)
     }
     sceKernelCpuResumeIntr(intr);
     ctx->flags &= ~0x4000u;
-    return 0;
-}
-
-/*
- * 0x9430: power the WLAN controller down. Stops the receive thread, then gates
- * the MSIF block (reset asserted, I/O and clocks disabled, clock source 0 and
- * a delay-select of 4, reset released). When the device still holds power
- * (flags bit0 set) it switches WLAN power off and clears the flag. Returns 0.
- */
-__attribute__((noipa)) s32 sub_9430(void *hwDev)
-{
-    u8 *d = hwDev;
-
-    wlanHwStopRxThread(hwDev);
-    sceSysregMsifResetEnable(1);
-    sceSysregMsifIoDisable(1);
-    sceSysregMsifClkDisable(1);
-    sceSysregMsifBusClockDisable(1);
-    sceSysregMsifClkSelect(1, 0);
-    sceSysregMsifDelaySelect(1, 4);
-    sceSysregMsifResetDisable(1);
-
-    if (*(u32 *)d & 1) {
-        sceSysconCtrlWlanPower(0);
-        *(u32 *)d &= ~1u;
-    }
     return 0;
 }
 
