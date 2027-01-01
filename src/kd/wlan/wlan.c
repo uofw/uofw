@@ -10599,6 +10599,22 @@ __attribute__((noipa)) void sub_34d4(void *obj)
     }
 }
 
+/* 0x36a8: flush the doubly-linked list whose sentinel pointer is at obj+344.
+ * Walks from sentinel->next (node+4) back to the sentinel, clearing each node's
+ * u16[0] and u16[2], then sets bit 1 in the sentinel's own u16[0]. */
+__attribute__((noipa)) void sub_36a8(void *obj)
+{
+    u8 *sentinel = *(u8 **)((u8 *)obj + 344);
+    u8 *node = *(u8 **)(sentinel + 4);
+
+    while (node != sentinel) {
+        *(u16 *)(node + 0) = 0;
+        *(u16 *)(node + 2) = 0;
+        node = *(u8 **)(node + 4);
+    }
+    *(u16 *)(sentinel + 0) = (u16)(*(u16 *)(sentinel + 0) | 2);
+}
+
 /* 0x2afc: drain both of the context's buffer lists (ctx+436 and ctx+444). Each
  * node is popped (sub_8ac0, itself interrupt-locked), then under a second
  * interrupt lock recorded at ctx+320 and its first word cleared. */
