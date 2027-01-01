@@ -233,6 +233,7 @@ s32  sub_3e8(void *ctx);
 s32  sub_3d34(const void *regInfo, s32 chan);
 s32  sub_724c(void *ctx, s32 mode);
 s32  sub_1284(void *ctx);
+s32  sub_4ebc(SceSize args, void *argp);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10647,6 +10648,34 @@ __attribute__((noipa)) s32 sub_724c(void *ctxp, s32 mode)
 
     sub_8bd4(ctx);
     return ret;
+}
+
+/* 0x4ebc: "SceWlanChipInit" thread entry. Fetches the context from its argument
+ * block, runs the chip bring-up callback (hwDev+192), and on success reads the
+ * chip capability block (hardware-dispatch command 513, same as sub_3c70:
+ * ctx+184/+188/+176) and runs sub_1284. Exits the thread with status 1 if the
+ * callback or sub_1284 failed, 0 otherwise. */
+__attribute__((noipa)) s32 sub_4ebc(SceSize args, void *argp)
+{
+    u8 *ctx = *(u8 **)argp;
+    u8 *hw = *(u8 **)(ctx + 388);
+    s32 (*bringup)(void *) = *(s32 (**)(void *))(hw + 192);
+    s32 status;
+
+    (void)args;
+    if (bringup(hw) >= 0) {
+        u32 buf[5] = { 0 };
+
+        wlanHwDispatch(*(void **)(ctx + 388), 513, buf);
+        __builtin_memcpy(ctx + 184, (u8 *)buf + 6, 4);
+        *(s16 *)(ctx + 188) = *(s16 *)((u8 *)buf + 10);
+        *(u16 *)(ctx + 176) = (u16)sub_4548();
+        status = (sub_1284(ctx) < 0);
+    } else {
+        status = 1;
+    }
+    sceKernelExitDeleteThread(status);
+    return 0;
 }
 
 /* 0x3d34: test whether channel "chan" is permitted in the regulatory domain
