@@ -7038,6 +7038,46 @@ void sub_b398(void *buf, s32 len)
 
 /* ---- HW command-buffer builder subtree (WIP, see DECODE-13c1c.md) ---- */
 
+/*
+ * 0x0: claim a free entry from the circular node ring at *(arg+0x140).
+ * With interrupts suspended, take the first entry whose first word is zero
+ * (the head itself if it is free, otherwise the first free entry after it),
+ * tag that word with `owner`, and advance the ring head to the next free
+ * entry at or after the one taken. Returns the claimed entry, or NULL when
+ * the ring holds no free entry. The ring layout (word[0] = owner/free flag,
+ * word[1] = next) matches sub_35e8/sub_3644.
+ */
+/* 0x0 */ __attribute__((noipa)) void *sub_0(void *arg, u32 owner)
+{
+    s32 intr = sceKernelCpuSuspendIntr();
+    void **head = *(void ***)((u8 *)arg + 0x140);
+    void **node;
+    void *result = NULL;
+
+    if (*(u32 *)head == 0) {
+        node = (void **)head[1];
+        result = head;
+        *(u32 *)head = owner;
+    } else {
+        for (node = (void **)head[1]; node != head; node = (void **)node[1]) {
+            if (*(u32 *)node == 0) {
+                result = node;
+                *(u32 *)node = owner;
+                break;
+            }
+        }
+        /* nothing free leaves node == head, so the rotate loop is skipped */
+    }
+    for (; node != head; node = (void **)node[1]) {
+        if (*(u32 *)node == 0) {
+            *(void ***)((u8 *)arg + 0x140) = node;
+            break;
+        }
+    }
+    sceKernelCpuResumeIntr(intr);
+    return result;
+}
+
 /* 0x35e8: count ring entries at *(arg+0x140) whose first word is zero. */
 /* 0x35e8 */ __attribute__((noipa)) s32 sub_35e8(void *arg)
 {
