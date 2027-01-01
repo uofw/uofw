@@ -513,6 +513,10 @@ s32 sub_10f54(void *hwDev, s32 p1, s32 p2);
 s32 sub_1139c(void *hwDev, s32 p1, const u8 *src);
 s32 sub_114d8(void *hwDev, s32 p1, const u8 *src);
 s32 sub_1160c(void *hwDev, s32 p1, s32 p2);
+s32 sub_11720(void *hwDev, s32 p1, s32 p2);
+s32 sub_11830(void *hwDev, s32 p1, s32 p2);
+s32 sub_108e8(void *hwDev, s32 p1, s32 p2);
+s32 sub_f8b4(void *hwDev, u32 w, const u8 *src, s32 v3, s32 v4, s32 v5);
 
 /*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
@@ -7497,6 +7501,162 @@ void sub_b398(void *buf, s32 len)
     sub_b398(b, 12);
     sub_f228(hwDev, b, 12);
     return 0;
+}
+
+/*
+ * 0x11720: control command (opcode 124, 12-byte body). Carries the 16-bit p1
+ * in bytes 8..9; when p1==1 byte 10 flags p2!=0.
+ */
+/* 0x11720 */ __attribute__((noipa)) s32 sub_11720(void *hwDev, s32 p1, s32 p2)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x = (u32)p1 & 0xffff;
+    u32 seq;
+
+    memset(b, 0, 12);
+    b[0] = 124;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[8] = (u8)x;
+    b[9] = (u8)(x >> 8);
+    if (x == 1)
+        b[10] = (p2 == 0) ? 0 : 1;
+    sub_b398(b, 12);
+    sub_f228(hwDev, b, 12);
+    return 0;
+}
+
+/*
+ * 0x11830: control command (opcode 125, 12-byte body). Carries the 16-bit p1
+ * in bytes 8..9; when p1==1 bytes 10..11 carry the 16-bit p2.
+ */
+/* 0x11830 */ __attribute__((noipa)) s32 sub_11830(void *hwDev, s32 p1, s32 p2)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x = (u32)p1 & 0xffff;
+    u32 y = (u32)p2 & 0xffff;
+    u32 seq;
+
+    memset(b, 0, 12);
+    b[0] = 125;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[8] = (u8)x;
+    b[9] = (u8)(x >> 8);
+    if (x == 1) {
+        b[10] = (u8)y;
+        b[11] = (u8)(y >> 8);
+    }
+    sub_b398(b, 12);
+    sub_f228(hwDev, b, 12);
+    return 0;
+}
+
+/*
+ * 0x108e8: control command (opcode 29, 48-byte body). Byte 8 flags p1!=1,
+ * bytes 10..11 carry the 16-bit p2. Returns the transmit status.
+ */
+/* 0x108e8 */ __attribute__((noipa)) s32 sub_108e8(void *hwDev, s32 p1, s32 p2)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 y = (u32)p2 & 0xffff;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 48);
+    b[0] = 29;
+    b[2] = 48;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[11] = (u8)(y >> 8);
+    b[4] = (u8)seq;
+    b[10] = (u8)y;
+    b[8] = (p1 != 1) ? 1 : 0;
+    b[9] = 0;
+    sub_b398(b, 48);
+    return sub_f228(hwDev, b, 48);
+}
+
+/*
+ * 0xf8b4: 24-byte command (opcode 18). Bytes 8..13 carry a 6-byte address
+ * from *src, bytes 14..15/16..17/18..19 carry the 16-bit v3/v5/v4 and bytes
+ * 20..23 carry the 32-bit w. Returns the transmit status.
+ */
+/* 0xf8b4 */ __attribute__((noipa)) s32 sub_f8b4(void *hwDev, u32 w, const u8 *src,
+                                                 s32 v3, s32 v4, s32 v5)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x3 = (u32)v3 & 0xffff;
+    u32 x4 = (u32)v4 & 0xffff;
+    u32 x5 = (u32)v5 & 0xffff;
+    u32 seq;
+
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 24);
+    b[0] = 18;
+    b[2] = 24;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    __builtin_memcpy(b + 8, src, 4);
+    b[12] = src[4];
+    b[13] = src[5];
+    b[14] = (u8)x3;
+    b[15] = (u8)(x3 >> 8);
+    b[16] = (u8)x5;
+    b[17] = (u8)(x5 >> 8);
+    b[18] = (u8)x4;
+    b[19] = (u8)(x4 >> 8);
+    b[20] = (u8)w;
+    b[21] = (u8)(w >> 8);
+    b[22] = (u8)(w >> 16);
+    b[23] = (u8)(w >> 24);
+    sub_b398(b, 24);
+    return sub_f228(hwDev, b, 24);
 }
 
 /* 0x13c1c: issue a command synchronously / build command buffer. */
