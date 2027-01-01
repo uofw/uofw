@@ -521,6 +521,9 @@ s32 sub_fb30(void *hwDev, const u8 *src, s32 p2, s32 p3);
 s32 sub_10100(void *hwDev, s32 p1, s32 p2, u32 p3);
 s32 sub_10254(void *hwDev, s32 p1, s32 p2, u32 p3);
 s32 sub_103a8(void *hwDev, s32 p1, s32 p2, u32 p3);
+s32 sub_104fc(void *hwDev, s32 p1, s32 p2, s32 len, const u8 *src);
+s32 sub_111f4(void *hwDev, s32 p1, const u8 *src);
+s32 sub_11064(void *hwDev, s32 p1, const u8 *src);
 
 /*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
@@ -7848,6 +7851,123 @@ void sub_b398(void *buf, s32 len)
     }
     sub_b398(b, 16);
     return sub_f228(hwDev, b, 16);
+}
+
+/*
+ * 0x104fc: 142-byte command (opcode 22, rounded to a 144-byte transfer) that
+ * carries a variable-length (< 129) payload. Bytes 8..9/10..11 carry the
+ * 16-bit p1/p2, bytes 12..13 the payload length and bytes 14.. the payload.
+ * Rejects len >= 129 with -2.
+ */
+/* 0x104fc */ __attribute__((noipa)) s32 sub_104fc(void *hwDev, s32 p1, s32 p2,
+                                                   s32 len, const u8 *src)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x1 = (u32)p1 & 0xffff;
+    u32 x2 = (u32)p2 & 0xffff;
+    u32 xl = (u32)len & 0xffff;
+    u32 seq;
+
+    if ((u32)len >= 129)
+        return -2;
+    sceKernelWaitSema(*(SceUID *)buf, 1, NULL);
+    memset(b, 0, 142);
+    b[0] = 22;
+    b[2] = 142;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[9] = (u8)(x1 >> 8);
+    b[11] = (u8)(x2 >> 8);
+    b[13] = (u8)(xl >> 8);
+    b[4] = (u8)seq;
+    b[8] = (u8)x1;
+    b[10] = (u8)x2;
+    b[12] = (u8)xl;
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    memcpy(b + 14, src, len);
+    sub_b398(b, 144);
+    sub_f228(hwDev, b, 144);
+    return 0;
+}
+
+/*
+ * 0x111f4: 42-byte command (opcode 53, rounded to a 44-byte transfer). Bytes
+ * 8..9 carry the 16-bit p1; for p1 in {1,3,5,7} bytes 10..41 carry a 32-byte
+ * payload from *src.
+ */
+/* 0x111f4 */ __attribute__((noipa)) s32 sub_111f4(void *hwDev, s32 p1, const u8 *src)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x = (u32)p1 & 0xffff;
+    u32 seq;
+
+    memset(b, 0, 42);
+    b[0] = 53;
+    b[2] = 42;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[8] = (u8)x;
+    b[9] = (u8)(x >> 8);
+    if (x == 1 || x == 3 || x == 5 || x == 7)
+        __builtin_memcpy(b + 10, src, 32);
+    sub_b398(b, 44);
+    sub_f228(hwDev, b, 44);
+    return 0;
+}
+
+/*
+ * 0x11064: 42-byte command (opcode 52, rounded to a 44-byte transfer). Like
+ * sub_111f4 but the 32-byte payload is copied only for p1 in {1,3}.
+ */
+/* 0x11064 */ __attribute__((noipa)) s32 sub_11064(void *hwDev, s32 p1, const u8 *src)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x = (u32)p1 & 0xffff;
+    u32 seq;
+
+    memset(b, 0, 42);
+    b[0] = 52;
+    b[2] = 42;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[8] = (u8)x;
+    b[9] = (u8)(x >> 8);
+    if (x == 1 || x == 3)
+        __builtin_memcpy(b + 10, src, 32);
+    sub_b398(b, 44);
+    sub_f228(hwDev, b, 44);
+    return 0;
 }
 
 /* 0x13c1c: issue a command synchronously / build command buffer. */
