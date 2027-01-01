@@ -206,6 +206,14 @@ static u32 g_wlanAlarmMsg[9];
 static u32 g_wlanResetMsg[8];
 
 /*
+ * 0x192a8: retained GameMode host descriptor, re-applied by sub_45c0 when the
+ * WLAN switch is toggled back on. Flag bytes at +4/+5, 32-byte SSID at +6. The
+ * entry is populated elsewhere (host-create path, not yet reversed); sub_45c0
+ * only reads it.
+ */
+static u8 g_wlanSavedHostEntry[40];
+
+/*
  * Forward declaration for the device re-initialisation / power sequence
  * (reverse-engineering in progress). It becomes an internal static once its body
  * is reversed; the command dispatcher below reaches it only on the cmd-514 path.
@@ -265,6 +273,7 @@ s32  sub_87e8(void *ctx, void *out, const void *src);
 s32  sub_7c14(void *ctx, void *hdr, const void *req, void *outBase);
 s32  sub_8058(void *ctx, void *out, const void *src);
 s32  sub_8484(void *ctx, void *out, void *src);
+s32  sub_45c0(void *ctx, s32 arg);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -10628,6 +10637,112 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
     if (x >= 40)
         return 100;
     return (u8)((s32)x * 100 / 40);
+}
+
+/*
+ * 0x45c0: re-apply the retained GameMode host network after the WLAN hardware
+ * switch is toggled. When the switch reads off (syscon), the adapter holds no
+ * cached MAC (flags bit 0x200 clear), or this is a plain client / an explicit
+ * teardown (arg != 0), it powers the interface back down (sub_9430 + sub_3e8).
+ * Otherwise it rebuilds the 328-byte host descriptor from the saved entry
+ * (g_wlanSavedHostEntry), tears down any active state (command 8), re-hosts the
+ * BSS (command 7) and reports the new status (command 516), driving the
+ * GPIO / power / LED lines across the transition. Always returns 0.
+ */
+__attribute__((noipa)) s32 sub_45c0(void *ctxp, s32 arg)
+{
+    u8 *ctx = (u8 *)ctxp;
+    void *dev = *(void **)(ctx + 0x184);
+    u32 flags;
+
+    if (*(s32 *)(ctx + 0x1D0) != 1)
+        goto down;
+    if (sceSysconGetWlanSwitch() == 0)
+        goto down;
+    flags = *(u32 *)ctx;
+    if ((flags & 0x200) == 0)
+        goto down;
+    if ((flags & 0x80) == 0)
+        wlanGpioPowerUp(dev);
+    if ((flags & 0x4000) == 0 || arg != 0) {
+        if (arg == 0 && (flags & 0x80))
+            wlanGpioPowerDown(dev, 0);
+        goto reset;
+    }
+
+    {
+        u8 local[68];
+        u8 *buf;
+        s32 i, match42, ret;
+
+        *(s32 *)(local + 0)  = *(s32 *)(ctx + 0x1D0);
+        *(s32 *)(local + 4)  = (g_wlanSavedHostEntry[4] != 0);
+        *(s32 *)(local + 48) = 110;
+        *(s32 *)(local + 52) = 120;
+        *(s32 *)(local + 56) = 3000;
+        *(s32 *)(local + 60) = 10;
+        *(s32 *)(local + 8)  = g_wlanSavedHostEntry[5];
+        __builtin_memcpy(local + 16, g_wlanSavedHostEntry + 6, 32);
+        match42 = 0;
+        for (i = 0; i < 32; i++)
+            if (g_wlanSavedHostEntry[6 + i] == 42)
+                match42 = 1;
+        *(s32 *)(local + 12) = match42;
+        *(s32 *)(local + 64) = 0;
+
+        if ((flags & 1) == 0) {
+            *(u32 *)ctx &= ~1u;
+            sub_33dc((WlanContext *)ctx, 0);
+            flags = *(u32 *)ctx;
+        }
+        if (flags & 0x20000) {
+            if (flags & 0x80) {
+                scePower_driver_8C6BEFD9();
+                *(u32 *)ctx &= ~0x80u;
+            }
+            sceLed_driver_EA24BE03(1, 0, 0);
+            sub_40b0(ctx);
+            *(u32 *)ctx &= ~0x20000u;
+        }
+        if (flags & 8) {
+            wlanHwDispatch(dev, 8, 0);
+            *(u32 *)ctx &= ~8u;
+        }
+
+        buf = (u8 *)sub_8b70(ctx, 328);
+        memset(buf, 0, 328);
+        __builtin_memcpy(buf + 6, g_wlanSavedHostEntry + 6, 32);
+        *(s32 *)(buf + 44) = 100;
+        *(s32 *)(buf + 48) = 0;
+        *(u32 *)(buf + 80) = 2;
+        buf[64] = *(u8 *)(local + 8);
+        *(s32 *)(buf + 76) = 0;
+        *(s32 *)(buf + 60) = 1;
+        *(u32 *)ctx |= 4;
+        *(s32 *)(buf + 40) = 0;
+        *(u16 *)(buf + 72) = 0;
+
+        ret = wlanHwDispatch(dev, 7, buf);
+        if (ret != 0)
+            goto cleanup;
+        *(u32 *)ctx |= 8;
+        sub_33dc((WlanContext *)ctx, *(s32 *)(local + 8));
+cleanup:
+        sub_8bd4(ctx);
+        *(u32 *)ctx &= ~4u;
+        if (ret == 0)
+            wlanHwDispatch(dev, 516, local);
+        return 0;
+    }
+
+down:
+    if (sceSysconGetWlanSwitch() == 0)
+        goto do_3e8;
+reset:
+    sub_9430(dev);
+do_3e8:
+    sub_3e8(ctx);
+    return 0;
 }
 
 /*
