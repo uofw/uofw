@@ -194,7 +194,7 @@ s32 sceRtcGetDaysInMonth(int year, int month);
  * @param year - year in which to check (accounts for leap year)
  * @param month - month that day is in
  * @param day - day to get day of week for
- * @return day of week with 0 representing Monday
+ * @return day of week with 0 representing Sunday
  */
 s32 sceRtcGetDayOfWeek(int year, int month, int day);
 

@@ -1918,6 +1918,9 @@ s32 sceRtcTickAddMinutes(u64 *destTick, const u64 *srcTick, u64 numMins)
 // Exported in sceRtc_driver
 s32 sceRtcTickAddHours(u64 *destTick, const u64 *srcTick, int numHours)
 {
+    /* Signed 32x64 multiply, sign-extended exactly as retail (0x2880: sra
+       $t0,$a2,31 feeding a signed mult for the high word). The product wraps
+       mod 2^64 as retail does for the out-of-range counts no caller passes. */
     return sceRtcTickAddTicks(destTick, srcTick, (u64)(numHours * (s64)TICKS_PER_HOUR));
 }
 
@@ -1929,6 +1932,7 @@ s32 sceRtcTickAddHours(u64 *destTick, const u64 *srcTick, int numHours)
 // Exported in sceRtc_driver
 s32 sceRtcTickAddDays(u64 *destTick, const u64 *srcTick, int numDays)
 {
+    /* Signed 32x64 multiply, as retail (0x28C0); see sceRtcTickAddHours. */
     return sceRtcTickAddTicks(destTick, srcTick, (u64)(numDays * (s64)TICKS_PER_DAY));
 }
 
@@ -1940,6 +1944,7 @@ s32 sceRtcTickAddDays(u64 *destTick, const u64 *srcTick, int numDays)
 // Exported in sceRtc_driver
 s32 sceRtcTickAddWeeks(u64 *destTick, const u64 *srcTick, int numWeeks)
 {
+    /* Signed 32x64 multiply, as retail (0x2914); see sceRtcTickAddHours. */
     return sceRtcTickAddTicks(destTick, srcTick, (u64)(numWeeks * (s64)TICKS_PER_WEEK));
 }
 
@@ -2447,6 +2452,11 @@ s32 sceRtcParseDateTime(u64 *destTick, const char *dateString)
         s++;
         if (*s == '+' || *s == '-') {
             char sign = *s;
+            /* Sony bug: retail (0x2E78) uses the four-digit parse result
+               without the failure check it applies to the year field, so a
+               malformed numeric zone leaves hhmm = -1 and yields
+               tz = (-1/100)*60 + (-1%100) = -1 minute instead of an error.
+               Reproduced verbatim. */
             s32 hhmm = rtcParseFourDigits(s + 1);
             tz = (hhmm / 100) * 60 + hhmm % 100;
             if (sign == '-')
@@ -2723,6 +2733,10 @@ int getTimeOfDayHandler(u32 *tv, u32 *tz)
     sceRtcSetTick(&date, &tick);
 
     if (tv != NULL) {
+        /* Sony bug: a gettimeofday() tv_sec should hold seconds since the Unix
+           epoch, but retail (0x3BA4) stores only the seconds elapsed since
+           midnight (hour*3600 + minutes*60 + seconds), so it disagrees with the
+           time() backend. Reproduced verbatim. */
         tv[0] = date.hour * 3600 + date.minutes * 60 + date.seconds;
         tv[1] = date.microseconds;
     }
