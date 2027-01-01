@@ -257,6 +257,7 @@ s32  sub_3e8(void *ctx);
 s32  sub_3d34(const void *regInfo, s32 chan);
 s32  sub_724c(void *ctx, s32 mode);
 s32  sub_1284(void *ctx);
+s32  sub_50f0(void *ctx, s32 cmd, void *a2, void *a3);
 s32  sub_4ebc(SceSize args, void *argp);
 s32  sub_40b0(void *ctx);
 SceUInt sub_402c(void *common);
@@ -11554,6 +11555,1081 @@ static const u32 g_wlanChanCodeTbl[3] = { 0u, 1u, 2u };
     cmd9 = *(u32 *)(ctx + 0xC0) & 0x1ff;
     wlanHwDispatch(*(void **)(ctx + 0x184), 9, &cmd9);
     return 0;
+}
+
+/*
+ * 0x50f0: the WLAN driver's internal command dispatcher. Runs a per-command
+ * handler under the driver lock. "cmd" selects the handler; a2p/a3p carry the
+ * command's in/out payload. Returns 0 on success or a negative sce error.
+ * Unhandled commands fall to the shared tail, which (under an interrupt guard)
+ * tears down the bound network interface if one is pending, then unlocks.
+ *
+ * reg map: a0->s2 (ctx), a1->s0 (cmd), a2->s3 (a2p), a3->s1 (a3p), s4 = ret.
+ * The handlers converge on two shared exits: l533c (ret>=0 -> clean leave,
+ * else error leave) and l5344 (immediate error leave); both run "leave".
+ */
+/* Descriptor-slot tables for cmd 266/271 (0x18F0C / 0x18F1C), indexed by the
+ * per-slot type code: the value written to ctx+0xE4+i*20, and the number of
+ * payload bytes copied into ctx+0xE8+i*20. */
+static const u32 g_wlanDescCode[4] = { 0, 1, 2, 3 };
+static const u32 g_wlanDescSize[4] = { 0, 5, 13, 16 };
+
+/* Rate-index lookup for cmd 515/516 (0x18F64) and the value map it feeds
+ * (0x18B80). cmd 516 maps a0 through the hardware and caches it at ctx+0xA8;
+ * cmd 515 reports the table index matching that cached value. */
+static const u32 g_wlanRateLut[6] = { 0, 1, 2, 0x2C, 0, 0 };
+static const u32 g_wlanRateMap[4] = { 0, 1, 2, 0x00505350 };
+
+/* Channel/rate table at 0x18F3C for cmd 258/259: maps a rate code to its index.
+ * The retail scan bounds 40 entries but only the first 13 hold rate codes (the
+ * bytes beyond belong to adjacent rodata and never match a valid code). */
+typedef struct { u8 code; u32 val; } WlanChanCfg;   /* 8 bytes: code@0, val@4 */
+static const WlanChanCfg g_wlanChanCfg[13] = {
+    { 0x00, 0 }, { 0x02, 1 }, { 0x04, 2 }, { 0x0B, 3 }, { 0x16, 4 },
+    { 0x00, 1 }, { 0x02, 0x2C }, { 0x00, 0 }, { 0x00, 0 }, { 0x00, 0 },
+    { 0x00, 0 }, { 0x00, 0 }, { 0x0C, 2 }
+};
+
+/* 0x50f0 */ __attribute__((noipa))
+s32 sub_50f0(void *a0p, s32 cmd, void *a2p, void *a3p)
+{
+    WlanContext *ctx = (WlanContext *)a0p;
+    s32 ret = 0;                    /* s4 */
+    s32 dcmd = 3, darg = 0;         /* netif-teardown variant chosen at exit */
+    s32 intr;
+    void *req;                      /* *a3p, shared by the connect paths (l5638) */
+
+    wlanLock(ctx);
+
+    if (cmd == 1) {                 /* 0x5204: read 3 device-info words (hw 513) */
+        u16 *b = (u16 *)sub_8b70(ctx, 20);
+        wlanHwDispatch(ctx->hwDev, 513, b);
+        *(u16 *)((u8 *)a2p + 0) = b[0];
+        *(u16 *)((u8 *)a2p + 2) = b[2];
+        *(u16 *)((u8 *)a2p + 4) = b[4];
+        sub_8bd4(ctx);
+        goto leave;
+    }
+
+    if (cmd == 4) {                 /* 0x525c: disconnect / tear down association */
+        u32 fl = ctx->flags;
+        u32 bss;
+        if ((fl & 9) == 0)
+            goto l5300;
+        fl |= 0x400;
+        bss = *(u32 *)((u8 *)ctx + 0xC4);
+        ctx->flags = fl;
+        if (bss == 1)
+            goto l5398;
+        {
+            void *hw = ctx->hwDev;
+            u32 zero32 = 0;
+            u16 sil = *(u16 *)((u8 *)hw + 0x7C);
+            s32 r8;
+            if (sil == 0x1b11 || sil == 0x1b18)
+                wlanHwDispatch(hw, 1540, &zero32);   /* l5388 */
+            r8 = wlanHwDispatch(hw, 8, 0);
+            if (r8 == 0) {                            /* l5368 */
+                u32 f = ctx->flags;
+                f &= ~8u;
+                sub_33dc(ctx, 0);
+                ctx->flags = f;
+                ret = 0;
+                goto l52e4;
+            }
+            *(s32 *)((u8 *)a2p + 16) =
+                (r8 == (s32)0x80410d11) ? -301 : -1;
+            ret = (s32)0x80410d15;
+            goto l52e4;
+        }
+    }
+
+    if (cmd == 3) {                 /* 0x5590: connect / start association */
+        u32 fl = ctx->flags;
+        u16 ri;
+        u32 mode;
+        req = *(void **)a3p;
+        if (fl & 2) { ret = (s32)0x80410d03; goto l5344; }
+        if (fl & 4) { ret = (s32)0x80410d02; goto l5344; }
+        ri = (u16)(*(u16 *)((u8 *)ctx + 0xB0) >> 8);
+        ret = (s32)0x80410d04;
+        if (sub_3d34(&ri, *(u8 *)((u8 *)req + 6)) == 0)
+            goto l5344;
+        if (*(u8 *)((u8 *)req + 7) >= 33) { ret = (s32)0x80410d04; goto l5344; }
+        mode = *(u32 *)((u8 *)req + 0x28);
+        if (mode == 1) {                              /* 0x5688 */
+            u32 bss = *(u32 *)((u8 *)ctx + 0xC4);
+            if (bss != 0)
+                goto l56ac;
+            if (sub_7164(ctx, 1) != 0) { ret = (s32)0x80410002; goto l5344; }
+            goto l56ac;
+        }
+        if (*(u32 *)((u8 *)ctx + 0xC4) == 1) {        /* l566c */
+            if (sub_7164(ctx, 0) != 0) { ret = (s32)0x80410002; goto l5344; }
+        }
+        /* l5610: program channel then build the association via sub_87e8 */
+        {
+            u32 cw = *(u8 *)((u8 *)req + 6);
+            wlanHwDispatch(ctx->hwDev, 265, &cw);
+            ret = sub_87e8(ctx, a2p, req);
+        }
+        goto l5638;
+
+    l56ac:
+        ret = sub_8058(ctx, a2p, req);
+        if (ret < 0)
+            goto l5738;
+    l56c0:
+        if (ret != 0)
+            goto l533c;
+        {
+            void *hw = ctx->hwDev;
+            u16 sil = *(u16 *)((u8 *)hw + 0x7C);
+            if (sil == 1) {                           /* l570c */
+                u8 buf[8];
+                *(u16 *)(buf + 0) = (u16)0xa468;
+                *(u32 *)(buf + 4) = *(u8 *)((u8 *)ctx + 0x1F0);
+                ((s32 (*)(void *, s32, void *))
+                    (*(void **)((u8 *)hw + 0xD0)))(hw, 523, buf);
+                goto l5638;
+            }
+            if (sil == 0x1b11 || sil == 0x1b18) {
+                u32 w = *(u8 *)((u8 *)ctx + 0x1F0);
+                wlanHwDispatch(hw, 1541, &w);
+            }
+        }
+    l5638:
+        if (ret != 0)
+            goto l533c;
+        __builtin_memset((u8 *)ctx + 8, 0, 152);
+        sub_77b8((u8 *)ctx + 8, req, *(u32 *)((u8 *)ctx + 0x1D4));
+        goto l533c;
+
+    l5738:  /* sub_8058 rejected: reset the descriptor state, retry at l56c0 */
+        {
+            u32 st = *(u32 *)((u8 *)ctx + 0xD4);
+            if (st == 1) {
+                u8 tmp[160];
+                u8 *p;
+                s32 i;
+                __builtin_memset(tmp, 0, 160);
+                sub_4f7c(ctx, tmp);
+                *(u32 *)((u8 *)ctx + 0xE0) = 0;
+                *(u32 *)((u8 *)ctx + 0xC0) &= ~8u;
+                p = (u8 *)ctx + 0xE4;
+                for (i = 3; i >= 0; i--) {
+                    *(u32 *)(p + 0) = 0; *(u32 *)(p + 4) = 0;
+                    *(u32 *)(p + 8) = 0; *(u32 *)(p + 12) = 0;
+                    *(u32 *)(p + 16) = 0;
+                    p += 20;
+                }
+                *(u32 *)((u8 *)ctx + 0xD4) = 0;
+            } else if (st == 3) {
+                u32 z = 0;
+                wlanHwDispatch(ctx->hwDev, 1027, &z);
+                *(u32 *)((u8 *)ctx + 0xD4) = 0;
+            } else {
+                *(u32 *)((u8 *)ctx + 0xD4) = 0;
+            }
+            goto l56c0;
+        }
+    }
+
+    if (cmd == 2) {                 /* 0x57d4: re-key / update association material */
+        ret = sub_7c14(ctx, a2p,
+                       *(void **)((u8 *)a3p + 0),
+                       *(void **)((u8 *)a3p + 4));
+        if (ret != 0) {
+            sub_724c(ctx, 0);
+            sub_3e8(ctx);
+        } else {
+            sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+        }
+        goto l533c;
+    }
+
+    if (cmd == 6) {                 /* 0x5834: set power-save state */
+        u32 v = *(u32 *)a2p;
+        ret = sub_4f50(ctx, v);
+        if (ret != 0)
+            goto l533c;
+        *(u32 *)((u8 *)ctx + 0xC0) = v;
+        if ((v & 3) == 3)
+            ctx->flags |= 0x80;
+        else
+            ctx->flags &= ~0x80u;
+        goto l533c;
+    }
+
+    if (cmd == 7 || cmd == 8 || cmd == 11 || cmd == 12) {  /* 0x5874 */
+        u8 *req = (u8 *)a2p;
+        u8 frame[6];
+        if (*(u32 *)((u8 *)ctx + 0x1D4) <= 0x1ffff) {
+            ret = 0;
+            goto leave;
+        }
+        if (cmd == 7 || cmd == 8) {             /* build from req[21..23] */
+            frame[0] = 1;
+            frame[1] = 0;
+            frame[2] = 94;
+            frame[3] = req[21] & 0x7f;
+            frame[4] = req[22];
+            frame[5] = req[23];
+        } else {                                /* cmd 11/12: build from req[16..21] */
+            frame[0] = req[16];
+            frame[1] = req[17];
+            frame[2] = req[18];
+            frame[3] = req[19];
+            frame[4] = req[20];
+            frame[5] = req[21];
+        }
+        if (cmd == 7 || cmd == 11) {            /* 0x58dc: hw 17 (add) */
+            ret = wlanHwDispatch(ctx->hwDev, 17, frame);
+            if (ret != (s32)0x80410d84)
+                goto l533c;
+            {
+                u32 a = *(u32 *)((u8 *)ctx + 0xC0) | 0x100;
+                sub_4f50(ctx, a);
+                *(u32 *)((u8 *)ctx + 0xC0) = a;
+            }
+            ret = 0;
+            goto leave;
+        }
+        /* 0x591c: hw 18 (remove) */
+        ret = wlanHwDispatch(ctx->hwDev, 18, frame);
+        if (ret == 0) {
+            u32 a = *(u32 *)((u8 *)ctx + 0xC0) & ~0x100u;
+            *(u32 *)((u8 *)ctx + 0xC0) = a;
+            sub_4f50(ctx, a);
+            ret = 0;
+            goto l533c;
+        }
+        if (ret == (s32)0x80410d85) {
+            ret = 0;
+            goto leave;
+        }
+        goto l533c;
+    }
+
+    if (cmd == 9) {                 /* 0x599c: no-op acknowledge */
+        ret = 0;
+        goto leave;
+    }
+
+    if (cmd == 10) {                /* 0x59ac: poke current MAC (hw 11), wake pool */
+        u8 *buf = (u8 *)sub_8b70(ctx, 8);
+        *(u16 *)(buf + 0) = 0;
+        *(u16 *)(buf + 2) = 0;
+        *(u16 *)(buf + 4) = 0;
+        *(u16 *)(buf + 6) = 0;
+        __builtin_memcpy(buf + 0, (u8 *)ctx + 12, 4);
+        buf[4] = *((u8 *)ctx + 16);
+        buf[5] = *((u8 *)ctx + 17);
+        *(u16 *)(buf + 6) = 0;
+        wlanHwDispatch(ctx->hwDev, 11, buf);
+        sub_8bd4(ctx);
+        goto leave;
+    }
+
+    if (cmd == 5) {                 /* 0x5a18: connect, mode 2 only (via sub_8484) */
+        u16 ri;
+        if (ctx->flags & 2) { ret = (s32)0x80410d03; goto l5344; }
+        if (ctx->flags & 4) { ret = (s32)0x80410d02; goto l5344; }
+        req = *(void **)a3p;
+        ri = (u16)(*(u16 *)((u8 *)ctx + 0xB0) >> 8);
+        ret = (s32)0x80410d04;
+        if (sub_3d34(&ri, *(u8 *)((u8 *)req + 6)) == 0)
+            goto l5344;
+        if (*(u8 *)((u8 *)req + 7) >= 33) { ret = (s32)0x80410d04; goto l5344; }
+        if (*(u32 *)((u8 *)req + 0x28) != 2) { ret = (s32)0x80410d04; goto l5344; }
+        if (*(u32 *)((u8 *)ctx + 0xC4) == 1) {
+            if (sub_7164(ctx, 0) != 0) { ret = (s32)0x80410002; goto l5344; }
+        }
+        {
+            u32 cw = *(u8 *)((u8 *)req + 6);
+            wlanHwDispatch(ctx->hwDev, 265, &cw);
+        }
+        ret = sub_8484(ctx, a2p, req);
+        if (ret == 0)
+            goto l5638;
+        ret = (s32)0x80410d04;
+        goto l5344;
+    }
+
+    if (cmd == 257) {               /* 0x5b24: set operating mode (remapped) */
+        u32 m = *(u32 *)a2p;
+        s32 mv;
+        if (m == 0)      mv = 0;
+        else if (m == 1) mv = 2;
+        else if (m == 2) mv = 1;
+        else if (m == 3) mv = 3;
+        else { ret = (s32)0x80410d04; goto l533c; }
+        ret = sub_724c(ctx, mv);
+        goto l533c;
+    }
+
+    if (cmd == 262 || cmd == 263) { /* 0x609c / 0x5e44: read 2 cfg bytes via hw 258 */
+        u8 out2[4];
+        u32 *b = (u32 *)sub_8b70(ctx, 12);
+        b[0] = (cmd == 262) ? 0x02010101u : 0x02010104u;
+        b[1] = 2;
+        *(void **)(b + 2) = out2;               /* descriptor's out pointer */
+        ret = wlanHwDispatch(ctx->hwDev, 258, b);
+        ((u8 *)a2p)[0] = out2[0];
+        ((u8 *)a2p)[1] = out2[1];
+        sub_8bd4(ctx);
+        goto l533c;
+    }
+
+    if (cmd == 264) {               /* 0x5e08: read one cfg word via hw 259 */
+        u32 tmp = *(u32 *)a2p;
+        ret = wlanHwDispatch(ctx->hwDev, 259, &tmp);
+        if (ret != 0) { *(u32 *)a2p = 6; goto l533c; }
+        *(u32 *)a2p = tmp;
+        *(u32 *)((u8 *)ctx + 0xAC) = tmp;
+        goto l533c;
+    }
+
+    if (cmd == 268) {               /* 0x5ec0: copy association info out */
+        sub_73a0(*(void **)a3p, (u8 *)ctx + 8, *(u32 *)((u8 *)ctx + 0x1D4));
+        goto leave;
+    }
+
+    if (cmd == 544) {               /* 0x66a0: read extended device-info word (hw 513) */
+        u32 *b = (u32 *)sub_8b70(ctx, 20);
+        wlanHwDispatch(ctx->hwDev, 513, b);
+        *(u32 *)a2p = *(u32 *)((u8 *)b + 16);
+        sub_8bd4(ctx);
+        goto leave;
+    }
+
+    if (cmd == 560) {               /* 0x6704: get stored pair */
+        *(u32 *)((u8 *)a2p + 0) = *(u32 *)((u8 *)ctx + 0x1E8);
+        *(u32 *)((u8 *)a2p + 4) = *(u32 *)((u8 *)ctx + 0x1EC);
+        goto leave;
+    }
+    if (cmd == 561) {               /* 0x66f0: set stored pair */
+        *(u32 *)((u8 *)ctx + 0x1E8) = *(u32 *)((u8 *)a2p + 0);
+        *(u32 *)((u8 *)ctx + 0x1EC) = *(u32 *)((u8 *)a2p + 4);
+        goto leave;
+    }
+    if (cmd == 562) {               /* 0x66e4: get stored byte */
+        ((u8 *)a2p)[0] = *((u8 *)ctx + 0x1F0);
+        goto leave;
+    }
+    if (cmd == 563) {               /* 0x7158: set stored byte */
+        *((u8 *)ctx + 0x1F0) = ((u8 *)a2p)[0];
+        goto leave;
+    }
+
+    if (cmd == 270) {               /* 0x60d8: read "power-save active" flag (bit 6) */
+        *(s32 *)((u8 *)a2p + 16) = (s32)((ctx->flags >> 6) & 1);
+        goto leave;
+    }
+
+    if (cmd == 269) {               /* 0x60e8: set power-save state, optionally idle */
+        if (*(s32 *)((u8 *)a2p + 16) == 1)
+            ctx->flags |= 0x40;
+        else
+            ctx->flags &= ~0x40u;
+        if ((ctx->flags & 1) == 0)
+            goto leave;
+        {
+            u16 mode = (*(s32 *)((u8 *)a2p + 16) == 1) ? 1 : 2;
+            wlanHwDispatch(ctx->hwDev, 12, &mode);
+        }
+        if (*(s32 *)((u8 *)a2p + 16) != 0)
+            goto leave;
+        *(u32 *)((u8 *)ctx->hwDev + 0x5E8) = 0;
+        *(u32 *)((u8 *)ctx + 4) = 2;
+        if (sub_8b18((u8 *)ctx + 0x1B4) == 0)
+            goto leave;
+        {
+            u32 *b = (u32 *)sub_8b70(ctx, 36);
+            b[0] = 0; b[1] = 0; b[2] = 0x80000002u; b[3] = 0; b[4] = 0;
+            b[5] = 0; b[6] = 0; b[7] = 0; b[8] = 0;
+            sceKernelSendMbx(ctx->mbx, b);
+        }
+        goto leave;
+    }
+
+    if (cmd == 266) {               /* 0x5ed8: program security descriptors */
+        u32 *cs = *(u32 **)a3p;
+        s32 state = *(s32 *)((u8 *)ctx + 0xD4);
+        s32 op, i;
+        *(u32 *)((u8 *)ctx + 0xDC) = 0;
+        if (state == 1) {
+            u8 tmp[160];
+            memset(tmp, 0, 160);
+            ret = sub_4f7c(ctx, tmp);
+        }
+        op = (s32)cs[1];                                /* cmdStruct[4] */
+        if ((u32)op > 2) {                              /* invalid op code */
+            *(u32 *)((u8 *)ctx + 0xC0) &= ~8u;
+            ret = (s32)0x80410d04;
+            sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+            goto l533c;
+        }
+        if (op == 1) {
+            ret = sub_4f7c(ctx, cs);
+            if (ret != 0) goto l533c;
+            *(u32 *)((u8 *)ctx + 0xC0) |= 8u;
+            sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+        } else if (op == 2) {
+            ret = sub_4f7c(ctx, cs);
+            *(u32 *)((u8 *)ctx + 0xC0) &= ~8u;
+            sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+            if (ret != 0) goto l533c;
+        } else {                                        /* op == 0 */
+            *(u32 *)((u8 *)ctx + 0xC0) &= ~8u;
+            sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+            if (ret != 0) goto l533c;
+        }
+        if (op == 1) {
+            *(u32 *)((u8 *)ctx + 0xD4) = 1;
+        } else if (op == 2) {
+            u32 sub = cs[0x27];                          /* cmdStruct[0x9c] */
+            *(u32 *)((u8 *)ctx + 0xD4) = 3;
+            *(u32 *)((u8 *)ctx + 0xD8) = (sub == 4) ? 2u : (sub == 8) ? 4u : 0u;
+        } else {
+            *(u32 *)((u8 *)ctx + 0xD4) = 0;
+        }
+        *(u32 *)((u8 *)ctx + 0xE0) = cs[2];              /* cmdStruct[8] */
+        for (i = 0; i < 4; i++) {
+            u32 type = *(u32 *)((u8 *)cs + i * 20 + 12);
+            if (type < 4) {
+                *(u32 *)((u8 *)ctx + 0xE4 + i * 20) = g_wlanDescCode[type];
+                memcpy((u8 *)ctx + 0xE8 + i * 20, (u8 *)cs + i * 20 + 16,
+                       g_wlanDescSize[type]);
+            }
+        }
+        goto l533c;
+    }
+
+    if (cmd == 271) {               /* 0x6200: program descriptors (variant) */
+        u32 *cs = *(u32 **)a3p;
+        s32 state = *(s32 *)((u8 *)ctx + 0xD4);
+        s32 op, i;
+        *(u32 *)((u8 *)ctx + 0xDC) = (cs[0] == 1) ? 1u : 0u;
+        if (state == 1) {
+            u8 tmp[160];
+            memset(tmp, 0, 160);
+            ret = sub_4f7c(ctx, tmp);
+        }
+        op = (s32)cs[1];
+        if ((u32)op > 2) {
+            *(u32 *)((u8 *)ctx + 0xC0) &= ~8u;
+            ret = (s32)0x80410d04;
+            sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+            goto l533c;
+        }
+        if (op == 1) {
+            ret = sub_4f7c(ctx, cs);
+            if (ret != 0) goto l533c;
+            *(u32 *)((u8 *)ctx + 0xC0) |= 8u;
+            sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+        } else if (op == 2) {
+            ret = sub_4f7c(ctx, cs);
+            *(u32 *)((u8 *)ctx + 0xC0) &= ~8u;
+            sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+            if (ret != 0) goto l533c;
+        } else {
+            *(u32 *)((u8 *)ctx + 0xC0) &= ~8u;
+            sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+            if (ret != 0) goto l533c;
+        }
+        if (op == 1) {
+            *(u32 *)((u8 *)ctx + 0xD4) = 1;
+        } else if (op == 2) {
+            u32 sub = cs[0x27];
+            *(u32 *)((u8 *)ctx + 0xD4) = 3;
+            *(u32 *)((u8 *)ctx + 0xD8) = (sub == 4) ? 2u : (sub == 8) ? 4u : 0u;
+        } else {
+            *(u32 *)((u8 *)ctx + 0xD4) = 0;
+        }
+        *(u32 *)((u8 *)ctx + 0xE0) = cs[2];
+        for (i = 0; i < 4; i++) {
+            u32 type = *(u32 *)((u8 *)cs + i * 20 + 12);
+            if (type < 4) {
+                *(u32 *)((u8 *)ctx + 0xE4 + i * 20) = g_wlanDescCode[type];
+                memcpy((u8 *)ctx + 0xE8 + i * 20, (u8 *)cs + i * 20 + 16,
+                       g_wlanDescSize[type]);
+            }
+        }
+        goto l533c;
+    }
+
+    if (cmd == 272 || cmd == 273) { /* 0x63b4: read signal/rate, derive ctx rate */
+        u8 sp[4];                   /* [0]=value, [1]=rate, [2..3]=aux half */
+        if (cmd == 272)
+            sp[1] = ((u8 *)a2p)[0];
+        ret = wlanHwDispatch(ctx->hwDev, (cmd == 272) ? 261 : 262, sp);
+        if (ret != 0) goto l533c;
+        {
+            u8  rate  = sp[1];
+            u8  value = sp[0];
+            u16 aux   = *(u16 *)(sp + 2);
+            *(u32 *)((u8 *)a2p + 0) = (u32)rate;
+            *(u32 *)((u8 *)a2p + 8) = aux;
+            *(u32 *)((u8 *)a2p + 4) = value;
+            *((u8 *)ctx + 0xB2) = rate;
+            if (value != 0) {
+                *(u32 *)((u8 *)ctx + 0xB4) = aux;
+                *((u8 *)ctx + 0xB3) = (u8)(((u32)rate << 8) / value);
+            } else {
+                *(u32 *)((u8 *)ctx + 0xB4) = 7;
+                *((u8 *)ctx + 0xB3) = (u8)-128;
+            }
+        }
+        goto l533c;
+    }
+
+    if (cmd == 513 || cmd == 514) { /* 0x643c: query/apply a tri-state hw flag */
+        u32 sp[2];                  /* [0]=sp336, [1]=sp340 */
+        u32 in = *(u32 *)((u8 *)a2p + 4);
+        sp[0] = (*(u32 *)((u8 *)a2p + 0) != 0) ? 1u : 0u;
+        sp[1] = (in == 0) ? 0u : (in == 1) ? 1u : 0xffffu;
+        ret = wlanHwDispatch(ctx->hwDev, (cmd == 514) ? 263 : 264, sp);
+        if (ret != 0) goto l533c;
+        if (cmd != 513) goto l533c;
+        {
+            u32 o = sp[1];
+            *(u32 *)((u8 *)a2p + 4) = (o == 0) ? 0u : (o == 1) ? 1u : 255u;
+        }
+        goto l533c;
+    }
+
+    if (cmd == 516) {               /* 0x64c8: program rate, cache its readback */
+        u32 hwv = g_wlanRateLut[*(u32 *)a2p];
+        ret = wlanHwDispatch(ctx->hwDev, 267, &hwv);
+        if (ret != 0) goto leave;
+        *(u32 *)((u8 *)ctx + 0xA8) = g_wlanRateMap[hwv];
+        {
+            u32 want = g_wlanRateLut[*(u32 *)a2p];
+            u32 i;
+            for (i = 0; i < 3; i++)
+                if (g_wlanRateLut[i] == want) break;
+            *(u32 *)a2p = i;
+        }
+        goto leave;
+    }
+    if (cmd == 515) {               /* 0x6578: report cached rate's table index */
+        u32 want = g_wlanRateLut[*(u32 *)((u8 *)ctx + 0xA8)];
+        u32 i;
+        for (i = 0; i < 3; i++)
+            if (g_wlanRateLut[i] == want) break;
+        *(u32 *)a2p = i;
+        goto leave;
+    }
+
+    if (cmd >= 528 && cmd <= 533) { /* 0x6590 / 0x6638: hw register get/set pairs */
+        u8 sp[8];                   /* [0..1] half in, [4..7] word in/out */
+        *(u16 *)sp = (u16)*(u32 *)a2p;
+        *(u32 *)(sp + 4) = *(u32 *)((u8 *)a2p + 4);
+        if ((cmd & 1) == 0) {       /* even command: read the value back */
+            wlanHwDispatch(ctx->hwDev, (u32)cmd - 6, sp);
+            *(u32 *)((u8 *)a2p + 4) = *(u32 *)(sp + 4);
+        } else {                    /* odd command: write only */
+            wlanHwDispatch(ctx->hwDev, (u32)cmd - 6, sp);
+        }
+        goto leave;
+    }
+
+    if (cmd == 258) {               /* 0x5b78: push changed config fields to hw */
+        u8 *req = *(u8 **)a3p;
+        /* channel: if the code changed, look it up and program it */
+        if (req[17] != g_wlanChanCfg[*(u32 *)((u8 *)ctx + 0xAC)].code) {
+            u32 i;
+            for (i = 0; i < 13; i++) {
+                if (g_wlanChanCfg[i].code == req[17]) {
+                    u32 v = g_wlanChanCfg[i].val;
+                    ret = wlanHwDispatch(ctx->hwDev, 259, &v);
+                    if (ret == 0)
+                        *(u32 *)((u8 *)ctx + 0xAC) = v;
+                    break;
+                }
+            }
+        }
+        /* rate: scale the requested rate by the hw's divisor and program it */
+        if (req[16] != *((u8 *)ctx + 0xB3)) {
+            u8 sp[4];
+            u32 div;
+            sp[0] = 0;
+            wlanHwDispatch(ctx->hwDev, 262, sp);
+            div = 256u / sp[0];
+            sp[1] = (u8)(req[16] / div);
+            ret = wlanHwDispatch(ctx->hwDev, 261, sp);
+            if (ret == 0) {
+                *((u8 *)ctx + 0xB2) = sp[1];
+                *((u8 *)ctx + 0xB3) = req[16];
+            }
+        }
+        /* three scalar config fields, each via a type-257 descriptor write */
+        if (*(u32 *)(req + 4) != (u32)*(u16 *)((u8 *)ctx + 0xCA)) {
+            u8 vbuf[4];
+            struct { u32 tag; u32 len; void *buf; } d;
+            d.tag = 0x02010101; d.len = 2; d.buf = vbuf;
+            vbuf[0] = req[4];
+            ret = wlanHwDispatch(ctx->hwDev, 257, &d);
+            if (ret == 0)
+                *(u16 *)((u8 *)ctx + 0xCA) = *(u16 *)(req + 4);
+        }
+        if (*(u32 *)(req + 8) != (u32)*(u16 *)((u8 *)ctx + 0xC8)) {
+            u8 vbuf[4];
+            struct { u32 tag; u32 len; void *buf; } d;
+            d.tag = 0x02010104; d.len = 2; d.buf = vbuf;
+            vbuf[0] = req[8];
+            ret = wlanHwDispatch(ctx->hwDev, 257, &d);
+            if (ret == 0)
+                *(u16 *)((u8 *)ctx + 0xC8) = *(u16 *)(req + 8);
+        }
+        if (*(u32 *)(req + 12) != (u32)*((u8 *)ctx + 0xCC)) {
+            u8 vbuf[4];
+            struct { u32 tag; u32 len; void *buf; } d;
+            d.tag = 0x02010102; d.len = 1; d.buf = vbuf;
+            vbuf[0] = req[12];
+            ret = wlanHwDispatch(ctx->hwDev, 257, &d);
+            if (ret == 0)
+                *((u8 *)ctx + 0xCC) = req[12];
+        }
+        *(u16 *)((u8 *)ctx + 0xCE) = *(u16 *)(req + 18);
+        *(u16 *)((u8 *)ctx + 0xD0) = *(u16 *)(req + 20);
+        *(u16 *)((u8 *)ctx + 0xD2) = *(u16 *)(req + 22);
+        goto l533c;
+    }
+
+    if (cmd == 259) {               /* 0x5d7c: report current config into the struct */
+        u8 *req = *(u8 **)a3p;
+        *(u32 *)(req + 16) = 0;
+        *(u32 *)(req + 20) = 0;
+        *(u32 *)(req + 12) = 0;
+        *(u32 *)(req + 0)  = 1500;
+        *(u32 *)(req + 4)  = *(u16 *)((u8 *)ctx + 0xCA);
+        *(u32 *)(req + 8)  = *(u16 *)((u8 *)ctx + 0xC8);
+        *(u32 *)(req + 12) = *((u8 *)ctx + 0xCC);
+        req[16] = *((u8 *)ctx + 0xB3);
+        req[17] = g_wlanChanCfg[*(u32 *)((u8 *)ctx + 0xAC)].code;
+        *(u16 *)(req + 18) = *(u16 *)((u8 *)ctx + 0xCE);
+        *(u16 *)(req + 20) = *(u16 *)((u8 *)ctx + 0xD0);
+        *(u16 *)(req + 22) = *(u16 *)((u8 *)ctx + 0xD2);
+        goto leave;
+    }
+
+    if (cmd == 265) {               /* 0x607c: probe hw capability 260 */
+        u32 v;
+        ret = wlanHwDispatch(ctx->hwDev, 260, &v);
+        if (ret == 0)
+            *(u32 *)a2p = 6;
+        else
+            *(u32 *)a2p = v;
+        goto l533c;
+    }
+
+    if (cmd == 769) {               /* 0x6734: stop the running scan/operation */
+        void *hw = ctx->hwDev;
+        u8  sp208[4];
+        u16 sp370 = 1;
+        u32 sp596 = 0;
+        u16 sil;
+
+        wlanHwDispatch(hw, 773, &sp370);
+        {
+            u32 d  = *(u32 *)((u8 *)hw + 0x564);
+            u32 ms = (d * 10u < 500u) ? d * 10u : 500u;
+            sceKernelDelayThread(ms * 1000u);
+        }
+        ret = wlanHwDispatch(hw, 770, 0);
+        if (ret != 0) {
+            sub_724c(ctx, 0);
+            ret = (s32)0x80410d15;
+        } else if (*(u32 *)((u8 *)hw + 0x570) != 0) {
+            sp208[1] = *((u8 *)ctx + 0xB2);
+            wlanHwDispatch(hw, 261, sp208);
+        }
+        /* drain and free the queued frame list */
+        if (*(u32 *)((u8 *)hw + 0x55c) != 0) {
+            s32 n = *(s16 *)((u8 *)hw + 0x54a);
+            if (n > 0) {
+                void **arr = *(void ***)((u8 *)hw + 0x55c);
+                s32 i = 0;
+                do {
+                    sub_3560(ctx, arr[i]);
+                    i++;
+                } while (i < (s32)*(s16 *)((u8 *)hw + 0x54a));
+            }
+            sub_8bd4(ctx);
+            *(u32 *)((u8 *)hw + 0x55c) = 0;
+        }
+        if (*(u32 *)((u8 *)hw + 0x560) != 0) {
+            sub_3560(ctx, *(void **)((u8 *)hw + 0x560));
+            *(u32 *)((u8 *)hw + 0x560) = 0;
+        }
+        ctx->flags &= ~0x800u;
+        sil = *(u16 *)((u8 *)hw + 0x7C);
+        if (sil == 0x1b11 || sil == 0x1b18)
+            wlanHwDispatch((void *)*(u32 *)((u8 *)ctx + 0xC0), 1540, &sp596);
+        {
+            s32 r8 = wlanHwDispatch(hw, 8, 0);
+            if (r8 != 0) {
+                /* map the hw error; -301 for the "already stopped" code */
+                (void)((r8 == (s32)0x80410d11) ? -301 : -1);
+                sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+                ctx->flags &= ~8u;
+                sub_33dc(ctx, 0);
+            } else {
+                ctx->flags &= ~8u;
+                sub_33dc(ctx, 0);
+                sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+                ctx->flags &= ~8u;
+                sub_33dc(ctx, 0);
+            }
+        }
+        if (*(u32 *)((u8 *)hw + 0xDC) != 0)
+            ((void (*)(void *, s32))*(void **)((u8 *)hw + 0xDC))(hw, 1);
+        ctx->flags &= ~0x100u;
+        goto l533c;
+    }
+
+    if (cmd == 768) {               /* 0x693c: build and submit a join/associate request */
+        u8   *p  = *(u8 **)a3p;
+        void *ie = *(void **)((u8 *)a3p + 4);
+        void *hw;
+        u8   *b;
+        u32   cnt = (p[0x44] < 17) ? p[0x44] : 16;
+        s32   b18;
+        u32   sp592;
+
+        b  = (u8 *)sub_8b70(ctx, 0xac);
+        b18 = sub_8b18((void *)((u8 *)ctx + 0x1b4));
+        hw = ctx->hwDev;
+        if (b18 != 0) {
+            u8 *node;
+            while ((node = (u8 *)sub_8ac0((void *)((u8 *)ctx + 0x1b4))) != 0) {
+                s32 r = ((s32 (*)(void *, u32, u32))*(void **)((u8 *)hw + 0xc8))
+                            (hw, *(u32 *)(node + 16), *(u32 *)(node + 12));
+                if (r < 0) {
+                    sub_8a6c((void *)((u8 *)ctx + 0x1b4), node);
+                    break;
+                }
+                sub_3560(ctx, (void *)*(u32 *)(node + 16));
+            }
+        }
+        memset(b, 0, 0xac);
+        if (*(u32 *)((u8 *)hw + 0xdc) != 0)
+            ((void (*)(void *, s32))*(void **)((u8 *)hw + 0xdc))(hw, -2);
+        ctx->flags |= 0x100u;
+        sub_2afc(ctx);
+
+        /* pack the fixed header from the caller's parameter block */
+        b[0] = (p[0x42] != 0) ? 1 : 0;
+        b[1] = p[0x43];
+        b[2] = (u8)cnt;
+        b[3] = p[0x0d];
+        b[4] = (p[0x45] != 0) ? 0 : 1;
+        b[5] = p[0x46];
+        b[6] = p[0x47];
+        b[7] = p[0x48];
+        *(u32 *)(b + 8)  = *(u16 *)(p + 0x4c);
+        *(u32 *)(b + 12) = *(u16 *)(p + 0x4e);
+        *(u16 *)(b + 16) = p[0x0c];
+        __builtin_memcpy(b + 18, p + 14, 32);
+        __builtin_memcpy(b + 50, p, 4);
+        *(u16 *)(b + 54) = *(u16 *)(p + 4);
+        *(u16 *)(b + 56) = *(u16 *)(p + 0x2e);
+        *(void **)(b + 60) = (void *)(p + 0x30);
+        *(u16 *)(b + 64) = *(u16 *)(p + 0x4a);
+        {
+            u32 lim = *(u16 *)(p + 0x40);
+            if (lim >= 257) lim = 256;
+            *(u16 *)(b + 66) = (u16)(lim + 24);
+        }
+        __builtin_memcpy(b + 68, p + 6, 4);
+        *(u16 *)(b + 72) = *(u16 *)(p + 0x0a);
+        memcpy(b + 74, ie, cnt * 6);
+
+        {
+            u32 tmo = cnt * 3000000u;
+            if (tmo < 10000000u) tmo = 10000000u;
+            sp592 = tmo;
+        }
+        wlanHwDispatch(hw, 1281, &sp592);
+        ret = wlanHwDispatch(hw, 769, b);
+        if (ret != 0)
+            goto c768_error;
+
+        ctx->flags |= 0x800u;
+        if (*(u16 *)((u8 *)hw + 0x568) != 0) {
+            if (wlanHwDispatch(hw, 774, (void *)((u8 *)hw + 0x568)) < 0)
+                goto c768_abort;
+        }
+        if (*(u16 *)((u8 *)hw + 0x56a) != 0) {
+            if (wlanHwDispatch(hw, 775, (void *)((u8 *)hw + 0x56a)) < 0)
+                goto c768_abort;
+        }
+        if (*(u16 *)((u8 *)hw + 0x56c) != 0) {
+            u16 bcn = (u16)(sp592 / ((u32)*(u16 *)(p + 0x4e) * 1000u));
+            if (wlanHwDispatch(hw, 776, &bcn) < 0)
+                goto c768_abort;
+        }
+        *(u32 *)((u8 *)hw + 0x564) =
+            (u32)*(u16 *)(p + 0x4c) + (u32)*(u16 *)(p + 0x4e);
+        goto c768_finish;
+
+    c768_abort:
+        wlanHwDispatch(hw, 770, 0);
+        ret = (s32)0x80410d0d;
+    c768_error:
+        if (*(u32 *)((u8 *)hw + 0xdc) != 0)
+            ((void (*)(void *, s32))*(void **)((u8 *)hw + 0xdc))(hw, 1);
+        ctx->flags &= ~0x100u;
+        if (*(u32 *)((u8 *)hw + 0x55c) != 0) {
+            s32 n = *(s16 *)((u8 *)hw + 0x54a);
+            if (n > 0) {
+                void **arr = *(void ***)((u8 *)hw + 0x55c);
+                s32 i = 0;
+                do {
+                    sub_3560(ctx, arr[i]);
+                    i++;
+                } while (i < (s32)*(s16 *)((u8 *)hw + 0x54a));
+            }
+            sub_8bd4(ctx);
+            *(u32 *)((u8 *)hw + 0x55c) = 0;
+        }
+        if (*(u32 *)((u8 *)hw + 0x560) != 0) {
+            sub_3560(ctx, *(void **)((u8 *)hw + 0x560));
+            *(u32 *)((u8 *)hw + 0x560) = 0;
+        }
+    c768_finish:
+        wlanHwDispatch(hw, 1281, 0);
+        sub_8bd4(ctx);
+        goto l533c;
+    }
+
+    if (cmd == 1024) {              /* 0x6fc8: power down the radio (unrolled 3x) */
+        void *hw = ctx->hwDev;
+        u16 sil;
+        s32 r8;
+        u32 b0 = 0, b1 = 0, b2 = 0;
+
+        sil = *(u16 *)((u8 *)hw + 0x7C);
+        if (sil == 0x1b11 || sil == 0x1b18)
+            wlanHwDispatch(hw, 1540, &b0);
+        r8 = wlanHwDispatch(hw, 8, 0);
+        if (r8 != 0) {
+            (void)((r8 == (s32)0x80410d11) ? -301 : -1);
+        } else {
+            ctx->flags &= ~8u;
+            sub_33dc(ctx, 0);
+        }
+
+        sil = *(u16 *)((u8 *)hw + 0x7C);
+        if (sil == 0x1b11 || sil == 0x1b18)
+            wlanHwDispatch(hw, 1540, &b1);
+        r8 = wlanHwDispatch(hw, 8, 0);
+        if (r8 != 0) {
+            (void)((r8 == (s32)0x80410d11) ? -301 : -1);
+        } else {
+            ctx->flags &= ~8u;
+            sub_33dc(ctx, 0);
+        }
+
+        sil = *(u16 *)((u8 *)hw + 0x7C);
+        if (sil == 0x1b11 || sil == 0x1b18)
+            wlanHwDispatch(hw, 1540, &b2);
+        r8 = wlanHwDispatch(hw, 8, 0);
+        if (r8 != 0) {
+            (void)((r8 == (s32)0x80410d11) ? -301 : -1);
+        } else {
+            ctx->flags &= ~8u;
+            sub_33dc(ctx, 0);
+        }
+        goto leave;
+    }
+
+    if (cmd == 1281) {              /* 0x6d64: program the packet filter / power mode */
+        void *hw = ctx->hwDev;
+        u8  sp496[36];              /* [0] = mode, [1..32] = copied parameter block */
+        u16 sp612;
+        u8  mode;
+
+        if (*((u8 *)ctx + 0x96) != 0) {
+            u8 f = *((u8 *)ctx + 0x97);
+            mode = (f & 4) ? 1 : 2;
+        } else if (*((u8 *)ctx + 0x90) != 0) {
+            u8 f = *((u8 *)ctx + 0x91);
+            mode = (f & 4) ? 1 : 2;
+        } else {
+            u32 d = *(u32 *)((u8 *)ctx + 0xd8);
+            if (d == 2)      mode = 1;
+            else if (d == 4) mode = 2;
+            else             mode = 0;
+        }
+        sp496[0] = mode;
+        __builtin_memcpy(sp496 + 1, (u8 *)a2p + 16, 32);
+        wlanHwDispatch(hw, 1038, sp496);
+        if ((ctx->flags & 0x8040u) != 0x8040u)
+            goto leave;
+        sp612 = 1;
+        wlanHwDispatch(hw, 12, &sp612);
+        ctx->flags &= ~0x8000u;
+        sub_3448(ctx);
+        goto l533c;
+    }
+
+    if (cmd == 1280) {              /* 0x6ea8: flush the queue and program the filter */
+        void *hw;
+        u8  sp448[36];
+        s32 b18;
+        u8  mode;
+        u32 d;
+
+        b18 = sub_8b18((void *)((u8 *)ctx + 0x1b4));
+        hw = ctx->hwDev;
+        if (b18 != 0) {
+            u8 *node;
+            while ((node = (u8 *)sub_8ac0((void *)((u8 *)ctx + 0x1b4))) != 0) {
+                s32 r = ((s32 (*)(void *, u32, u32))*(void **)((u8 *)hw + 0xc8))
+                            (hw, *(u32 *)(node + 16), *(u32 *)(node + 12));
+                if (r < 0) {
+                    sub_8a6c((void *)((u8 *)ctx + 0x1b4), node);
+                    break;
+                }
+                sub_3560(ctx, (void *)*(u32 *)(node + 16));
+            }
+            ctx->flags &= ~0x100u;
+        }
+        d = *(u32 *)((u8 *)ctx + 0xd8);
+        if (d == 2)      mode = 1;
+        else if (d == 4) mode = 2;
+        else             mode = 0;
+        sp448[0] = mode;
+        __builtin_memcpy(sp448 + 1, (u8 *)a2p + 16, 32);
+        wlanHwDispatch(hw, 1036, sp448);
+        goto leave;
+    }
+
+    goto leave;     /* cmd 0 and every unhandled command */
+
+    /* ===== shared cmd4 (and cmd3 via l533c) cleanup / leave tails ===== */
+l5398:  /* cmd4, ctx[0xC4]==1: issue a deauth (hw 4), optional hw 12 first */
+    {
+        void *hw = ctx->hwDev;
+        u8 *db;
+        s32 r4;
+        s32 deauthState;
+        if (ctx->flags & 0x40) {
+            u16 w = (u16)ctx->flags;
+            wlanHwDispatch(hw, 12, &w);
+        }
+        db = (u8 *)sub_8b70(ctx, 8);
+        *(u16 *)(db + 0) = 0; *(u16 *)(db + 2) = 0;
+        *(u16 *)(db + 4) = 0; *(u16 *)(db + 6) = 0;
+        __builtin_memcpy(db + 0, (u8 *)ctx + 12, 4);
+        *(u16 *)(db + 4) = *(u16 *)((u8 *)ctx + 16);
+        *(u16 *)(db + 6) = (u16)(*(u32 *)((u8 *)ctx + 0xC4));
+        ctx->flags |= 4;
+        r4 = wlanHwDispatch(ctx->hwDev, 4, db);
+        if (r4 == 0) {
+            u32 f = ctx->flags;
+            f &= ~1u;
+            sub_33dc(ctx, 0);
+            ctx->flags = f;
+            ret = (s32)(*(u32 *)((u8 *)ctx + 0xC4));
+            deauthState = ret;
+        } else {
+            *(s32 *)((u8 *)a2p + 16) =
+                (r4 == (s32)0x80410d11) ? -301 : -1;
+            ret = (s32)0x80410d0a;
+            deauthState = ret;
+        }
+        /* l5428: drop the "associated" flag, free the deauth buffer */
+        {
+            u32 g = ctx->flags;
+            g &= ~4u;
+            sub_34d4(ctx);
+            ctx->flags = g;
+        }
+        sub_8bd4(ctx);
+        if (deauthState != 0)
+            goto l52f8;
+        /* l5450: s0==0 path -- build and send an (re)associate frame (hw 11) */
+        {
+            u8 *rb = (u8 *)sub_8b70(ctx, 8);
+            *(u16 *)(rb + 0) = 0; *(u16 *)(rb + 2) = 0;
+            *(u16 *)(rb + 4) = 0; *(u16 *)(rb + 6) = 0;
+            __builtin_memcpy(rb + 0, (u8 *)ctx + 12, 4);
+            rb[4] = *((u8 *)ctx + 16);
+            rb[5] = *((u8 *)ctx + 17);
+            *(u16 *)(rb + 6) = 3;
+            wlanHwDispatch(ctx->hwDev, 11, rb);
+            ret = sub_8bd4(ctx);
+            if (ret < 0)
+                goto l52f8;
+            /* l54bc: reset descriptor state (same shape as l5738) */
+            {
+                u32 st = *(u32 *)((u8 *)ctx + 0xD4);
+                if (st == 1) {
+                    u8 tmp[160];
+                    u8 *p;
+                    s32 i;
+                    __builtin_memset(tmp, 0, 160);
+                    sub_4f7c(ctx, tmp);
+                    *(u32 *)((u8 *)ctx + 0xE0) = 0;
+                    *(u32 *)((u8 *)ctx + 0xC0) &= ~8u;
+                    p = (u8 *)ctx + 0xE4;
+                    for (i = 3; i >= 0; i--) {
+                        *(u32 *)(p + 0) = 0; *(u32 *)(p + 4) = 0;
+                        *(u32 *)(p + 8) = 0; *(u32 *)(p + 12) = 0;
+                        *(u32 *)(p + 16) = 0;
+                        p += 20;
+                    }
+                    *(u32 *)((u8 *)ctx + 0xD4) = 0;
+                } else if (st == 3) {
+                    u32 z = 0;
+                    wlanHwDispatch(ctx->hwDev, 1027, &z);
+                    *(u32 *)((u8 *)ctx + 0xD4) = 0;
+                } else {
+                    *(u32 *)((u8 *)ctx + 0xD4) = 0;
+                }
+            }
+        }
+        /* l52f0: join after the reassoc build / descriptor reset */
+        if (ret != 0)
+            goto l52f8;
+        goto l5300;
+    }
+l52f8:
+    sub_724c(ctx, 0);
+    goto l5300;
+l52e4:
+    sub_4f50(ctx, *(u32 *)((u8 *)ctx + 0xC0));
+    if (ret != 0)
+        sub_724c(ctx, 0);
+    /* fall through */
+l5300:
+    sub_2afc(ctx);
+    __builtin_memset((u8 *)ctx + 8, 0, 152);
+    sub_36a8(ctx);
+    *(u16 *)((u8 *)ctx + 0x15C) = 0;
+    sub_34d4(ctx);
+    *(u16 *)((u8 *)ctx + 0x15E) = 0;
+    ctx->flags &= ~0x400u;
+    /* fall through to l533c */
+l533c:
+    if (ret >= 0)
+        goto leave;
+l5344:
+    dcmd = 4;
+    darg = ret;
+    goto leave;
+
+leave:
+    intr = sceKernelCpuSuspendIntr();
+    if (*(u32 *)((u8 *)ctx + 0x188) != 0)
+        sceNetIfhandle_driver_F94BAF52((void *)((u8 *)ctx + 0x188), dcmd, darg);
+    sceKernelCpuResumeIntr(intr);
+    wlanUnlock(ctx);
+    return ret;
 }
 
 /* 0x724c: set the chip's operating mode. Allocates a 4-byte command buffer,
