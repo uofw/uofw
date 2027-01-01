@@ -506,6 +506,13 @@ s32 sub_10ab8(void *hwDev, s32 chan);
 s32 sub_f550(void *hwDev, s32 mode);
 s32 sub_fa1c(void *hwDev, const u8 *src, s32 val);
 s32 sub_fc5c(void *hwDev, const u8 *src, s32 val);
+s32 sub_10c5c(void *hwDev, s32 p1, s32 p2, s32 p3);
+s32 sub_10d68(void *hwDev, s32 p1, s32 p2, s32 p3);
+s32 sub_10e64(void *hwDev, s32 p1, s32 p2);
+s32 sub_10f54(void *hwDev, s32 p1, s32 p2);
+s32 sub_1139c(void *hwDev, s32 p1, const u8 *src);
+s32 sub_114d8(void *hwDev, s32 p1, const u8 *src);
+s32 sub_1160c(void *hwDev, s32 p1, s32 p2);
 
 /*
  * Attach the WLAN device to the sceNetIfhandle network-interface layer.
@@ -7241,6 +7248,254 @@ void sub_b398(void *buf, s32 len)
     b[14] = (u8)v;
     sub_b398(b, 16);
     sub_f228(hwDev, b, 16);
+    return 0;
+}
+
+/*
+ * 0x10c5c: control command (opcode 65, 12-byte body). p2 selects a bit mask
+ * (1 << p2); byte 8 flags p1==0, byte 10 always carries the mask and byte 11
+ * carries it only when p3==1.
+ */
+/* 0x10c5c */ __attribute__((noipa)) s32 sub_10c5c(void *hwDev, s32 p1, s32 p2, s32 p3)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 mask = 1u << (p2 & 31);
+    u32 seq;
+
+    memset(b, 0, 12);
+    b[0] = 65;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[9] = 0;
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[8] = (p1 == 0) ? 1 : 0;
+    b[4] = (u8)seq;
+    b[10] = (u8)mask;
+    b[11] = (p3 == 1) ? (u8)mask : 0;
+    sub_b398(b, 12);
+    sub_f228(hwDev, b, 12);
+    return 0;
+}
+
+/*
+ * 0x10d68: control command (opcode 66, 12-byte body). Byte 8 flags p1==0,
+ * byte 10 carries p2, byte 11 flags p3!=0.
+ */
+/* 0x10d68 */ __attribute__((noipa)) s32 sub_10d68(void *hwDev, s32 p1, s32 p2, s32 p3)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 seq;
+
+    memset(b, 0, 12);
+    b[0] = 66;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[8] = (p1 == 0) ? 1 : 0;
+    b[11] = (p3 != 0) ? 1 : 0;
+    b[4] = (u8)seq;
+    b[10] = (u8)p2;
+    b[9] = 0;
+    sub_b398(b, 12);
+    sub_f228(hwDev, b, 12);
+    return 0;
+}
+
+/*
+ * 0x10e64: control command (opcode 71, 12-byte body). Byte 8 flags p1!=0,
+ * bytes 10..11 carry the 16-bit p2. Returns the transmit status.
+ */
+/* 0x10e64 */ __attribute__((noipa)) s32 sub_10e64(void *hwDev, s32 p1, s32 p2)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x = (u32)p2 & 0xffff;
+    u32 seq;
+
+    memset(b, 0, 12);
+    b[0] = 71;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[8] = (p1 != 0) ? 1 : 0;
+    b[11] = (u8)(x >> 8);
+    b[4] = (u8)seq;
+    b[10] = (u8)x;
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[9] = 0;
+    sub_b398(b, 12);
+    return sub_f228(hwDev, b, 12);
+}
+
+/*
+ * 0x10f54: control command (opcode 47, 12-byte body) carrying the 16-bit p1 in
+ * bytes 8..9. When p1==1 byte 10 additionally flags p2!=0.
+ */
+/* 0x10f54 */ __attribute__((noipa)) s32 sub_10f54(void *hwDev, s32 p1, s32 p2)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x = (u32)p1 & 0xffff;
+    u32 seq;
+
+    memset(b, 0, 12);
+    b[0] = 47;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[8] = (u8)x;
+    b[9] = (u8)(x >> 8);
+    if (x == 1)
+        b[10] = (p2 == 0) ? 0 : 1;
+    sub_b398(b, 12);
+    sub_f228(hwDev, b, 12);
+    return 0;
+}
+
+/*
+ * 0x1139c: control command (opcode 121, 41-byte body, padded to 44). Carries
+ * the 16-bit p1 in bytes 8..9; when p1==1 a 29-byte record from *src is copied
+ * into bytes 12..40.
+ */
+/* 0x1139c */ __attribute__((noipa)) s32 sub_1139c(void *hwDev, s32 p1, const u8 *src)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x = (u32)p1 & 0xffff;
+    u32 seq;
+
+    memset(b, 0, 41);
+    b[0] = 121;
+    b[2] = 41;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[8] = (u8)x;
+    b[9] = (u8)(x >> 8);
+    if (x == 1)
+        __builtin_memcpy(b + 12, src, 29);
+    sub_b398(b, 44);
+    sub_f228(hwDev, b, 44);
+    return 0;
+}
+
+/*
+ * 0x114d8: control command (opcode 122, 16-byte body). Carries the 16-bit p1
+ * in bytes 8..9; when p1==1 a 6-byte address from *src fills bytes 10..15.
+ */
+/* 0x114d8 */ __attribute__((noipa)) s32 sub_114d8(void *hwDev, s32 p1, const u8 *src)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x = (u32)p1 & 0xffff;
+    u32 seq;
+
+    memset(b, 0, 16);
+    b[0] = 122;
+    b[2] = 16;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[8] = (u8)x;
+    b[9] = (u8)(x >> 8);
+    if (x == 1)
+        __builtin_memcpy(b + 10, src, 6);
+    sub_b398(b, 16);
+    sub_f228(hwDev, b, 16);
+    return 0;
+}
+
+/*
+ * 0x1160c: control command (opcode 123, 12-byte body). Carries the 16-bit p1
+ * in bytes 8..9; when p1==1 bytes 10..11 carry the 16-bit p2.
+ */
+/* 0x1160c */ __attribute__((noipa)) s32 sub_1160c(void *hwDev, s32 p1, s32 p2)
+{
+    void *chip = *(void **)((u8 *)hwDev + 0xB8);
+    u8 *buf = *(u8 **)((u8 *)chip + 0x40);
+    u8 *b = buf + 4;
+    u32 x = (u32)p1 & 0xffff;
+    u32 y = (u32)p2 & 0xffff;
+    u32 seq;
+
+    memset(b, 0, 12);
+    b[0] = 123;
+    b[2] = 12;
+    b[1] = 0;
+    b[3] = 0;
+    seq = g_wlanTxSeqNo;
+    if ((seq & 0xffff) == 0xffff) {
+        g_wlanTxSeqNo = 0;
+        seq = 0;
+    } else {
+        g_wlanTxSeqNo = (u16)(seq + 1);
+    }
+    b[5] = (u8)((seq & 0xffff) >> 8);
+    b[4] = (u8)seq;
+    b[8] = (u8)x;
+    b[9] = (u8)(x >> 8);
+    if (x == 1) {
+        b[10] = (u8)y;
+        b[11] = (u8)(y >> 8);
+    }
+    sub_b398(b, 12);
+    sub_f228(hwDev, b, 12);
     return 0;
 }
 
