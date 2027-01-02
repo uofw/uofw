@@ -187,12 +187,6 @@ static SceSysEventHandler g_wlanSysEvent = {
 static u32 g_wakeUpParams[10];
 
 /*
- * Host-discover configuration parameters (40-byte module global), mirror of
- * g_wakeUpParams for the host-discover feature.
- */
-static u32 g_hostDiscoverParams[10];
-
-/*
  * Pre-built worker-thread mailbox message for the chip-fault / reset path. Word
  * +0x08 carries the command code, word +0x18 the handler state. It is posted to
  * the device mailbox from the command dispatcher when the chip reports a fault
@@ -243,8 +237,10 @@ static u32 g_wlanResetMsg[8];
 
 /*
  * 0x192d0: the live GameMode host descriptor the worker thread publishes to the
- * hardware. Flag bytes at +4/+5, 32-byte SSID at +6. Populated by the host-create
- * path (command 1536) and cleared by the teardown path (command 1537).
+ * hardware. Flag bytes at +4/+5, 32-byte SSID at +6. Populated by
+ * sceWlanSetHostDiscover (which fills it from the caller's block and queues
+ * command 1536), read by the worker's host-create path (command 1536), and
+ * cleared by the teardown path (command 1537).
  */
 static u8 g_wlanActiveHostEntry[40];
 
@@ -868,13 +864,13 @@ s32 sceWlanSetHostDiscover(s32 enable, const void *params)
     u8 *msg;
     s32 i;
 
-    if (!pspK1StaBufOk(params, sizeof g_hostDiscoverParams)) {
+    if (!pspK1StaBufOk(params, sizeof g_wlanActiveHostEntry)) {
         pspSetK1(oldK1);
         return SCE_ERROR_INVALID_POINTER;
     }
 
     for (i = 0; i < 10; i++)
-        g_hostDiscoverParams[i] = 0;
+        ((u32 *)g_wlanActiveHostEntry)[i] = 0;
 
     if (enable != 0) {
         if ((ctx->flags & 0x3000) != 0) {
@@ -884,7 +880,7 @@ s32 sceWlanSetHostDiscover(s32 enable, const void *params)
         }
 
         for (i = 0; i < 10; i++)
-            g_hostDiscoverParams[i] = ((const u32 *)params)[i];
+            ((u32 *)g_wlanActiveHostEntry)[i] = ((const u32 *)params)[i];
         ctx->flags |= 0x10000;
     } else {
         ctx->flags &= ~0x10000;
