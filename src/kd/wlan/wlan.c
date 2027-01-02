@@ -209,7 +209,7 @@ static u16 g_wlanTxSeqNo;
  * all-stations broadcast address. */
 static const u8 g_wlanBcastAddr[6] = { 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF };
 
-/* The four words of a sceWlanDrv_driver_90E5530F request, latched for the
+/* The four words of a sceWlanSetFirm request, latched for the
  * worker thread (retail .data 0x134/0x138/0x13C/0x140). */
 static s32 g_wlanReqArg0, g_wlanReqArg1, g_wlanReqArg2, g_wlanReqArg3;
 
@@ -3313,7 +3313,7 @@ s32 sceWlanGPPrevEstablishActive(void *arg)
 }
 
 /*
- * Worker behind sceWlanDrv_lib_6D5C839E (a two-argument GameMode GP operation):
+ * Worker behind sceWlanGPGetOptData (NID 0x6D5C839E, a two-argument GameMode GP operation):
  * same shape as wlanGPPrevEstablishActiveLocked but dispatches the device method
  * at hwDev+0xE4 with two caller arguments.
  */
@@ -3344,7 +3344,7 @@ static s32 wlan6D5C839ELocked(WlanContext *ctx, void *arg1, void *arg2)
     return ret;
 }
 
-s32 sceWlanDrv_lib_6D5C839E(void *arg1, void *arg2)
+s32 sceWlanGPGetOptData(void *arg1, void *arg2)
 {
     WlanContext *ctx = g_wlanCtx;
     s32 oldK1 = pspShiftK1();
@@ -3762,10 +3762,10 @@ static s32 sub_b3ec(void *hwDev, s32 a, s32 b, s32 c, s32 d)
 }
 
 /*
- * sceWlanDrv_driver_90E5530F (retail 0x3e78): forward a four-argument request to
+ * sceWlanSetFirm (NID 0x90E5530F, retail 0x3e78): forward a four-argument request to
  * the chip worker (via sub_b3ec), prepending the device object from the context.
  */
-s32 sceWlanDrv_driver_90E5530F(s32 arg0, s32 arg1, s32 arg2, s32 arg3)
+s32 sceWlanSetFirm(s32 arg0, s32 arg1, s32 arg2, s32 arg3)
 {
     WlanContext *ctx = g_wlanCtx;
 
@@ -3955,10 +3955,11 @@ out:
 }
 
 /*
- * Read back the GameMode send-throttle parameters configured by 325F7172.
+ * sceWlanGetDropRate (NID 0xB6A9700D): read back the GameMode send-throttle
+ * parameters configured by sceWlanSetDropRate.
  * Kernel-only (no K1 guard). Rejects null out-pointers.
  */
-s32 sceWlanDrv_driver_B6A9700D(u32 *outCount, u32 *outBase)
+s32 sceWlanGetDropRate(u32 *outCount, u32 *outBase)
 {
     if (outCount == NULL || outBase == NULL)
         return SCE_WLAN_ERROR_INVALID_PARAM;
@@ -3969,12 +3970,12 @@ s32 sceWlanDrv_driver_B6A9700D(u32 *outCount, u32 *outBase)
 }
 
 /*
- * Configure the GameMode send-throttle: a modulus (count, must be < 101) and a
+ * sceWlanSetDropRate (NID 0x325F7172): configure the GameMode send-throttle: a modulus (count, must be < 101) and a
  * window length in seconds (base). The GFSR pool is lazily seeded from the system
  * clock on the first call. The live parameter swap and the deadline reset run
  * with interrupts disabled. Kernel-only.
  */
-s32 sceWlanDrv_driver_325F7172(u32 count, u32 base)
+s32 sceWlanSetDropRate(u32 count, u32 base)
 {
     s32 flags;
 
@@ -4364,7 +4365,7 @@ static s32 wlanChipGpLookupAddr(void *hwDev, const void *addr)
 
 /*
  * DESC[10] (retail 0x16198), installed at hwDev+0xE4 and invoked by the
- * sceWlanDrv_lib_6D5C839E worker. Looks the address up in the same peer table;
+ * sceWlanGPGetOptData worker. Looks the address up in the same peer table;
  * on a hit, when the caller's buffer is large enough (out[0] >= 16) it copies
  * three per-peer words (record +0x08/+0x10/+0x14) into out[1..3]. Returns 0 on a
  * hit, -1 when the address is not present.
@@ -10200,7 +10201,7 @@ static s32 sub_13770(void *hwDev, void *buf, s32 len)
     return wlanHwCmdWrite(hwDev, 258, rounded16, buf);
 }
 /*
- * Chip worker behind sceWlanDrv_driver_90E5530F (retail 0x1625c): latches the
+ * Chip worker behind sceWlanSetFirm (retail 0x1625c): latches the
  * request's four words into the module request globals and marks the device
  * object as configured (hwDev+0x5ED). The return value is unused by callers.
  */
@@ -14593,18 +14594,18 @@ static SceUInt sub_4cf0(void *common)
 /* NID in sceWlanDrv_driver / across libs).                                  */
 /* ------------------------------------------------------------------------- */
 
-s32 sceWlanDrv_driver_A9E6A56D(SceSize args, void *argp) __attribute__((alias("module_start")));
+s32 sceWlanDevInit(SceSize args, void *argp) __attribute__((alias("module_start")));
 s32 sceWlanDrv_driver_1C18F5FE(void) __attribute__((alias("sceWlanDevAttach")));
 void sceWlanDrv_driver_8DF43D4C(void) __attribute__((alias("sceWlanDevDetach")));
 s32 sceWlanDrv_driver_0CAB500F(s32, const void *) __attribute__((alias("sceWlanSetWakeUp")));
 s32 sceWlanDrv_driver_58EDD140(s32, const void *) __attribute__((alias("sceWlanSetHostDiscover")));
 s32 sceWlanDrv_driver_C4BCD411(s32, s32) __attribute__((alias("sceWlanDevSetGPIO")));
 s32 sceWlanDrv_driver_67645D5F(s32) __attribute__((alias("sceWlanDevGetStateGPIO")));
-s32 sceWlanDrv_driver_EE744B5C(SceSize, void *) __attribute__((alias("module_stop")));
+s32 sceWlanDevEnd(SceSize, void *) __attribute__((alias("module_stop")));
 s32 sceWlanDrv_driver_0387523A(void) __attribute__((alias("sceWlanDevIsPowerOn")));
 s32 sceWlanDrv_driver_7C0EC2A9(void) __attribute__((alias("sceWlanDevIsGameMode")));
 s32 sceWlanDrv_driver_ED79DCD4(void *) __attribute__((alias("sceWlanGPPrevEstablishActive")));
-s32 sceWlanDrv_driver_60A078E9(void *, void *) __attribute__((alias("sceWlanDrv_lib_6D5C839E")));
+s32 sceWlanDrv_driver_60A078E9(void *, void *) __attribute__((alias("sceWlanGPGetOptData")));
 s32 sceWlanDrv_driver_EEC2F8AB(s32, void *, u32) __attribute__((alias("sceWlanGPSend")));
 s32 sceWlanDrv_driver_04DBA413(s32, void *, u32, void *) __attribute__((alias("sceWlanGPRecv")));
 s32 sceWlanDrv_driver_02E66C38(SceUID) __attribute__((alias("sceWlanGPRegisterCallback")));
