@@ -2169,7 +2169,7 @@ s32 wlanHwBlockRead(void *hwDev, void *dst, u32 len)
         u32 w;
         __builtin_memcpy(&w, scratch + wordCount * 4, 4);
         w = __builtin_bswap32(w);
-        w <<= (4 - rem);
+        w <<= (4 - rem);    /* retail 0xcc30 `sllv` shifts by (4-rem) BITS, not bytes (faithful) */
         memcpy((u8 *)dst + wordCount * 4, &w, rem);
     }
     return (s32)len;
@@ -2594,6 +2594,11 @@ s32 wlanPioBlockWrite(WlanHwXfer *x, const void *src, u32 len)
     *x->cmdReg = len | 0xA000;
     pspSync();
 
+    /*
+     * Retail 0xa944 computes the 8-byte-pair count as (len >> 3) + 1 (floor + 1),
+     * asymmetric with the read path's ceiling (wlanPioBlockRead); for an 8-aligned
+     * len retail pushes one extra pair. Reproduced verbatim (faithful to retail).
+     */
     chunks = (len >> 3) + 1;
     for (i = 0; i < chunks; i++) {
         u32 w1, w2;
@@ -6677,7 +6682,13 @@ s32 sub_11b7c(void *hwDev, const u8 *ev)
     return 0;
 }
 
-/* 0x18cc0: per-channel center-frequency table indexed by DS channel number. */
+/*
+ * 0x18cc0: per-channel center-frequency table indexed by DS channel number.
+ * Sony bug (faithful): indices 4, 5, 11 and 12 hold 10x-inflated values
+ * (24270000/24320000/24620000/24670000 instead of 2427000/2432000/2462000/
+ * 2467000) verbatim from the retail ROM (retail data 0x18cd0/0x18cd4/0x18cec/
+ * 0x18cf0). Reproduced as-is; these are not transcription errors.
+ */
 static const u32 g_wlanChannelFreq[16] = {
              0, 2412000, 2417000,  2422000, 24270000, 24320000, 2437000, 2442000,
        2447000, 2452000, 2457000, 24620000, 24670000,  2472000, 2484000, 2097168,
@@ -6960,6 +6971,12 @@ __attribute__((noipa)) static s32 sub_12e24(const u8 *src, u32 field, u32 count,
                     break;
                 }
 
+                /*
+                 * u16 wrap + unsigned `rem >= 3` / `rem < 385` checks mirror
+                 * retail (andi 0xffff at 0x12f50, sltiu at 0x12f5c/0x13050): a
+                 * malformed final IE underflows rem here exactly as retail does,
+                 * bounded only by the outer signed record budget. Faithful.
+                 */
                 rem = (u16)((rem - ieLen - 2) & 0xFFFF);
                 ie += ieLen + 2;
             }
@@ -6991,6 +7008,11 @@ s32 sub_11f90(void *hwDev, const u8 *ev)
     *(s32 *)((u8 *)msg + 16) = sub_160c8(((u32)ev[11] << 8) | ev[10]);
     len = ((u32)ev[13] << 8) | ev[12];
     *(u32 *)((u8 *)msg + 20) = len;
+    /*
+     * Sony bug (faithful): retail 0x12018 loads `li $a1, 4`, so retail too
+     * allocates a 4-byte pool block and then memcpy's `len` (event field 0x14,
+     * a 16-bit count) bytes into it. Reproduced verbatim; the `4` is retail's.
+     */
     buf = wlanAllocateBuf(ctx, 4);
     *(void **)((u8 *)msg + 24) = buf;
     memcpy(buf, ev + 14, len);
