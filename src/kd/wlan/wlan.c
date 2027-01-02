@@ -177,9 +177,12 @@ static SceSysEventHandler g_wlanSysEvent = {
 };
 
 /*
- * Wake-up configuration parameters (40-byte module global). Filled by
- * sceWlanSetWakeUp from the caller's parameter block; consumed by the
- * suspend/resume power path.
+ * 0x192a8: wake-up / retained GameMode host descriptor (40-byte module global,
+ * the module's single object at this address). sceWlanSetWakeUp clears it and,
+ * when enabling, copies the caller's 40-byte block in and sets ctx flag 0x4000;
+ * sub_45c0 re-applies it (byte fields: +4/+5 flags, 32-byte SSID at +6) when the
+ * WLAN switch is toggled back on. Retail accesses it word-wise here and byte-wise
+ * in sub_45c0, hence the u32 storage with a const u8 * view there.
  */
 static u32 g_wakeUpParams[10];
 
@@ -237,14 +240,6 @@ static u32 g_wlanAlarmMsg[9];
  * 0xE0): word[2] carries the 0x8000000E command, word[5] the caller argument,
  * word[6] the state (3 = pending, low bit marks it already queued). */
 static u32 g_wlanResetMsg[8];
-
-/*
- * 0x192a8: retained GameMode host descriptor, re-applied by sub_45c0 when the
- * WLAN switch is toggled back on. Flag bytes at +4/+5, 32-byte SSID at +6. The
- * entry is populated elsewhere (host-create path, not yet reversed); sub_45c0
- * only reads it.
- */
-static u8 g_wlanSavedHostEntry[40];
 
 /*
  * 0x192d0: the live GameMode host descriptor the worker thread publishes to the
@@ -10687,7 +10682,8 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
  * cached MAC (flags bit 0x200 clear), or this is a plain client / an explicit
  * teardown (arg != 0), it powers the interface back down (wlanHwPowerDown + sub_3e8).
  * Otherwise it rebuilds the 328-byte host descriptor from the saved entry
- * (g_wlanSavedHostEntry), tears down any active state (command 8), re-hosts the
+ * (g_wakeUpParams @ 0x192a8, populated by sceWlanSetWakeUp), tears down any
+ * active state (command 8), re-hosts the
  * BSS (command 7) and reports the new status (command 516), driving the
  * GPIO / power / LED lines across the transition. Always returns 0.
  */
@@ -10716,18 +10712,19 @@ __attribute__((noipa)) s32 sub_45c0(void *ctxp, s32 arg)
         u8 local[68];
         u8 *buf;
         s32 i, match42, ret;
+        const u8 *saved = (const u8 *)g_wakeUpParams;
 
         *(s32 *)(local + 0)  = *(s32 *)(ctx + 0x1D0);
-        *(s32 *)(local + 4)  = (g_wlanSavedHostEntry[4] != 0);
+        *(s32 *)(local + 4)  = (saved[4] != 0);
         *(s32 *)(local + 48) = 110;
         *(s32 *)(local + 52) = 120;
         *(s32 *)(local + 56) = 3000;
         *(s32 *)(local + 60) = 10;
-        *(s32 *)(local + 8)  = g_wlanSavedHostEntry[5];
-        __builtin_memcpy(local + 16, g_wlanSavedHostEntry + 6, 32);
+        *(s32 *)(local + 8)  = saved[5];
+        __builtin_memcpy(local + 16, saved + 6, 32);
         match42 = 0;
         for (i = 0; i < 32; i++)
-            if (g_wlanSavedHostEntry[6 + i] == 42)
+            if (saved[6 + i] == 42)
                 match42 = 1;
         *(s32 *)(local + 12) = match42;
         *(s32 *)(local + 64) = 0;
@@ -10753,7 +10750,7 @@ __attribute__((noipa)) s32 sub_45c0(void *ctxp, s32 arg)
 
         buf = (u8 *)sub_8b70(ctx, 328);
         memset(buf, 0, 328);
-        __builtin_memcpy(buf + 6, g_wlanSavedHostEntry + 6, 32);
+        __builtin_memcpy(buf + 6, saved + 6, 32);
         *(s32 *)(buf + 44) = 100;
         *(s32 *)(buf + 48) = 0;
         *(u32 *)(buf + 80) = 2;
