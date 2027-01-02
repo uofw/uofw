@@ -259,14 +259,14 @@ static const u32 g_18d5c[5] = { 0x14, 0x02, 0x96, 0xFFFFFFFF, 0x00 };
  * (reverse-engineering in progress). It becomes an internal static once its body
  * is reversed; the command dispatcher below reaches it only on the cmd-514 path.
  */
-s32 wlanHwReinit(void *hwDev);
+static s32 wlanHwReinit(void *hwDev);
 
 /*
  * Forward declaration for the chip-variant detection / method-table installer
  * (retail 0xba6c). Address-taken indirectly through the device object by
  * wlanHwRxThread; it installs the chip method table (retail 0x137f0..0x16198).
  */
-s32 wlanHwChipDetect(void *hwDev);
+static s32 wlanHwChipDetect(void *hwDev);
 
 /*
  * Forward declarations for the "SceWlanMac" worker-thread (sub_157c) subtree,
@@ -275,47 +275,47 @@ s32 wlanHwChipDetect(void *hwDev);
  * a final DCE pass restores static once the whole subtree is reachable. Bodies
  * are defined together just before sub_157c.
  */
-void sub_33dc(WlanContext *ctx, s32 arg);
-s32  sub_3514(s16 x);
-s32  sub_8b18(void *p);
-s32  sub_8a18(void *list, void *node);
-s32  sub_8a6c(void *list, void *node);
-void *sub_8ac0(void *list);
-void sub_ae0c(void *dev);
-void sub_adb8(void);
-s32  sub_aec8(void);
-void sub_2afc(void *ctx);
-s32  sub_4548(void);
-void sub_34d4(void *obj);
-void sub_36a8(void *obj);
-void sub_3560(void *obj, void *arg);
-s32  sub_4f50(void *ctx, u32 arg);
-s32  sub_7164(void *ctx, s32 mode);
-s32  sub_3c70(void *ctx);
-void sub_4398(void *iface, void *src, u32 len, s16 v32, s16 v34);
-s32  sub_3e8(void *ctx);
-s32  sub_3d34(const void *regInfo, s32 chan);
-s32  sub_724c(void *ctx, s32 mode);
-s32  sub_1284(void *ctx);
-s32  sub_50f0(void *ctx, s32 cmd, void *a2, void *a3);
-s32  sub_4ebc(SceSize args, void *argp);
-s32  sub_40b0(void *ctx);
-SceUInt sub_402c(void *common);
-void sub_3448(void *common);
-s32  sub_4d80(void *arg);
-s32  sub_4e9c(void **pp);
-s32  sub_4f7c(void *ctx, void *req);
-s32  sub_49d8(void *ctx, s32 mode);
-s32  sub_2b9c(void *ctx, u32 cmd);
-s32  sub_73a0(void *dst, const void *src, u32 size);
-void sub_77b8(void *dst, const void *src, u32 size);
-s32  sub_87e8(void *ctx, void *out, const void *src);
-s32  sub_7c14(void *ctx, void *hdr, const void *req, void *outBase);
-s32  sub_8058(void *ctx, void *out, const void *src);
-s32  sub_8484(void *ctx, void *out, void *src);
-s32  sub_45c0(void *ctx, s32 arg);
+static void sub_33dc(WlanContext *ctx, s32 arg);
+static s32  sub_3514(s16 x);
+static s32  sub_8b18(void *p);
+static s32  sub_8a18(void *list, void *node);
+static s32  sub_8a6c(void *list, void *node);
+static void *sub_8ac0(void *list);
+static void sub_ae0c(void *dev);
+static void sub_adb8(void);
+static s32  sub_aec8(void);
+static void sub_2afc(void *ctx);
+static s32  sub_4548(void);
+static void sub_34d4(void *obj);
+static void sub_36a8(void *obj);
+static void sub_3560(void *obj, void *arg);
+static s32  sub_4f50(void *ctx, u32 arg);
+static s32  sub_7164(void *ctx, s32 mode);
+static s32  sub_3c70(void *ctx);
+static void sub_4398(void *iface, void *src, u32 len, s16 v32, s16 v34);
+static s32  sub_3e8(void *ctx);
+static s32  sub_3d34(const void *regInfo, s32 chan);
+static s32  sub_724c(void *ctx, s32 mode);
+static s32  sub_1284(void *ctx);
+static s32  sub_50f0(void *ctx, s32 cmd, void *a2, void *a3);
+static s32  sub_4ebc(SceSize args, void *argp);
+static s32  sub_40b0(void *ctx);
+static SceUInt sub_402c(void *common);
+static void sub_3448(void *common);
+static s32  sub_4d80(void *arg);
+static s32  sub_4e9c(void **pp);
+static s32  sub_4f7c(void *ctx, void *req);
+static s32  sub_49d8(void *ctx, s32 mode);
+static s32  sub_2b9c(void *ctx, u32 cmd);
+static s32  sub_73a0(void *dst, const void *src, u32 size);
+static void sub_77b8(void *dst, const void *src, u32 size);
+static s32  sub_87e8(void *ctx, void *out, const void *src);
+static s32  sub_7c14(void *ctx, void *hdr, const void *req, void *outBase);
+static s32  sub_8058(void *ctx, void *out, const void *src);
+static s32  sub_8484(void *ctx, void *out, void *src);
+static s32  sub_45c0(void *ctx, s32 arg);
 /* Forward declaration for the worker thread's interface receive-queue drain. */
-void  sub_41c8(void *ctx);
+static void  sub_41c8(void *ctx);
 
 /* ------------------------------------------------------------------------- */
 /* Device-context primitives (small internal helpers, reused widely).        */
@@ -611,48 +611,48 @@ static s32 sub_be4(void *iface, s32 cmd, void *arg, void *arg4);
  * unused leaves do not trip -Werror=unused-function before their callers land;
  * a final commit restores static once sub_13c1c references them all.
  */
-void *sub_8b70(void *ctx, SceSize size);
-s32 sub_35e8(void *arg);
-void sub_3644(void *arg);
-s32 sub_10034(void *hwDev);
-s32 sub_109ec(void *hwDev);
-s32 sub_10810(void *hwDev);
-s32 sub_10ba0(void *hwDev);
-s32 sub_10ab8(void *hwDev, s32 chan);
-s32 sub_f550(void *hwDev, s32 mode);
-s32 sub_fa1c(void *hwDev, const u8 *src, s32 val);
-s32 sub_fc5c(void *hwDev, const u8 *src, s32 val);
-s32 sub_10c5c(void *hwDev, s32 p1, s32 p2, s32 p3);
-s32 sub_10d68(void *hwDev, s32 p1, s32 p2, s32 p3);
-s32 sub_10e64(void *hwDev, s32 p1, s32 p2);
-s32 sub_10f54(void *hwDev, s32 p1, s32 p2);
-s32 sub_1139c(void *hwDev, s32 p1, const u8 *src);
-s32 sub_114d8(void *hwDev, s32 p1, const u8 *src);
-s32 sub_1160c(void *hwDev, s32 p1, s32 p2);
-s32 sub_11720(void *hwDev, s32 p1, s32 p2);
-s32 sub_11830(void *hwDev, s32 p1, s32 p2);
-s32 sub_108e8(void *hwDev, s32 p1, s32 p2);
-s32 sub_f8b4(void *hwDev, u32 w, const u8 *src, s32 v3, s32 v4, s32 v5);
-s32 sub_fb30(void *hwDev, const u8 *src, s32 p2, s32 p3);
-s32 sub_10100(void *hwDev, s32 p1, s32 p2, u32 p3);
-s32 sub_10254(void *hwDev, s32 p1, s32 p2, u32 p3);
-s32 sub_103a8(void *hwDev, s32 p1, s32 p2, u32 p3);
-s32 sub_104fc(void *hwDev, s32 p1, s32 p2, s32 len, const u8 *src);
-s32 sub_111f4(void *hwDev, s32 p1, const u8 *src);
-s32 sub_11064(void *hwDev, s32 p1, const u8 *src);
-s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3);
-s32 sub_e298(void *hwDev, s32 p1, s32 p2);
-s32 sub_d578(void *hwDev, const u8 *arg);
-s32 sub_d844(void *hwDev, const u8 *arg);
-s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2, u32 p3, const u8 *p4);
-s32 sub_ecec(void *hwDev, u32 p1, const u8 *arg);
-s32 sub_f0a0(void *hwDev, u32 p1, s32 p2, s32 p3);
-s32 sub_e9f8(void *hwDev, s32 p1, const u8 *arg);
-s32 sub_d214(void *hwDev, s32 p1, const u8 *arg);
-s32 sub_dac4(void *hwDev, s32 p1, const u8 *arg);
-s32 sub_f640(void *hwDev, const u8 *p1);
-s32 sub_f760(void *hwDev, s32 mode, s32 p2);
-s32 sub_10648(void *hwDev, s32 p1);
+static void *sub_8b70(void *ctx, SceSize size);
+static s32 sub_35e8(void *arg);
+static void sub_3644(void *arg);
+static s32 sub_10034(void *hwDev);
+static s32 sub_109ec(void *hwDev);
+static s32 sub_10810(void *hwDev);
+static s32 sub_10ba0(void *hwDev);
+static s32 sub_10ab8(void *hwDev, s32 chan);
+static s32 sub_f550(void *hwDev, s32 mode);
+static s32 sub_fa1c(void *hwDev, const u8 *src, s32 val);
+static s32 sub_fc5c(void *hwDev, const u8 *src, s32 val);
+static s32 sub_10c5c(void *hwDev, s32 p1, s32 p2, s32 p3);
+static s32 sub_10d68(void *hwDev, s32 p1, s32 p2, s32 p3);
+static s32 sub_10e64(void *hwDev, s32 p1, s32 p2);
+static s32 sub_10f54(void *hwDev, s32 p1, s32 p2);
+static s32 sub_1139c(void *hwDev, s32 p1, const u8 *src);
+static s32 sub_114d8(void *hwDev, s32 p1, const u8 *src);
+static s32 sub_1160c(void *hwDev, s32 p1, s32 p2);
+static s32 sub_11720(void *hwDev, s32 p1, s32 p2);
+static s32 sub_11830(void *hwDev, s32 p1, s32 p2);
+static s32 sub_108e8(void *hwDev, s32 p1, s32 p2);
+static s32 sub_f8b4(void *hwDev, u32 w, const u8 *src, s32 v3, s32 v4, s32 v5);
+static s32 sub_fb30(void *hwDev, const u8 *src, s32 p2, s32 p3);
+static s32 sub_10100(void *hwDev, s32 p1, s32 p2, u32 p3);
+static s32 sub_10254(void *hwDev, s32 p1, s32 p2, u32 p3);
+static s32 sub_103a8(void *hwDev, s32 p1, s32 p2, u32 p3);
+static s32 sub_104fc(void *hwDev, s32 p1, s32 p2, s32 len, const u8 *src);
+static s32 sub_111f4(void *hwDev, s32 p1, const u8 *src);
+static s32 sub_11064(void *hwDev, s32 p1, const u8 *src);
+static s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3);
+static s32 sub_e298(void *hwDev, s32 p1, s32 p2);
+static s32 sub_d578(void *hwDev, const u8 *arg);
+static s32 sub_d844(void *hwDev, const u8 *arg);
+static s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2, u32 p3, const u8 *p4);
+static s32 sub_ecec(void *hwDev, u32 p1, const u8 *arg);
+static s32 sub_f0a0(void *hwDev, u32 p1, s32 p2, s32 p3);
+static s32 sub_e9f8(void *hwDev, s32 p1, const u8 *arg);
+static s32 sub_d214(void *hwDev, s32 p1, const u8 *arg);
+static s32 sub_dac4(void *hwDev, s32 p1, const u8 *arg);
+static s32 sub_f640(void *hwDev, const u8 *p1);
+static s32 sub_f760(void *hwDev, s32 mode, s32 p2);
+static s32 sub_10648(void *hwDev, s32 p1);
 static s32 sub_e510(void *hwDev, s32 cmd, const u8 *payload);
 
 /*
@@ -1234,7 +1234,7 @@ s32 sceWlanDevGetStateGPIO(s32 pin)
  * fault state and, the first time, posts the reset message. Always returns 0.
  * WIP: external linkage until the callers that raise these events are reversed.
  */
-s32 wlanPostEvent(WlanContext *ctx, s32 event)
+static s32 wlanPostEvent(WlanContext *ctx, s32 event)
 {
     void *msg;
 
@@ -1808,7 +1808,7 @@ s32 wlanHwReg16Write(void *hwDev, u32 reg, const u16 *pVal)
  * signature during download.
  * WIP: external linkage until the callers that use it are reversed.
  */
-s32 wlanHwReg32Read(void *hwDev, u32 reg, u32 *out)
+static s32 wlanHwReg32Read(void *hwDev, u32 reg, u32 *out)
 {
     WlanHwXfer *x = (WlanHwXfer *)((u8 *)hwDev + 0x0C);
     s32 r;
@@ -5014,7 +5014,7 @@ static const SceIntrHandler g_wlanIntrHandler = { 0xc, 2, (void *)&g_wlanIntrCb 
  * report ready, starts the receive thread and blocks on the bring-up event flag.
  * Returns 0 on success, or -1 after powering the device back down on failure.
  */
-s32 wlanHwReinit(void *hwDev)
+static s32 wlanHwReinit(void *hwDev)
 {
     u8 *d = hwDev;
     vu32 *reg24;
@@ -5136,7 +5136,7 @@ static const u16 g_wlanChipMatch[4][3] = {
  * hwDev+0xB8..0xE4. A legacy 0x0b11 revision is finally normalised to 0x1b11.
  * Returns 0 when a supported chip was found, -1 otherwise.
  */
-s32 wlanHwChipDetect(void *hwDev)
+static s32 wlanHwChipDetect(void *hwDev)
 {
     u8 *d = hwDev;
     s32 ret = -1;
@@ -7201,7 +7201,7 @@ void sub_b398(void *buf, s32 len)
 }
 
 /* 0x35e8: count ring entries at *(arg+0x140) whose first word is zero. */
-/* 0x35e8 */ __attribute__((noipa)) s32 sub_35e8(void *arg)
+/* 0x35e8 */ static __attribute__((noipa)) s32 sub_35e8(void *arg)
 {
     s32 intr = sceKernelCpuSuspendIntr();
     void **head = *(void ***)((u8 *)arg + 0x140);
@@ -7217,7 +7217,7 @@ void sub_b398(void *buf, s32 len)
 }
 
 /* 0x3644: clear the first word of every ring entry at *(arg+0x140). */
-/* 0x3644 */ __attribute__((noipa)) void sub_3644(void *arg)
+/* 0x3644 */ static __attribute__((noipa)) void sub_3644(void *arg)
 {
     s32 intr = sceKernelCpuSuspendIntr();
     void **head = *(void ***)((u8 *)arg + 0x140);
@@ -7233,7 +7233,7 @@ void sub_b398(void *buf, s32 len)
 }
 
 /* 0x8b70: allocate a packet buffer from the context VPL (NULL on failure). */
-/* 0x8b70 */ __attribute__((noipa)) void *sub_8b70(void *ctx, SceSize size)
+/* 0x8b70 */ static __attribute__((noipa)) void *sub_8b70(void *ctx, SceSize size)
 {
     void *buf = NULL;
 
@@ -7251,7 +7251,7 @@ void sub_b398(void *buf, s32 len)
  */
 
 /* 0x10034: "idle" control command (opcode 64). */
-/* 0x10034 */ __attribute__((noipa)) s32 sub_10034(void *hwDev)
+/* 0x10034 */ static __attribute__((noipa)) s32 sub_10034(void *hwDev)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7278,7 +7278,7 @@ void sub_b398(void *buf, s32 len)
 }
 
 /* 0x109ec: control command (opcode 31, 16-byte body). */
-/* 0x109ec */ __attribute__((noipa)) s32 sub_109ec(void *hwDev)
+/* 0x109ec */ static __attribute__((noipa)) s32 sub_109ec(void *hwDev)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7305,7 +7305,7 @@ void sub_b398(void *buf, s32 len)
 }
 
 /* 0x10810: control command (opcode 34, 20-byte body, sub-field 2 at byte 8). */
-/* 0x10810 */ __attribute__((noipa)) s32 sub_10810(void *hwDev)
+/* 0x10810 */ static __attribute__((noipa)) s32 sub_10810(void *hwDev)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7334,7 +7334,7 @@ void sub_b398(void *buf, s32 len)
 }
 
 /* 0x10ba0: query command (opcode 73); does not gate on the slot semaphore. */
-/* 0x10ba0 */ __attribute__((noipa)) s32 sub_10ba0(void *hwDev)
+/* 0x10ba0 */ static __attribute__((noipa)) s32 sub_10ba0(void *hwDev)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7360,7 +7360,7 @@ void sub_b398(void *buf, s32 len)
 }
 
 /* 0x10ab8: control command (opcode 40, 12-byte body) carrying a 9-bit channel. */
-/* 0x10ab8 */ __attribute__((noipa)) s32 sub_10ab8(void *hwDev, s32 chan)
+/* 0x10ab8 */ static __attribute__((noipa)) s32 sub_10ab8(void *hwDev, s32 chan)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7391,7 +7391,7 @@ void sub_b398(void *buf, s32 len)
 
 /* 0xf550: control command (opcode 5, 12-byte body); byte 8 is 1 when mode==0,
  * otherwise 2. */
-/* 0xf550 */ __attribute__((noipa)) s32 sub_f550(void *hwDev, s32 mode)
+/* 0xf550 */ static __attribute__((noipa)) s32 sub_f550(void *hwDev, s32 mode)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7423,7 +7423,7 @@ void sub_b398(void *buf, s32 len)
  * from *src and a 16-bit value. 0xfa1c uses opcode 38 and returns the transmit
  * status; 0xfc5c uses opcode 36 and returns 0.
  */
-/* 0xfa1c */ __attribute__((noipa)) s32 sub_fa1c(void *hwDev, const u8 *src, s32 val)
+/* 0xfa1c */ static __attribute__((noipa)) s32 sub_fa1c(void *hwDev, const u8 *src, s32 val)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7455,7 +7455,7 @@ void sub_b398(void *buf, s32 len)
     return sub_f228(hwDev, b, 16);
 }
 
-/* 0xfc5c */ __attribute__((noipa)) s32 sub_fc5c(void *hwDev, const u8 *src, s32 val)
+/* 0xfc5c */ static __attribute__((noipa)) s32 sub_fc5c(void *hwDev, const u8 *src, s32 val)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7493,7 +7493,7 @@ void sub_b398(void *buf, s32 len)
  * (1 << p2); byte 8 flags p1==0, byte 10 always carries the mask and byte 11
  * carries it only when p3==1.
  */
-/* 0x10c5c */ __attribute__((noipa)) s32 sub_10c5c(void *hwDev, s32 p1, s32 p2, s32 p3)
+/* 0x10c5c */ static __attribute__((noipa)) s32 sub_10c5c(void *hwDev, s32 p1, s32 p2, s32 p3)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7528,7 +7528,7 @@ void sub_b398(void *buf, s32 len)
  * 0x10d68: control command (opcode 66, 12-byte body). Byte 8 flags p1==0,
  * byte 10 carries p2, byte 11 flags p3!=0.
  */
-/* 0x10d68 */ __attribute__((noipa)) s32 sub_10d68(void *hwDev, s32 p1, s32 p2, s32 p3)
+/* 0x10d68 */ static __attribute__((noipa)) s32 sub_10d68(void *hwDev, s32 p1, s32 p2, s32 p3)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7562,7 +7562,7 @@ void sub_b398(void *buf, s32 len)
  * 0x10e64: control command (opcode 71, 12-byte body). Byte 8 flags p1!=0,
  * bytes 10..11 carry the 16-bit p2. Returns the transmit status.
  */
-/* 0x10e64 */ __attribute__((noipa)) s32 sub_10e64(void *hwDev, s32 p1, s32 p2)
+/* 0x10e64 */ static __attribute__((noipa)) s32 sub_10e64(void *hwDev, s32 p1, s32 p2)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7596,7 +7596,7 @@ void sub_b398(void *buf, s32 len)
  * 0x10f54: control command (opcode 47, 12-byte body) carrying the 16-bit p1 in
  * bytes 8..9. When p1==1 byte 10 additionally flags p2!=0.
  */
-/* 0x10f54 */ __attribute__((noipa)) s32 sub_10f54(void *hwDev, s32 p1, s32 p2)
+/* 0x10f54 */ static __attribute__((noipa)) s32 sub_10f54(void *hwDev, s32 p1, s32 p2)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7632,7 +7632,7 @@ void sub_b398(void *buf, s32 len)
  * the 16-bit p1 in bytes 8..9; when p1==1 a 29-byte record from *src is copied
  * into bytes 12..40.
  */
-/* 0x1139c */ __attribute__((noipa)) s32 sub_1139c(void *hwDev, s32 p1, const u8 *src)
+/* 0x1139c */ static __attribute__((noipa)) s32 sub_1139c(void *hwDev, s32 p1, const u8 *src)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7667,7 +7667,7 @@ void sub_b398(void *buf, s32 len)
  * 0x114d8: control command (opcode 122, 16-byte body). Carries the 16-bit p1
  * in bytes 8..9; when p1==1 a 6-byte address from *src fills bytes 10..15.
  */
-/* 0x114d8 */ __attribute__((noipa)) s32 sub_114d8(void *hwDev, s32 p1, const u8 *src)
+/* 0x114d8 */ static __attribute__((noipa)) s32 sub_114d8(void *hwDev, s32 p1, const u8 *src)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7702,7 +7702,7 @@ void sub_b398(void *buf, s32 len)
  * 0x1160c: control command (opcode 123, 12-byte body). Carries the 16-bit p1
  * in bytes 8..9; when p1==1 bytes 10..11 carry the 16-bit p2.
  */
-/* 0x1160c */ __attribute__((noipa)) s32 sub_1160c(void *hwDev, s32 p1, s32 p2)
+/* 0x1160c */ static __attribute__((noipa)) s32 sub_1160c(void *hwDev, s32 p1, s32 p2)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7740,7 +7740,7 @@ void sub_b398(void *buf, s32 len)
  * 0x11720: control command (opcode 124, 12-byte body). Carries the 16-bit p1
  * in bytes 8..9; when p1==1 byte 10 flags p2!=0.
  */
-/* 0x11720 */ __attribute__((noipa)) s32 sub_11720(void *hwDev, s32 p1, s32 p2)
+/* 0x11720 */ static __attribute__((noipa)) s32 sub_11720(void *hwDev, s32 p1, s32 p2)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7775,7 +7775,7 @@ void sub_b398(void *buf, s32 len)
  * 0x11830: control command (opcode 125, 12-byte body). Carries the 16-bit p1
  * in bytes 8..9; when p1==1 bytes 10..11 carry the 16-bit p2.
  */
-/* 0x11830 */ __attribute__((noipa)) s32 sub_11830(void *hwDev, s32 p1, s32 p2)
+/* 0x11830 */ static __attribute__((noipa)) s32 sub_11830(void *hwDev, s32 p1, s32 p2)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7813,7 +7813,7 @@ void sub_b398(void *buf, s32 len)
  * 0x108e8: control command (opcode 29, 48-byte body). Byte 8 flags p1!=1,
  * bytes 10..11 carry the 16-bit p2. Returns the transmit status.
  */
-/* 0x108e8 */ __attribute__((noipa)) s32 sub_108e8(void *hwDev, s32 p1, s32 p2)
+/* 0x108e8 */ static __attribute__((noipa)) s32 sub_108e8(void *hwDev, s32 p1, s32 p2)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7849,7 +7849,7 @@ void sub_b398(void *buf, s32 len)
  * from *src, bytes 14..15/16..17/18..19 carry the 16-bit v3/v5/v4 and bytes
  * 20..23 carry the 32-bit w. Returns the transmit status.
  */
-/* 0xf8b4 */ __attribute__((noipa)) s32 sub_f8b4(void *hwDev, u32 w, const u8 *src,
+/* 0xf8b4 */ static __attribute__((noipa)) s32 sub_f8b4(void *hwDev, u32 w, const u8 *src,
                                                  s32 v3, s32 v4, s32 v5)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
@@ -7897,7 +7897,7 @@ void sub_b398(void *buf, s32 len)
  * 8..13 carry a 6-byte address from *src, byte 14 flags p2==1 and bytes
  * 15..16 carry the 16-bit p3.
  */
-/* 0xfb30 */ __attribute__((noipa)) s32 sub_fb30(void *hwDev, const u8 *src,
+/* 0xfb30 */ static __attribute__((noipa)) s32 sub_fb30(void *hwDev, const u8 *src,
                                                  s32 p2, s32 p3)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
@@ -7936,7 +7936,7 @@ void sub_b398(void *buf, s32 len)
  * memset). Rejects p2 > 0xffff with -1. Bytes 10..11 carry the 16-bit p2;
  * when p1==1 byte 8 is set and bytes 12..15 carry the 32-bit p3.
  */
-/* 0x10100 */ __attribute__((noipa)) s32 sub_10100(void *hwDev, s32 p1, s32 p2, u32 p3)
+/* 0x10100 */ static __attribute__((noipa)) s32 sub_10100(void *hwDev, s32 p1, s32 p2, u32 p3)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -7985,7 +7985,7 @@ void sub_b398(void *buf, s32 len)
  * 0x10254: 16-byte command (opcode 26). Identical layout to sub_10100 but a
  * different opcode.
  */
-/* 0x10254 */ __attribute__((noipa)) s32 sub_10254(void *hwDev, s32 p1, s32 p2, u32 p3)
+/* 0x10254 */ static __attribute__((noipa)) s32 sub_10254(void *hwDev, s32 p1, s32 p2, u32 p3)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8034,7 +8034,7 @@ void sub_b398(void *buf, s32 len)
  * 0x103a8: 16-byte command (opcode 27). Identical layout to sub_10100 but a
  * different opcode.
  */
-/* 0x103a8 */ __attribute__((noipa)) s32 sub_103a8(void *hwDev, s32 p1, s32 p2, u32 p3)
+/* 0x103a8 */ static __attribute__((noipa)) s32 sub_103a8(void *hwDev, s32 p1, s32 p2, u32 p3)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8085,7 +8085,7 @@ void sub_b398(void *buf, s32 len)
  * 16-bit p1/p2, bytes 12..13 the payload length and bytes 14.. the payload.
  * Rejects len >= 129 with -2.
  */
-/* 0x104fc */ __attribute__((noipa)) s32 sub_104fc(void *hwDev, s32 p1, s32 p2,
+/* 0x104fc */ static __attribute__((noipa)) s32 sub_104fc(void *hwDev, s32 p1, s32 p2,
                                                    s32 len, const u8 *src)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
@@ -8130,7 +8130,7 @@ void sub_b398(void *buf, s32 len)
  * 8..9 carry the 16-bit p1; for p1 in {1,3,5,7} bytes 10..41 carry a 32-byte
  * payload from *src.
  */
-/* 0x111f4 */ __attribute__((noipa)) s32 sub_111f4(void *hwDev, s32 p1, const u8 *src)
+/* 0x111f4 */ static __attribute__((noipa)) s32 sub_111f4(void *hwDev, s32 p1, const u8 *src)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8165,7 +8165,7 @@ void sub_b398(void *buf, s32 len)
  * 0x11064: 42-byte command (opcode 52, rounded to a 44-byte transfer). Like
  * sub_111f4 but the 32-byte payload is copied only for p1 in {1,3}.
  */
-/* 0x11064 */ __attribute__((noipa)) s32 sub_11064(void *hwDev, s32 p1, const u8 *src)
+/* 0x11064 */ static __attribute__((noipa)) s32 sub_11064(void *hwDev, s32 p1, const u8 *src)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8201,7 +8201,7 @@ void sub_b398(void *buf, s32 len)
  * cleared selector; otherwise byte 8 is set and byte 10 encodes p2 (0->4,
  * 1->2) with bit 0 reflecting p3 == 1.
  */
-/* 0xe0a0 */ __attribute__((noipa)) s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3)
+/* 0xe0a0 */ static __attribute__((noipa)) s32 sub_e0a0(void *hwDev, s32 p1, s32 p2, s32 p3)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8247,7 +8247,7 @@ void sub_b398(void *buf, s32 len)
  * 0xFFFFF9FF event-flag bits are cleared. Byte 10 reflects p2 == 1. Returns a
  * negative transmit error, else 1 for the p1==3 reset and 0 otherwise.
  */
-/* 0xe298 */ __attribute__((noipa)) s32 sub_e298(void *hwDev, s32 p1, s32 p2)
+/* 0xe298 */ static __attribute__((noipa)) s32 sub_e298(void *hwDev, s32 p1, s32 p2)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8300,7 +8300,7 @@ void sub_b398(void *buf, s32 len)
  * 16-bit entry is stored little-endian into bytes 10..11; otherwise the command
  * is issued disabled with those bytes clear.
  */
-/* 0xf640 */ __attribute__((noipa)) s32 sub_f640(void *hwDev, const u8 *p1)
+/* 0xf640 */ static __attribute__((noipa)) s32 sub_f640(void *hwDev, const u8 *p1)
 {
     static const u16 codeTbl[8] = { 3, 4, 5, 6, 7, 8, 9, 10 };
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
@@ -8344,7 +8344,7 @@ void sub_b398(void *buf, s32 len)
  * {1,2,4,8}; modes >= 4 use 4. Only codes with bit0/bit1 set (modes 0 and 1)
  * carry a body: byte 8 = the code and bytes 10..11 = the 16-bit argument p2.
  */
-/* 0xf760 */ __attribute__((noipa)) s32 sub_f760(void *hwDev, s32 mode, s32 p2)
+/* 0xf760 */ static __attribute__((noipa)) s32 sub_f760(void *hwDev, s32 mode, s32 p2)
 {
     const u16 codeBits[4] = { 1, 2, 4, 8 };
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
@@ -8385,7 +8385,7 @@ void sub_b398(void *buf, s32 len)
  * carries the full resulting list. Early failures release the semaphore and
  * return a negative code or 1; success is deferred to the submit helper.
  */
-/* 0xdac4 */ __attribute__((noipa)) s32 sub_dac4(void *hwDev, s32 p1, const u8 *arg)
+/* 0xdac4 */ static __attribute__((noipa)) s32 sub_dac4(void *hwDev, s32 p1, const u8 *arg)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8475,7 +8475,7 @@ void sub_b398(void *buf, s32 len)
  * the per-domain table and clamping three dwell-time fields to 16 bits) or, in
  * the absence of a descriptor, fills in a default full-domain scan.
  */
-/* 0xd214 */ __attribute__((noipa)) s32 sub_d214(void *hwDev, s32 p1, const u8 *arg)
+/* 0xd214 */ static __attribute__((noipa)) s32 sub_d214(void *hwDev, s32 p1, const u8 *arg)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8564,7 +8564,7 @@ void sub_b398(void *buf, s32 len)
  * header; otherwise it serializes a 32-byte parameter block plus several
  * scalar fields from the caller's descriptor. Does not wait on the semaphore.
  */
-/* 0xe9f8 */ __attribute__((noipa)) s32 sub_e9f8(void *hwDev, s32 p1, const u8 *arg)
+/* 0xe9f8 */ static __attribute__((noipa)) s32 sub_e9f8(void *hwDev, s32 p1, const u8 *arg)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8613,7 +8613,7 @@ void sub_b398(void *buf, s32 len)
  * (00:50:f2) cipher suite whose type byte is selected by p2 (1 or 2) and sets
  * a presence flag from p3; otherwise it sends the bare header.
  */
-/* 0xf0a0 */ __attribute__((noipa)) s32 sub_f0a0(void *hwDev, u32 p1, s32 p2, s32 p3)
+/* 0xf0a0 */ static __attribute__((noipa)) s32 sub_f0a0(void *hwDev, u32 p1, s32 p2, s32 p3)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8663,7 +8663,7 @@ void sub_b398(void *buf, s32 len)
  * Each cipher/AKM suite's selector byte is chosen by priority-testing the bits
  * of the matching flags byte. Does not wait on the command semaphore.
  */
-/* 0xecec */ __attribute__((noipa)) s32 sub_ecec(void *hwDev, u32 p1, const u8 *arg)
+/* 0xecec */ static __attribute__((noipa)) s32 sub_ecec(void *hwDev, u32 p1, const u8 *arg)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8762,7 +8762,7 @@ void sub_b398(void *buf, s32 len)
  * resolved from the frequency at arg+76, a 6-bit flags byte from arg+48 and a
  * variable-length list of up to eight rate/flag pairs starting at arg+96.
  */
-/* 0xfd74 */ __attribute__((noipa)) s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2, u32 p3, const u8 *p4)
+/* 0xfd74 */ static __attribute__((noipa)) s32 sub_fd74(void *hwDev, const u8 *arg, u32 p2, u32 p3, const u8 *p4)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8824,7 +8824,7 @@ void sub_b398(void *buf, s32 len)
  * caller's buffer. Each record's u32 index selects a type (0..3) and a copy
  * length; non-zero types copy the record's payload into the command body.
  */
-/* 0xd844 */ __attribute__((noipa)) s32 sub_d844(void *hwDev, const u8 *arg)
+/* 0xd844 */ static __attribute__((noipa)) s32 sub_d844(void *hwDev, const u8 *arg)
 {
     const u16 typeTbl[5] = { 0, 1, 2, 3, 4 };
     const u32 lenTbl[4] = { 0, 5, 13, 16 };
@@ -8886,7 +8886,7 @@ void sub_b398(void *buf, s32 len)
  * block selected by the u32 at arg+60, and the eight low bits of the u32 at
  * arg+80 packed into one flags byte.
  */
-/* 0xd578 */ __attribute__((noipa)) s32 sub_d578(void *hwDev, const u8 *arg)
+/* 0xd578 */ static __attribute__((noipa)) s32 sub_d578(void *hwDev, const u8 *arg)
 {
     void *chip = *(void **)((u8 *)hwDev + 0xB8);
     u8 *buf = *(u8 **)((u8 *)chip + 0x40);
@@ -8943,7 +8943,7 @@ void sub_b398(void *buf, s32 len)
  * first halfword becomes bytes 8..9 and its remaining eight bytes become bytes
  * 12..19 (bytes 10..11 stay clear).
  */
-/* 0x10648 */ __attribute__((noipa)) s32 sub_10648(void *hwDev, s32 p1)
+/* 0x10648 */ static __attribute__((noipa)) s32 sub_10648(void *hwDev, s32 p1)
 {
     const u8 tpl[50] = {
         0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -10658,7 +10658,7 @@ static void *sub_8bf0(WlanContext *ctx)
 
 /* 0x33dc: notify the context's secondary event callback (ctx+0x1F4) with the
  * caller-supplied argument, if one is registered (UID > 0). */
-__attribute__((noipa)) void sub_33dc(WlanContext *ctx, s32 arg)
+static __attribute__((noipa)) void sub_33dc(WlanContext *ctx, s32 arg)
 {
     SceUID cb = *(SceUID *)((u8 *)ctx + 0x1F4);
 
@@ -10668,7 +10668,7 @@ __attribute__((noipa)) void sub_33dc(WlanContext *ctx, s32 arg)
 
 /* 0x3514: scale a 0..40 signal metric to a 0..100 percentage. Values <=0 clamp
  * to 1, values >=40 clamp to 100, otherwise (x*100)/40 truncated to a byte. */
-__attribute__((noipa)) s32 sub_3514(s16 x)
+static __attribute__((noipa)) s32 sub_3514(s16 x)
 {
     if (x <= 0)
         return 1;
@@ -10688,7 +10688,7 @@ __attribute__((noipa)) s32 sub_3514(s16 x)
  * BSS (command 7) and reports the new status (command 516), driving the
  * GPIO / power / LED lines across the transition. Always returns 0.
  */
-__attribute__((noipa)) s32 sub_45c0(void *ctxp, s32 arg)
+static __attribute__((noipa)) s32 sub_45c0(void *ctxp, s32 arg)
 {
     u8 *ctx = (u8 *)ctxp;
     void *dev = *(void **)(ctx + 0x184);
@@ -10796,7 +10796,7 @@ do_3e8:
  * exceeds 0x1FFFF the WPA (src+136) and RSN (src+142) cipher/AKM flag bytes are
  * expanded bit by bit into dst+80.. and dst+86... Inverse of the builder
  * sub_77b8; returns the signal level. */
-/* 0x73a0 */ __attribute__((noipa)) s32 sub_73a0(void *dstp, const void *srcp,
+/* 0x73a0 */ static __attribute__((noipa)) s32 sub_73a0(void *dstp, const void *srcp,
                                                  u32 size)
 {
     u8 *dst = (u8 *)dstp;
@@ -10887,7 +10887,7 @@ do_3e8:
  * 0x1FFFF and the WPA (src+80) / RSN (src+86) markers are set, their cipher and
  * AKM bitmaps are folded into the descriptor's security flag bytes (dst+136..
  * and dst+142..). Companion builder to the scan parser sub_12e24. */
-__attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
+static __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
 {
     u8 *dst = (u8 *)dstp;
     const u8 *src = (const u8 *)srcp;
@@ -10958,7 +10958,7 @@ __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
  * -1) and returns 0x80410D0B. Either way it drops the busy flag and notifies
  * the worker (sub_8bd4) on the way out.
  */
-/* 0x87e8 */ __attribute__((noipa)) s32 sub_87e8(void *ctxp, void *outp,
+/* 0x87e8 */ static __attribute__((noipa)) s32 sub_87e8(void *ctxp, void *outp,
                                                  const void *srcp)
 {
     WlanContext *ctx = (WlanContext *)ctxp;
@@ -11046,7 +11046,7 @@ __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
  * the busy flag, wakes the pool waiter (sub_8bd4) and returns the dispatch
  * result.
  */
-/* 0x8484 */ __attribute__((noipa)) s32 sub_8484(void *ctxp, void *outp,
+/* 0x8484 */ static __attribute__((noipa)) s32 sub_8484(void *ctxp, void *outp,
                                                  void *srcp)
 {
     WlanContext *ctx = (WlanContext *)ctxp;
@@ -11157,7 +11157,7 @@ __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
  * zeroed. Drops the busy flag, wakes the pool waiter (sub_8bd4) and returns the
  * hardware dispatch result.
  */
-/* 0x7c14 */ __attribute__((noipa)) s32 sub_7c14(void *ctxp, void *hdrp,
+/* 0x7c14 */ static __attribute__((noipa)) s32 sub_7c14(void *ctxp, void *hdrp,
                                                  const void *reqp, void *outbasep)
 {
     WlanContext *ctx = (WlanContext *)ctxp;
@@ -11331,7 +11331,7 @@ __attribute__((noipa)) void sub_77b8(void *dstp, const void *srcp, u32 size)
  * records -1, fires a disconnect notification (command 11) and returns -1.
  * Drops the busy flag and wakes the pool waiter (sub_8bd4) on the way out.
  */
-/* 0x8058 */ __attribute__((noipa)) s32 sub_8058(void *ctxp, void *outp,
+/* 0x8058 */ static __attribute__((noipa)) s32 sub_8058(void *ctxp, void *outp,
                                                  const void *srcp)
 {
     WlanContext *ctx = (WlanContext *)ctxp;
@@ -11498,7 +11498,7 @@ static const u32 g_wlanChanCodeTbl[3] = { 0u, 1u, 2u };
  *
  * Called by sub_724c and sub_4ebc.
  */
-/* 0x1284 */ __attribute__((noipa)) s32 sub_1284(void *ctxp)
+/* 0x1284 */ static __attribute__((noipa)) s32 sub_1284(void *ctxp)
 {
     u8 *ctx = (u8 *)ctxp;
     s8 regionByte;                                   /* ID-storage read, then discarded */
@@ -11630,7 +11630,7 @@ static const WlanChanCfg g_wlanChanCfg[13] = {
 };
 
 /* 0x50f0 */ __attribute__((noipa))
-s32 sub_50f0(void *a0p, s32 cmd, void *a2p, void *a3p)
+static s32 sub_50f0(void *a0p, s32 cmd, void *a2p, void *a3p)
 {
     WlanContext *ctx = (WlanContext *)a0p;
     s32 ret = 0;                    /* s4 */
@@ -12680,7 +12680,7 @@ leave:
  * (hwDev+192 callback, then sub_3c70 and sub_1284), marking the context ready
  * (bit 9) on success. Wakes the pool waiter (sub_8bd4) and returns the dispatch
  * result. */
-__attribute__((noipa)) s32 sub_724c(void *ctxp, s32 mode)
+static __attribute__((noipa)) s32 sub_724c(void *ctxp, s32 mode)
 {
     u8 *ctx = (u8 *)ctxp;
     u32 *buf = (u32 *)wlanAllocateBuf((WlanContext *)ctx, 4);
@@ -12726,7 +12726,7 @@ __attribute__((noipa)) s32 sub_724c(void *ctxp, s32 mode)
  * tells the hardware to abort (dispatch 0x80000002). The thread is always
  * deleted and its handle (ctx+364) cleared; a thread exit status of 1 retries
  * the whole sequence. Returns the thread's exit status, or -1 on setup error. */
-__attribute__((noipa)) s32 sub_40b0(void *ctxp)
+static __attribute__((noipa)) s32 sub_40b0(void *ctxp)
 {
     void *arg = ctxp;
     u8 *ctx = (u8 *)ctxp;
@@ -12761,7 +12761,7 @@ __attribute__((noipa)) s32 sub_40b0(void *ctxp)
  * chip capability block (hardware-dispatch command 513, same as sub_3c70:
  * ctx+184/+188/+176) and runs sub_1284. Exits the thread with status 1 if the
  * callback or sub_1284 failed, 0 otherwise. */
-__attribute__((noipa)) s32 sub_4ebc(SceSize args, void *argp)
+static __attribute__((noipa)) s32 sub_4ebc(SceSize args, void *argp)
 {
     u8 *ctx = *(u8 **)argp;
     u8 *hw = *(u8 **)(ctx + 388);
@@ -12790,7 +12790,7 @@ __attribute__((noipa)) s32 sub_4ebc(SceSize args, void *argp)
  * 5) and scans the row's 14 slots; returns 1 if the channel is listed, else 0.
  * (-fmerge-constants folds these tables onto the copies in sub_3cd8/sub_3d10,
  * matching the single shared copy in retail.) */
-__attribute__((noipa)) s32 sub_3d34(const void *regInfo, s32 chan)
+static __attribute__((noipa)) s32 sub_3d34(const void *regInfo, s32 chan)
 {
     static const u16 keys[6] = { 16, 32, 48, 49, 50, 64 };
     static const u8 chans[6][14] = {
@@ -12825,7 +12825,7 @@ __attribute__((noipa)) s32 sub_3d34(const void *regInfo, s32 chan)
  * same base/stride slot lookup used elsewhere), wakes the pool waiter (sub_8bd4),
  * clears the busy/arm flags, and notifies the chip via the hw+220 callback.
  * Finally it zeroes the four 20-byte descriptor slots at +228. */
-__attribute__((noipa)) s32 sub_3e8(void *ctxp)
+static __attribute__((noipa)) s32 sub_3e8(void *ctxp)
 {
     u8 *ctx = (u8 *)ctxp;
     u8 *hw;
@@ -12916,7 +12916,7 @@ __attribute__((noipa)) s32 sub_3e8(void *ctxp)
  * and copies the payload into the packet's inline 208-byte buffer when it fits or
  * into a freshly allocated 2048-byte external buffer otherwise (the packet is
  * freed if that buffer cannot be obtained). v32/v34 tag the packet at +32/+34. */
-__attribute__((noipa)) void sub_4398(void *iface, void *src, u32 len, s16 v32, s16 v34)
+static __attribute__((noipa)) void sub_4398(void *iface, void *src, u32 len, s16 v32, s16 v34)
 {
     u8 *sb = (u8 *)src;
     u8 *ifc;
@@ -12986,7 +12986,7 @@ __attribute__((noipa)) void sub_4398(void *iface, void *src, u32 len, s16 v32, s
  * response: an unaligned 4-byte word at buf+6 stored to ctx+184, a halfword at
  * buf+10 stored to ctx+188, and the IdStorage-derived region code (sub_4548) to
  * ctx+176. Returns 0. */
-__attribute__((noipa)) s32 sub_3c70(void *ctxp)
+static __attribute__((noipa)) s32 sub_3c70(void *ctxp)
 {
     u8 *ctx = (u8 *)ctxp;
     u32 buf[5] = { 0 };
@@ -13005,7 +13005,7 @@ __attribute__((noipa)) s32 sub_3c70(void *ctxp)
  * (possibly normalized) mode is stored at ctx+196; otherwise -1 is returned.
  * Afterwards the packet-pool worker is poked twice. The buffer arguments set
  * before each sub_8bd4 call are dead (sub_8bd4 reads only the context). */
-__attribute__((noipa)) s32 sub_7164(void *ctx, s32 mode)
+static __attribute__((noipa)) s32 sub_7164(void *ctx, s32 mode)
 {
     WlanContext *c = (WlanContext *)ctx;
     u8 *cb = (u8 *)ctx;
@@ -13042,7 +13042,7 @@ __attribute__((noipa)) s32 sub_7164(void *ctx, s32 mode)
 
 /* 0x4f50: dispatch hardware command 9 with a single 9-bit argument (arg & 0x1ff
  * placed in the request buffer's first word). Returns wlanHwDispatch's result. */
-__attribute__((noipa)) s32 sub_4f50(void *ctx, u32 arg)
+static __attribute__((noipa)) s32 sub_4f50(void *ctx, u32 arg)
 {
     u32 buf[8];
 
@@ -13052,7 +13052,7 @@ __attribute__((noipa)) s32 sub_4f50(void *ctx, u32 arg)
 
 /* 0x34d4: cancel the pending alarm recorded at obj+476 (if any) and clear both
  * the alarm handle (obj+476) and its companion word (obj+480). */
-__attribute__((noipa)) void sub_34d4(void *obj)
+static __attribute__((noipa)) void sub_34d4(void *obj)
 {
     u8 *o = (u8 *)obj;
     SceUID alarm = *(SceUID *)(o + 476);
@@ -13067,7 +13067,7 @@ __attribute__((noipa)) void sub_34d4(void *obj)
 /* 0x36a8: flush the doubly-linked list whose sentinel pointer is at obj+344.
  * Walks from sentinel->next (node+4) back to the sentinel, clearing each node's
  * u16[0] and u16[2], then sets bit 1 in the sentinel's own u16[0]. */
-__attribute__((noipa)) void sub_36a8(void *obj)
+static __attribute__((noipa)) void sub_36a8(void *obj)
 {
     u8 *sentinel = *(u8 **)((u8 *)obj + 344);
     u8 *node = *(u8 **)(sentinel + 4);
@@ -13085,7 +13085,7 @@ __attribute__((noipa)) void sub_36a8(void *obj)
  * obj+320 and clear its first word. The array base is at obj+316, the count of
  * leading reserved slots at obj+312, and the element stride (divisor) at
  * obj+308. Runs under a CPU interrupt lock. */
-__attribute__((noipa)) void sub_3560(void *obj, void *arg)
+static __attribute__((noipa)) void sub_3560(void *obj, void *arg)
 {
     u8 *o = (u8 *)obj;
     s32 intr = sceKernelCpuSuspendIntr();
@@ -13105,7 +13105,7 @@ __attribute__((noipa)) void sub_3560(void *obj, void *arg)
 /* 0x2afc: drain both of the context's buffer lists (ctx+436 and ctx+444). Each
  * node is popped (sub_8ac0, itself interrupt-locked), then under a second
  * interrupt lock recorded at ctx+320 and its first word cleared. */
-__attribute__((noipa)) void sub_2afc(void *ctx)
+static __attribute__((noipa)) void sub_2afc(void *ctx)
 {
     u8 *c = (u8 *)ctx;
     void *n;
@@ -13127,7 +13127,7 @@ __attribute__((noipa)) void sub_2afc(void *ctx)
 /* 0x4548: read the 2-byte region code from ID storage key 0x45 and map it to a
  * channel/config value shifted left by 8: code 2 -> 48, code 3 -> 64, anything
  * else (including a lookup failure) -> 16. */
-__attribute__((noipa)) s32 sub_4548(void)
+static __attribute__((noipa)) s32 sub_4548(void)
 {
     u16 v;
     s32 a1 = 16;
@@ -13143,7 +13143,7 @@ __attribute__((noipa)) s32 sub_4548(void)
 }
 
 /* 0x8b18: non-zero test of the first word of an object (returns 0 or 1). */
-__attribute__((noipa)) s32 sub_8b18(void *p)
+static __attribute__((noipa)) s32 sub_8b18(void *p)
 {
     return *(u32 *)p != 0;
 }
@@ -13151,7 +13151,7 @@ __attribute__((noipa)) s32 sub_8b18(void *p)
 /* 0x8a18: append a node to a singly-linked FIFO under an interrupt lock. The
  * list head is at list+0, the tail at list+4 and each node's link at node+8.
  * An empty list (tail == NULL) also gets its head set. Always returns 0. */
-__attribute__((noipa)) s32 sub_8a18(void *list, void *node)
+static __attribute__((noipa)) s32 sub_8a18(void *list, void *node)
 {
     u8 *l = (u8 *)list;
     s32 intr = sceKernelCpuSuspendIntr();
@@ -13172,7 +13172,7 @@ __attribute__((noipa)) s32 sub_8a18(void *list, void *node)
 /* 0x8a6c: push a node to the front of the singly-linked list under an interrupt
  * lock. node->link (node+8) takes the old head; if the list was empty (tail
  * at list+4 is NULL) the tail is set too; the head (list+0) becomes node. */
-__attribute__((noipa)) s32 sub_8a6c(void *list, void *node)
+static __attribute__((noipa)) s32 sub_8a6c(void *list, void *node)
 {
     u8 *l = (u8 *)list;
     s32 intr = sceKernelCpuSuspendIntr();
@@ -13188,7 +13188,7 @@ __attribute__((noipa)) s32 sub_8a6c(void *list, void *node)
 /* 0x8ac0: pop the head node off the singly-linked list under an interrupt lock.
  * Advances the head to head->link (head+8); if that empties the list, clears the
  * tail; the popped node's link is cleared. Returns the popped node or NULL. */
-__attribute__((noipa)) void *sub_8ac0(void *list)
+static __attribute__((noipa)) void *sub_8ac0(void *list)
 {
     u8 *l = (u8 *)list;
     s32 intr = sceKernelCpuSuspendIntr();
@@ -13209,7 +13209,7 @@ __attribute__((noipa)) void *sub_8ac0(void *list)
 /* 0xae0c: set controller enable/configuration bits. dev+36 and dev+40 hold
  * pointers to two register words; dev+8 is a flags word. Sets 0x2020 on *r1;
  * 0x10000, 0x20 then 0x400 on *r2; and 0x4 then 0x8 on the flags word. */
-__attribute__((noipa)) void sub_ae0c(void *dev)
+static __attribute__((noipa)) void sub_ae0c(void *dev)
 {
     u8 *d = (u8 *)dev;
     vu32 *r1 = *(vu32 **)(d + 36);
@@ -13225,7 +13225,7 @@ __attribute__((noipa)) void sub_ae0c(void *dev)
 
 /* 0xadb8: Memory Stick interface #1 power-up register sequence (reset, clock
  * select/enable, delay select, bus clock, I/O enable, reset release). */
-__attribute__((noipa)) void sub_adb8(void)
+static __attribute__((noipa)) void sub_adb8(void)
 {
     sceSysregMsifResetEnable(1);
     sceSysregMsifClkSelect(1, 0);
@@ -13238,7 +13238,7 @@ __attribute__((noipa)) void sub_adb8(void)
 
 /* 0xaec8: pulse the WLAN controller reset line (syscon device 4): assert reset,
  * wait 100 us, deassert. Always returns 0. */
-__attribute__((noipa)) s32 sub_aec8(void)
+static __attribute__((noipa)) s32 sub_aec8(void)
 {
     sceSysconResetDevice(4, 1);
     sceKernelDelayThread(100);
@@ -13262,7 +13262,7 @@ __attribute__((noipa)) s32 sub_aec8(void)
  * none were and the list has pending work, a bare completion message is posted;
  * otherwise the draining flag is cleared.  noipa keeps the worker's call site and
  * the operand-level shape intact. */
-__attribute__((noipa)) void sub_41c8(void *ctx)
+static __attribute__((noipa)) void sub_41c8(void *ctx)
 {
     void *iface = (u8 *)ctx + 0x188;            /* s4 = ctx+0x188 */
     s32 accepted = 0;                           /* s6 */
@@ -14103,7 +14103,7 @@ static void sub_29dc(s32 enable, void *argp)
  * own thread (hwDev+240) to priority 16 and posts the stop message (command
  * 0x8000000E, argument "arg") to the driver mailbox.
  */
-__attribute__((noipa)) s32 sub_4d80(void *arg)
+static __attribute__((noipa)) s32 sub_4d80(void *arg)
 {
     u8 *ctx = (u8 *)g_wlanCtx;
     u8 *hw = *(u8 **)(ctx + 388);
@@ -14142,7 +14142,7 @@ __attribute__((noipa)) s32 sub_4d80(void *arg)
  * 0x4e9c: thin adapter invoked as a callback; forwards the dereferenced
  * argument slot to sub_4d80.
  */
-__attribute__((noipa)) s32 sub_4e9c(void **pp)
+static __attribute__((noipa)) s32 sub_4e9c(void **pp)
 {
     sub_4d80(pp[0]);
     return 0;
@@ -14273,7 +14273,7 @@ wlanSysEvent(s32 eventId, char *eventName, void *param, s32 *result)
  *   1025         -> ifhandle sub-command 13
  *   0x80000001   -> post the fault message (0xC0000000)
  */
-__attribute__((noipa)) s32 sub_2b9c(void *ctxp, u32 cmd)
+static __attribute__((noipa)) s32 sub_2b9c(void *ctxp, u32 cmd)
 {
     WlanContext *ctx = (WlanContext *)ctxp;
     void *iface = (u8 *)ctx + 0x188;
@@ -14356,7 +14356,7 @@ __attribute__((noipa)) s32 sub_2b9c(void *ctxp, u32 cmd)
  * controller fully down (wlanHwPowerDown) when game-mode bit 0x4000 is set -- power
  * the rail and LED down and post 0x80000006. Always returns 0.
  */
-__attribute__((noipa)) s32 sub_49d8(void *ctxp, s32 mode)
+static __attribute__((noipa)) s32 sub_49d8(void *ctxp, s32 mode)
 {
     WlanContext *ctx = (WlanContext *)ctxp;
     void *hwDev;
@@ -14462,7 +14462,7 @@ __attribute__((noipa)) s32 sub_49d8(void *ctxp, s32 mode)
     return 0;
 }
 
-__attribute__((noipa)) s32 sub_4f7c(void *ctxp, void *reqp)
+static __attribute__((noipa)) s32 sub_4f7c(void *ctxp, void *reqp)
 {
     u8 *ctx = (u8 *)ctxp;
     u8 *req = (u8 *)reqp;
@@ -14516,7 +14516,7 @@ __attribute__((noipa)) s32 sub_4f7c(void *ctxp, void *reqp)
  * sceKernelSetAlarm, stores the alarm id at ctx+0x1DC and the packet pointer at
  * ctx+0x1E0. ctx+0x1E4 is always cleared.
  */
-__attribute__((noipa)) void sub_3448(void *common)
+static __attribute__((noipa)) void sub_3448(void *common)
 {
     u8 *ctx = (u8 *)common;
     SceUID alarm;
@@ -14553,7 +14553,7 @@ __attribute__((noipa)) void sub_3448(void *common)
  * stamps the packet header (type 0x80000012, status 3) and posts it to the
  * driver mailbox under interrupts-off. Twin of sub_4cf0.
  */
-__attribute__((noipa)) SceUInt sub_402c(void *common)
+static __attribute__((noipa)) SceUInt sub_402c(void *common)
 {
     u8 *ctx = (u8 *)common;
     u32 *msg = *(u32 **)(ctx + 0x1E0);
